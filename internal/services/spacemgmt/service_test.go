@@ -47,12 +47,12 @@ func (f *fakeTorrents) GetAllTorrentRefs(_ context.Context, id int) ([]*qbt.Torr
 	return refs, nil
 }
 
-func (f *fakeTorrents) GetTorrentFilesBatch(context.Context, int, []string) (map[string]qbt.TorrentFiles, error) {
+func (f *fakeTorrents) GetTorrentFilesBatch(context.Context, int, []string, qbittorrent.FileListRead) (map[string]qbt.TorrentFiles, error) {
 	return f.files, nil
 }
 
-func (f *fakeTorrents) DeleteTorrents(_ context.Context, id int, hashes []string, deleteFiles bool, actor qbittorrent.DeleteActor) error {
-	if !deleteFiles || actor.Kind != qbittorrent.DeleteActorUser {
+func (f *fakeTorrents) DeleteTorrents(_ context.Context, id int, hashes []string, deleteFiles bool, actor qbittorrent.Actor) error {
+	if !deleteFiles || actor.Kind != qbittorrent.ActorUser {
 		return errors.New("unexpected delete without files or by a non-user actor")
 	}
 	f.deleted[id] = append(f.deleted[id], hashes...)

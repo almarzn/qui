@@ -143,7 +143,7 @@ func (s *Service) executeTorrentDeletes(ctx context.Context, snap *snapshot, pla
 				hashes[i] = e.torrent.Hash
 			}
 		}
-		err := s.torrents.DeleteTorrents(ctx, instanceID, hashes, true, qbittorrent.DeleteActor{Kind: qbittorrent.DeleteActorUser})
+		err := s.torrents.DeleteTorrents(ctx, instanceID, hashes, true, qbittorrent.Actor{Kind: qbittorrent.ActorUser})
 		log.Debug().Err(err).Int("instanceID", instanceID).Int("torrents", len(hashes)).Msg("space management: deleted torrents with files")
 		for _, ta := range actions {
 			setResult(&plan.resp.Actions[ta.action], err)

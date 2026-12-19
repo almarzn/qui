@@ -17,6 +17,7 @@ import (
 
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
 )
 
 // episodeFileConcurrency bounds the per-series episodefile requests to one Sonarr.
@@ -297,7 +298,7 @@ func (s *Service) fetchQbit(ctx context.Context, src *qbitSource) {
 		torrents[i] = *t
 		hashes[i] = t.Hash
 	}
-	files, err := s.torrents.GetTorrentFilesBatch(ctx, src.instance.ID, hashes)
+	files, err := s.torrents.GetTorrentFilesBatch(ctx, src.instance.ID, hashes, qbittorrent.FileListRead{})
 	if err != nil {
 		src.err = fmt.Errorf("torrent files: %w", err)
 		return
