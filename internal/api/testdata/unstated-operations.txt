@@ -144,6 +144,8 @@ GET /problem-reports/sign-in
 GET /shares
 GET /shares/settings
 GET /shares/{shareID}/torrent
+GET /space/overview
+GET /space/tree
 GET /stream
 GET /system-notices
 GET /system/update
@@ -270,6 +272,7 @@ POST /problem-reports/sign-in
 POST /shares
 POST /shares/{shareID}/stop
 POST /shares/{shareID}/unlock
+POST /space/delete
 POST /stream/subscriptions
 POST /system/restart
 POST /system/update
