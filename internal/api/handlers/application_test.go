@@ -4,10 +4,13 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,7 +55,7 @@ func TestApplicationHandler_GetInfo(t *testing.T) {
 	handler := NewApplicationHandler(appCfg, experimental.NewWithKnown(
 		[]experimental.Feature{"testAlpha", "testBravo"},
 		[]string{"testBravo", "nothing"},
-	), startedAt)
+	), reportsSwitch(false), startedAt)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/application/info", nil)
 	rec := httptest.NewRecorder()
@@ -79,14 +82,19 @@ func TestApplicationHandler_GetInfo(t *testing.T) {
 	require.Positive(t, resp.UptimeSeconds)
 	require.Equal(t, startedAt.Format(time.RFC3339), resp.StartedAt)
 	require.Equal(t, []string{"testBravo"}, resp.ExperimentalFeatures)
+	require.False(t, resp.ProblemReports)
 }
+
+type reportsSwitch bool
+
+func (s reportsSwitch) Enabled(context.Context) (bool, error) { return bool(s), nil }
 
 func TestApplicationHandler_GetInfoListsNoExperimentalFeatureAsEmptyList(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.toml")
 	require.NoError(t, config.WriteDefaultConfig(configPath))
 	appCfg, err := config.New(configPath, "test-version")
 	require.NoError(t, err)
-	handler := NewApplicationHandler(appCfg, experimental.NewWithKnown([]experimental.Feature{"testAlpha"}, nil), time.Now())
+	handler := NewApplicationHandler(appCfg, experimental.NewWithKnown([]experimental.Feature{"testAlpha"}, nil), reportsSwitch(true), time.Now())
 
 	rec := httptest.NewRecorder()
 	handler.GetInfo(rec, httptest.NewRequest(http.MethodGet, "/api/application/info", nil))
@@ -96,11 +104,26 @@ func TestApplicationHandler_GetInfoListsNoExperimentalFeatureAsEmptyList(t *test
 }
 
 func TestPostgresTarget_DSNRemovesCredentials(t *testing.T) {
-	target := postgresTarget(&domain.Config{
-		DatabaseDSN: "postgres://db.example.com:5432/qui_prod?sslmode=require",
-	})
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "PG") {
+			t.Setenv(name, "")
+		}
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
 
-	require.Equal(t, "db.example.com:5432/qui_prod", target)
+	for _, tc := range []struct {
+		name, dsn, want string
+	}{
+		{name: "URL", dsn: "postgres://db.example.com:5432/qui_prod?sslmode=require", want: "db.example.com:5432/qui_prod"},
+		{name: "URL with a login and no port", dsn: "postgres://qui:hunter2@db.example.com/qui_prod", want: "db.example.com:5432/qui_prod"},
+		{name: "key/value", dsn: "host=db.example.com port=6432 user=qui password=hunter2 dbname=qui_prod", want: "db.example.com:6432/qui_prod"},
+		{name: "IPv6 host", dsn: "host=::1 user=qui password=hunter2 dbname=qui_prod", want: "[::1]:5432/qui_prod"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, postgresTarget(&domain.Config{DatabaseDSN: tc.dsn}))
+		})
+	}
 }
 
 func TestAuthMode(t *testing.T) {

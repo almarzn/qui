@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { databaseShrinkQueryKey, useDatabaseShrink } from "@/hooks/useDatabaseShrink"
+import { databaseShrinkQuery, useDatabaseShrink } from "@/hooks/useDatabaseShrink"
 import { api } from "@/lib/api"
 import { formatBytes } from "@/lib/utils"
 import type { DatabaseShrinkStatus, TransferHistoryInstance } from "@/types"
@@ -26,13 +26,11 @@ const MANUAL_SHRINK_DOCS_URL = "https://getqui.com/docs/features/statistics#shri
 
 type Range = "everything" | "before"
 
-/** The start of a date from a date input, in the time zone of the browser. */
 function startOfDate(value: string): Date {
   const [year, month, day] = value.split("-").map(Number)
   return new Date(year, month - 1, day)
 }
 
-/** The date of a date input as text, with no shift to another time zone. */
 function formatDate(value: string, locale: string): string {
   return startOfDate(value).toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" })
 }
@@ -52,7 +50,7 @@ export function StatisticsDeleteHistory({ instances }: { instances: TransferHist
   const [shrinkTicked, setShrinkTicked] = useState(false)
   const engineQuery = useQuery({ queryKey: ["application-info"], queryFn: () => api.getApplicationInfo() })
   const engine = engineQuery.data?.database.engine
-  const shrinkQuery = useQuery({ queryKey: databaseShrinkQueryKey, queryFn: () => api.getDatabaseShrink(), enabled: confirming && engine === "sqlite" })
+  const shrinkQuery = useQuery({ ...databaseShrinkQuery, enabled: confirming && engine === "sqlite" })
   const shrinkStatus = shrinkQuery.data
   const shrinkFits = shrinkStatus !== undefined && shrinkStatus.freeBytes >= shrinkStatus.needBytes
   const shrink = shrinkTicked && shrinkFits
@@ -64,7 +62,6 @@ export function StatisticsDeleteHistory({ instances }: { instances: TransferHist
       before: range === "before" ? startOfDate(date) : undefined,
     }),
     onSuccess: () => {
-      // A delete of everything takes the instance out of the list.
       setTarget(ALL)
       toast.success(t("statistics.deleteHistory.deleted"))
       if (shrink) {
@@ -77,7 +74,6 @@ export function StatisticsDeleteHistory({ instances }: { instances: TransferHist
     },
     onSettled: () => {
       setConfirming(false)
-      // A delete that fails can still have deleted a part of the history.
       void queryClient.invalidateQueries({ queryKey: ["transfer-history"] })
     },
   })
@@ -88,51 +84,10 @@ export function StatisticsDeleteHistory({ instances }: { instances: TransferHist
   const ready = instances.length > 0 && (range === "everything" || date !== "") && (target === ALL || selected !== undefined)
 
   return (
-    <div className="space-y-3">
-      <div className="space-y-1">
-        <span className="text-sm font-medium">{t("statistics.deleteHistory.label")}</span>
-        <p className="text-sm text-muted-foreground">{t("statistics.deleteHistory.description")}</p>
-      </div>
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-        <Field label={t("statistics.deleteHistory.instance")}>
-          {(control) => (
-            <Select name="statistics-delete-instance" value={target} onValueChange={setTarget} disabled={mutation.isPending}>
-              <SelectTrigger {...control} className="h-9 w-full sm:w-48">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL}>{t("statistics.deleteHistory.allInstances")}</SelectItem>
-                {instances.map(instance => (
-                  <SelectItem key={instance.instanceId} value={String(instance.instanceId)}>{instanceName(instance)}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-        </Field>
-        <RadioGroup value={range} onValueChange={value => setRange(value as Range)} disabled={mutation.isPending} className="gap-2">
-          <div className="flex items-center gap-2">
-            <RadioGroupItem id="statistics-delete-everything" value="everything" />
-            <Label htmlFor="statistics-delete-everything" className="font-normal">{t("statistics.deleteHistory.everything")}</Label>
-          </div>
-          <div className="flex items-center gap-2">
-            <RadioGroupItem id="statistics-delete-before" value="before" />
-            <Label htmlFor="statistics-delete-before" className="font-normal">{t("statistics.deleteHistory.before")}</Label>
-          </div>
-        </RadioGroup>
-        {range === "before" && (
-          <Input
-            aria-label={t("statistics.deleteHistory.date")}
-            type="date"
-            max={today()}
-            value={date}
-            disabled={mutation.isPending}
-            onChange={event => setDate(event.target.value)}
-            className="h-9 w-full sm:w-44"
-          />
-        )}
-      </div>
-      <Button variant="destructive" size="sm" disabled={!ready || mutation.isPending} onClick={() => setConfirming(true)}>
-        {t("statistics.deleteHistory.button")}
+    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <p className="text-sm text-muted-foreground">{t("statistics.deleteHistory.description")}</p>
+      <Button variant="outline" size="sm" className="shrink-0" disabled={instances.length === 0} onClick={() => setConfirming(true)}>
+        {t("statistics.deleteHistory.open")}
       </Button>
 
       <ConfirmDialog
@@ -143,14 +98,52 @@ export function StatisticsDeleteHistory({ instances }: { instances: TransferHist
           ? t("statistics.deleteHistory.confirmBefore", { name, date: formatDate(date, i18n.resolvedLanguage ?? i18n.language) })
           : t("statistics.deleteHistory.confirmEverything", { name })}
         confirmLabel={t("statistics.deleteHistory.confirm")}
-        // The mutation closes the dialog when it settles, also when the delete fails.
+        confirmDisabled={!ready}
         onConfirm={() => mutation.mutateAsync()}
       >
-        {engine === "sqlite" && !shrink && <p className="text-sm text-muted-foreground">{t("statistics.deleteHistory.sqliteSpace")}</p>}
-        {engine === "sqlite" && shrinkStatus?.available && (
-          <ShrinkCheckbox status={shrinkStatus} checked={shrink} onCheckedChange={setShrinkTicked} disabled={mutation.isPending} />
-        )}
-        {engine === "postgres" && <p className="text-sm text-muted-foreground">{t("statistics.deleteHistory.postgresSpace")}</p>}
+        <div className="space-y-4">
+          <Field label={t("statistics.deleteHistory.instance")}>
+            {(control) => (
+              <Select name="statistics-delete-instance" value={target} onValueChange={setTarget} disabled={mutation.isPending}>
+                <SelectTrigger {...control} className="h-9 w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL}>{t("statistics.deleteHistory.allInstances")}</SelectItem>
+                  {instances.map(instance => (
+                    <SelectItem key={instance.instanceId} value={String(instance.instanceId)}>{instanceName(instance)}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+          </Field>
+          <RadioGroup value={range} onValueChange={value => setRange(value as Range)} disabled={mutation.isPending} className="gap-2">
+            <div className="flex items-center gap-2">
+              <RadioGroupItem id="statistics-delete-everything" value="everything" />
+              <Label htmlFor="statistics-delete-everything" className="font-normal">{t("statistics.deleteHistory.everything")}</Label>
+            </div>
+            <div className="flex items-center gap-2">
+              <RadioGroupItem id="statistics-delete-before" value="before" />
+              <Label htmlFor="statistics-delete-before" className="font-normal">{t("statistics.deleteHistory.before")}</Label>
+            </div>
+          </RadioGroup>
+          {range === "before" && (
+            <Input
+              aria-label={t("statistics.deleteHistory.date")}
+              type="date"
+              max={today()}
+              value={date}
+              disabled={mutation.isPending}
+              onChange={event => setDate(event.target.value)}
+              className="h-9 w-full"
+            />
+          )}
+          {engine === "sqlite" && !shrink && <p className="text-sm text-muted-foreground">{t("statistics.deleteHistory.sqliteSpace")}</p>}
+          {engine === "sqlite" && shrinkStatus?.available && (
+            <ShrinkCheckbox status={shrinkStatus} checked={shrink} onCheckedChange={setShrinkTicked} disabled={mutation.isPending} />
+          )}
+          {engine === "postgres" && <p className="text-sm text-muted-foreground">{t("statistics.deleteHistory.postgresSpace")}</p>}
+        </div>
       </ConfirmDialog>
     </div>
   )

@@ -10,16 +10,15 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/autobrr/qui/internal/buildinfo"
+	qversion "github.com/autobrr/qui/pkg/version"
 )
 
-// Inputs are the facts that decide Availability. qui measures them once at startup.
 type Inputs struct {
 	AppContainer      bool
 	DisableSelfUpdate bool
 	ReleaseVersion    bool
 	DirWritable       bool
-	// BinaryPath is the resolved binary that a Restart execs. Decide ignores it.
-	BinaryPath string
+	BinaryPath        string
 }
 
 type Availability struct {
@@ -54,14 +53,13 @@ func Measure(log zerolog.Logger, disableSelfUpdate bool, version string) Inputs 
 			return err == nil
 		}, os.Getpid(), os.Getenv("KUBERNETES_SERVICE_HOST") != ""),
 		DisableSelfUpdate: disableSelfUpdate,
-		ReleaseVersion:    buildinfo.IsRelease(version),
+		ReleaseVersion:    buildinfo.IsRelease(version) || qversion.ChannelOf(version) == qversion.ChannelNightly,
 	}
 
 	binaryPath, err := resolveBinaryPath()
 	if err == nil {
 		in.BinaryPath = binaryPath
-		err = probeWritable(filepath.Dir(binaryPath))
-		in.DirWritable = err == nil
+		in.DirWritable, err = dirWritable(in.AppContainer, filepath.Dir(binaryPath))
 	}
 
 	log.Debug().
@@ -77,11 +75,6 @@ func Measure(log zerolog.Logger, disableSelfUpdate bool, version string) Inputs 
 	return in
 }
 
-// appContainer reports whether qui runs as the application of a container.
-// Unlike config.detectContainer it ignores /dev/.lxc-boot-id: a system container
-// such as Proxmox LXC runs qui under its own init, so a Restart works there.
-// The kubelet sets KUBERNETES_SERVICE_HOST in every pod, which covers a pod on
-// containerd where qui is not PID 1 (shareProcessNamespace, an init wrapper).
 func appContainer(exists func(path string) bool, pid int, kubernetes bool) bool {
 	return exists("/.dockerenv") || exists("/run/.containerenv") || pid == 1 || kubernetes
 }
@@ -92,6 +85,14 @@ func resolveBinaryPath() (string, error) {
 		return "", err
 	}
 	return filepath.EvalSymlinks(exe)
+}
+
+func dirWritable(appContainer bool, dir string) (bool, error) {
+	if appContainer {
+		return false, nil
+	}
+	err := probeWritable(dir)
+	return err == nil, err
 }
 
 func probeWritable(dir string) error {

@@ -5,18 +5,24 @@
 
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { countRoutedTorrents, RouteProtectionConfirmDialog } from "@/components/cross-seed/RouteProtectionConfirm"
+import { countRoutedTorrents, RouteFailure, RouteProtectionConfirmDialog } from "@/components/cross-seed/RouteProtectionConfirm"
+import { sameCrossSeedRoute } from "@/components/cross-seed/routeProtection"
 import { FieldHelp } from "@/components/ui/field-help"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { LoadingNote } from "@/components/ui/loading-note"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { TruncatedText } from "@/components/ui/truncated-text"
+import { UnsavedMark } from "@/components/cross-seed/UnsavedMark"
 import { crossSeedRouteKey, crossSeedRoutesKey, useCrossSeedRoute, useCrossSeedRoutes } from "@/hooks/useCrossSeedRoutes"
 import { useInstanceCapabilities } from "@/hooks/useInstanceCapabilities"
 import { useInstances } from "@/hooks/useInstances"
 import { usePathAutocomplete } from "@/hooks/usePathAutocomplete"
 import { api } from "@/lib/api"
+import { useIncognito } from "@/lib/incognito"
+import { useIncognitoInput } from "@/lib/incognito/useIncognitoInput"
+import { endsWithSeparator, lastSeparatorIndex, pathSeparator } from "@/lib/paths"
 import { cn } from "@/lib/utils"
 import type { CrossSeedRouteRow, CrossSeedRouteStatus, CrossSeedRouteTestRowResult, Instance } from "@/types"
 import { useMutation, useQueries, useQueryClient } from "@tanstack/react-query"
@@ -32,9 +38,6 @@ const testResultKeys: Record<CrossSeedRouteTestRowResult, string> = {
   cannotWrite: "crossseed:routeForm.testResult.cannotWrite",
 }
 
-// The Cross-seed instance's form of a path, as the route rules compare it
-// (pathcmp.NormalizePath): either separator, "." and ".." resolved, case
-// ignored on a drive-letter path.
 function crossSeedKey(path: string): string {
   const slashed = path.replace(/\\/g, "/")
   const root = slashed.startsWith("//") ? "//" : slashed.startsWith("/") ? "/" : ""
@@ -42,7 +45,6 @@ function crossSeedKey(path: string): string {
   const parts: string[] = []
   for (const part of slashed.split("/")) {
     if (part === "..") {
-      // .. stops at the drive, and at the server and share of a UNC path.
       if (parts.length > (root === "//" ? 2 : drive ? 1 : 0)) parts.pop()
     } else if (part !== "." && part !== "") {
       parts.push(part)
@@ -52,8 +54,6 @@ function crossSeedKey(path: string): string {
   return drive ? key.toLowerCase() : key
 }
 
-// The card keeps the base folders in one comma-separated field. Two spellings
-// of one folder, such as /data/a and /data/a/, are one base folder.
 function splitBaseDirs(configured: string): string[] {
   const dirs = new Map<string, string>()
   for (const dir of configured.split(",").map(dir => dir.trim()).filter(Boolean)) {
@@ -62,17 +62,10 @@ function splitBaseDirs(configured: string): string[] {
   return [...dirs.values()]
 }
 
-// The routed torrent counts can change between two reads, so they are left out.
-function sameRoute(a: CrossSeedRouteStatus | null, b: CrossSeedRouteStatus | null): boolean {
-  const key = (route: CrossSeedRouteStatus | null) => JSON.stringify(route && [route.crossSeedInstanceId, route.rows.map(row => [row.baseDir, row.mappedPath])])
-  return key(a) === key(b)
-}
-
 function nested(parent: string, child: string): boolean {
   return parent === child || child.startsWith(parent.replace(/\/$/, "") + "/")
 }
 
-// The first two rows that map to the same folder or to nested folders on the Cross-seed instance.
 function overlappingRows(rows: CrossSeedRouteRow[]): [string, string] | undefined {
   const keys = rows.map(row => crossSeedKey(row.mappedPath || row.baseDir))
   for (let i = 0; i < keys.length; i++) {
@@ -82,31 +75,39 @@ function overlappingRows(rows: CrossSeedRouteRow[]): [string, string] | undefine
   }
 }
 
-/**
- * The route form of one instance in the Hardlink / Reflink Mode card: the
- * Cross-seed instance picker, one mapped path for each base folder, Test route,
- * save, and clear (ADR 0035). localWrite is the card's Write plus local mode check.
- */
-export function CrossSeedRouteForm({ instance, localWrite }: { instance: Instance; localWrite: boolean }) {
+export interface RouteDraft {
+  crossSeedInstanceId?: number
+  paths: Record<string, string>
+}
+
+interface CrossSeedRouteFormProps {
+  instance: Instance
+  localWrite: boolean
+  draft: RouteDraft | null
+  onDraftChange: (draft: RouteDraft | null) => void
+}
+
+export function CrossSeedRouteForm({ instance, localWrite, draft, onDraftChange }: CrossSeedRouteFormProps) {
   const { t } = useTranslation("crossseed")
+  const incognito = useIncognito()
   const queryClient = useQueryClient()
   const { instances = [] } = useInstances()
   const { data: routes = [], isSuccess: routesRead } = useCrossSeedRoutes()
   const saved = routes.find(route => route.sourceInstanceId === instance.id)
   const routeQuery = useCrossSeedRoute(instance, saved !== undefined)
-  // A turned-off read keeps its old cached data, so a route that another tab cleared is ignored here.
   const savedRoute = saved ? routeQuery.data : undefined
   const { isLoading: isLoadingRoute, isFetching: isFetchingRoute } = routeQuery
   const routeReadFailed = saved !== undefined && routeQuery.isError
-  const [draft, setDraft] = useState<{ crossSeedInstanceId?: number; paths: Record<string, string> } | null>(null)
-  // A save or clear that takes saved rows away waits for a confirm (#3269). No baseDirs means all rows.
   const [checking, setChecking] = useState(false)
-  const [confirm, setConfirm] = useState<{ clear: true; baseDirs?: never; countUnknown?: boolean } | { clear: false; baseDirs?: string[]; countUnknown?: never } | null>(null)
+  const [confirm, setConfirm] = useState<
+    | { clear: true; baseDirs?: never; countUnknown?: boolean; crossSeedInstanceId?: number; route?: CrossSeedRouteStatus }
+    | { clear: false; baseDirs?: string[]; countUnknown?: never; expected: CrossSeedRouteStatus | null; target: { crossSeedInstanceId: number; rows: CrossSeedRouteRow[] } }
+    | null
+  >(null)
 
   const sourceNames = routes
     .filter(route => route.crossSeedInstanceId === instance.id)
     .flatMap(route => instances.find(other => other.id === route.sourceInstanceId)?.name ?? [])
-  // A Cross-seed instance needs no filesystem access, so its reason comes first.
   let disabledReason: string | undefined
   if (sourceNames.length > 0) {
     disabledReason = t("routeForm.receivesCrossSeeds", { names: sourceNames.join(", ") })
@@ -118,8 +119,6 @@ export function CrossSeedRouteForm({ instance, localWrite }: { instance: Instanc
     disabledReason = t("routeForm.needsLinkMode")
   }
 
-  // A route save needs the Cross-seed instance online on qBittorrent 5.0 or later,
-  // the version that also brings path autocomplete.
   const candidates = instances.filter(other =>
     other.id !== instance.id &&
     other.isActive &&
@@ -146,41 +145,39 @@ export function CrossSeedRouteForm({ instance, localWrite }: { instance: Instanc
 
   const testRoute = useMutation({
     mutationFn: () => api.testCrossSeedRoute(instance.id, { crossSeedInstanceId: crossSeedInstanceId!, rows }),
-    onError: (error) => toast.error(t("routeForm.testFailed"), { description: error.message }),
+    onError: (error) => toast.error(t("routeForm.testFailed"), { description: <RouteFailure error={error} /> }),
   })
-  // The mutation stays pending until the route reads refresh, so the form never
-  // shows the old route with Save on.
   const onRouteChanged = async () => {
     await queryClient.invalidateQueries({ queryKey: crossSeedRoutesKey })
-    setDraft(null)
+    onDraftChange(null)
     testRoute.reset()
   }
+  const onSaved = () => {
+    toast.success(t("routeForm.saved"), { description: instance.name })
+    return onRouteChanged()
+  }
+  const onCleared = () => {
+    toast.success(t("routeForm.cleared"), { description: instance.name })
+    return onRouteChanged()
+  }
   const saveRoute = useMutation({
-    mutationFn: () => api.saveCrossSeedRoute(instance.id, { crossSeedInstanceId: crossSeedInstanceId!, rows }),
-    onSuccess: () => {
-      toast.success(t("routeForm.saved"), { description: instance.name })
-      return onRouteChanged()
-    },
-    onError: (error) => toast.error(t("routeForm.saveFailed"), { description: error.message }),
+    mutationFn: (payload: { crossSeedInstanceId: number; rows: CrossSeedRouteRow[] }) =>
+      api.saveCrossSeedRoute(instance.id, payload),
+    onSuccess: onSaved,
+    onError: (error) => toast.error(t("routeForm.saveFailed"), { description: <RouteFailure error={error} /> }),
   })
   const clearRoute = useMutation({
     mutationFn: () => api.clearCrossSeedRoute(instance.id),
-    onSuccess: () => {
-      toast.success(t("routeForm.cleared"), { description: instance.name })
-      return onRouteChanged()
-    },
-    onError: (error) => toast.error(t("routeForm.clearFailed"), { description: error.message }),
+    onSuccess: onCleared,
+    onError: (error) => toast.error(t("routeForm.clearFailed"), { description: <RouteFailure error={error} /> }),
   })
-  // Save and Clear read the route again first: another tab can have saved, changed,
-  // or cleared it. A changed route reloads the form and writes nothing.
-  const readRouteFirst = (unchanged: (current: CrossSeedRouteStatus | null) => boolean, next: () => void, readFailed: (error: Error) => void) => {
+  const readRouteFirst = (unchanged: (current: CrossSeedRouteStatus | null) => boolean, next: (current: CrossSeedRouteStatus | null) => void, readFailed: (error: Error) => void) => {
     setChecking(true)
     void api.getCrossSeedRoute(instance.id)
       .then(current => {
         if (unchanged(current)) {
-          // The dialog counts the routed torrents of this read, not of the older form read.
           queryClient.setQueryData(crossSeedRouteKey(instance), current)
-          return next()
+          return next(current)
         }
         toast.error(t("routeConfirm.routeChanged", { source: instance.name }))
         return onRouteChanged()
@@ -189,43 +186,37 @@ export function CrossSeedRouteForm({ instance, localWrite }: { instance: Instanc
       .finally(() => setChecking(false))
   }
   const handleSave = () => readRouteFirst(
-    current => sameRoute(current, savedRoute ?? null),
+    current => sameCrossSeedRoute(current, savedRoute ?? null),
     decideSave,
-    error => toast.error(t("routeConfirm.routeReadFailed", { source: instance.name }), { description: error.message })
+    error => toast.error(t("routeConfirm.routeReadFailed", { source: instance.name }), { description: <RouteFailure error={error} /> })
   )
-  const decideSave = () => {
-    if (!saved) return saveRoute.mutate()
-    if (crossSeedInstanceId !== saved.crossSeedInstanceId || !savedRoute) return setConfirm({ clear: false })
-    // The read also gives a base folder added after the save an empty row, and the orphan scan protects the torrents under it.
+  const decideSave = (current: CrossSeedRouteStatus | null) => {
+    if (crossSeedInstanceId === undefined) return
+    const target = { crossSeedInstanceId, rows }
+    if (!saved) return saveRoute.mutate(target)
+    if (crossSeedInstanceId !== saved.crossSeedInstanceId || !savedRoute) return setConfirm({ clear: false, expected: current, target })
     const changed = savedRoute.rows
-      // rows is built from savedRoute.rows, in the same order.
       .filter((row, i) => rows[i].mappedPath !== row.mappedPath)
       .map(row => row.baseDir)
-    if (changed.length === 0) return saveRoute.mutate()
-    setConfirm({ clear: false, baseDirs: changed })
+    if (changed.length === 0) return saveRoute.mutate(target)
+    setConfirm({ clear: false, baseDirs: changed, expected: current, target })
   }
-  // A clear deletes the whole route, so only the Cross-seed instance that the dialog names must match.
-  // A failed read makes the count unknown, and the clear can go on.
   const handleClear = () => readRouteFirst(
     current => current !== null && current.crossSeedInstanceId === saved?.crossSeedInstanceId,
-    () => setConfirm({ clear: true }),
-    () => setConfirm({ clear: true, countUnknown: true })
+    current => setConfirm({ clear: true, crossSeedInstanceId: current?.crossSeedInstanceId, route: current ?? undefined }),
+    () => setConfirm({ clear: true, crossSeedInstanceId: saved?.crossSeedInstanceId, countUnknown: true })
   )
-  // A null read means another tab cleared the route, so no routed torrent loses protection.
   const confirmRows = savedRoute === null ? [] : savedRoute?.rows.filter(row => !confirm?.baseDirs || confirm.baseDirs.includes(row.baseDir))
 
   const edit = (next: { crossSeedInstanceId?: number; baseDir?: string; mappedPath?: string }) => {
     testRoute.reset()
-    setDraft(prev => ({
-      crossSeedInstanceId: next.crossSeedInstanceId ?? prev?.crossSeedInstanceId,
-      paths: next.baseDir === undefined ? prev?.paths ?? {} : { ...prev?.paths, [next.baseDir]: next.mappedPath ?? "" },
-    }))
+    onDraftChange({
+      crossSeedInstanceId: next.crossSeedInstanceId ?? draft?.crossSeedInstanceId,
+      paths: next.baseDir === undefined ? draft?.paths ?? {} : { ...draft?.paths, [next.baseDir]: next.mappedPath ?? "" },
+    })
   }
 
   const busy = checking || testRoute.isPending || saveRoute.isPending || clearRoute.isPending
-  // Until the route list and the saved route are read, the rows have empty paths, and a save would erase the route.
-  // A refetch keeps the old cached rows, so a save or a clear waits for it too,
-  // and a failed refetch keeps Save off: another tab can have changed the route.
   const routeRead = routesRead && !isFetchingRoute && !routeReadFailed && (saved === undefined || savedRoute !== undefined)
   const canSubmit = disabledReason === undefined && crossSeedInstanceId !== undefined && rows.length > 0 && overlap === undefined && routeRead && !busy
   const testResult = testRoute.data
@@ -253,7 +244,6 @@ export function CrossSeedRouteForm({ instance, localWrite }: { instance: Instanc
     </div>
   )
 
-  // Without a saved route, a turned-off picker is all there is to show.
   if (disabledReason && !saved) {
     return (
       <div className="space-y-4">
@@ -271,12 +261,12 @@ export function CrossSeedRouteForm({ instance, localWrite }: { instance: Instanc
       {savedRoute?.brokenRule && (
         <Alert variant="destructive">
           <AlertTriangle className="h-4 w-4" />
-          <AlertDescription>{t("routeForm.brokenRule", { reason: savedRoute.brokenRule })}</AlertDescription>
+          <AlertDescription>{t("routeForm.brokenRule", { reason: incognito.reason(savedRoute.brokenRule) })}</AlertDescription>
         </Alert>
       )}
 
       {crossSeedInstanceId !== undefined && (isLoadingRoute ? (
-        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+        <LoadingNote className="flex"><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin text-muted-foreground" /></LoadingNote>
       ) : (
         <div className="space-y-3">
           <div className="flex items-center gap-1.5">
@@ -288,30 +278,30 @@ export function CrossSeedRouteForm({ instance, localWrite }: { instance: Instanc
               key={row.baseDir}
               baseDir={row.baseDir}
               crossSeedInstanceId={crossSeedInstanceId}
+              draft={draft?.paths[row.baseDir] !== undefined}
               value={row.mappedPath}
               onChange={(mappedPath) => edit({ baseDir: row.baseDir, mappedPath })}
               disabled={disabledReason !== undefined || busy}
             />
           ))}
           {overlap && (
-            <p className="text-xs text-destructive">{t("routeForm.overlap", { first: overlap[0], second: overlap[1] })}</p>
+            <p className="text-xs text-destructive">{t("routeForm.overlap", { first: incognito.savePath(overlap[0]), second: incognito.savePath(overlap[1]) })}</p>
           )}
 
           {testResult?.crossSeedUnavailable ? (
             <div className="text-sm text-destructive">
               <p>{t("routeStatus.unavailable")}</p>
-              {/* The backend message starts with the same label. */}
-              <p className="text-xs text-muted-foreground">{testResult.crossSeedUnavailable.replace(/^Cross-seed instance unavailable: /, "")}</p>
+              <p className="text-xs text-muted-foreground">{incognito.reason(testResult.crossSeedUnavailable.replace(/^Cross-seed instance unavailable: /, ""))}</p>
             </div>
           ) : testResult && (
             <ul className="space-y-1 text-sm">
               {testResult.rows.map(result => (
                 <li key={result.baseDir} className={result.result === "sees" ? "text-primary" : "text-destructive"}>
-                  {t("routeForm.testResultRow", { baseDir: result.baseDir, listedPath: result.listedPath, result: t(testResultKeys[result.result]) })}
+                  {t("routeForm.testResultRow", { baseDir: incognito.savePath(result.baseDir), listedPath: incognito.savePath(result.listedPath), result: t(testResultKeys[result.result]) })}
                   {result.result === "seesFolderNotMarker" && (
                     <span className="block text-xs text-muted-foreground">{t("routeForm.markerHint")}</span>
                   )}
-                  {result.error && <span className="block text-xs text-muted-foreground">{result.error}</span>}
+                  {result.error && <span className="block text-xs text-muted-foreground">{incognito.reason(result.error)}</span>}
                 </li>
               ))}
             </ul>
@@ -319,73 +309,95 @@ export function CrossSeedRouteForm({ instance, localWrite }: { instance: Instanc
         </div>
       ))}
 
-      <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" onClick={() => testRoute.mutate()} disabled={!canSubmit}>
-          {testRoute.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" onClick={() => testRoute.mutate()} pending={testRoute.isPending} disabled={!canSubmit}>
           {t("routeForm.testRoute")}
         </Button>
-        <Button size="sm" onClick={handleSave} disabled={!canSubmit}>
-          {saveRoute.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+        <Button size="sm" onClick={handleSave} pending={saveRoute.isPending} disabled={!canSubmit}>
           {t("routeForm.saveRoute")}
         </Button>
         {saved && (
-          <Button size="sm" variant="destructive" onClick={handleClear} disabled={busy || isFetchingRoute}>
-            {clearRoute.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+          <Button size="sm" variant="destructive" onClick={handleClear} pending={clearRoute.isPending} disabled={busy || isFetchingRoute}>
             {t("routeForm.clearRoute")}
           </Button>
         )}
+        {draft !== null && <UnsavedMark />}
       </div>
+      {disabledReason === undefined && crossSeedInstanceId === undefined && (
+        <p className="text-xs text-muted-foreground">{t("routeForm.pickCrossSeedInstance")}</p>
+      )}
 
       <RouteProtectionConfirmDialog
         open={confirm !== null}
         onOpenChange={(open) => { if (!open) setConfirm(null) }}
-        onConfirm={() => (confirm?.clear ? clearRoute : saveRoute).mutate()}
+        onConfirm={() => confirm?.clear ? clearRoute.mutateAsync() : confirm ? saveRoute.mutateAsync(confirm.target) : undefined}
+        retryCheck={confirm ? {
+          sourceId: instance.id,
+          isUnchanged: current => confirm.clear
+            ? current !== null && (confirm.route ? sameCrossSeedRoute(current, confirm.route) : current.crossSeedInstanceId === confirm.crossSeedInstanceId)
+            : sameCrossSeedRoute(current, confirm.expected),
+          isApplied: current => confirm.clear
+            ? current === null
+            : sameCrossSeedRoute(current, confirm.target),
+          onUnchanged: current => queryClient.setQueryData(crossSeedRouteKey(instance), current),
+          onApplied: confirm.clear ? onCleared : onSaved,
+          onChanged: onRouteChanged,
+        } : undefined}
         sourceName={instance.name}
         crossSeedName={savedCrossSeed?.name ?? ""}
-        // A failed read makes the count unknown, also over an older cached read.
         routedTorrents={routeReadFailed || confirm?.countUnknown ? null : confirmRows && countRoutedTorrents(confirmRows)}
         clear={confirm?.clear}
+        confirmLabel={t(confirm?.clear ? "routeForm.clearRoute" : "routeForm.saveRoute")}
       />
     </div>
   )
 }
 
-// One base folder row: the path where the Cross-seed instance sees it, with
-// folder suggestions from the Cross-seed instance.
-function RoutePathInput({ baseDir, crossSeedInstanceId, value, onChange, disabled }: {
+function RoutePathInput({ baseDir, crossSeedInstanceId, draft, value, onChange, disabled }: {
   baseDir: string
   crossSeedInstanceId: number
+  draft: boolean
   value: string
   onChange: (value: string) => void
   disabled: boolean
 }) {
   const { t } = useTranslation("crossseed")
-  // Unique in the page: two Source instances can share a Cross-seed instance and a base folder.
+  const incognito = useIncognito()
+  const path = useIncognitoInput(incognito, "savePath", value, draft, onChange)
+  const [waitingForSeparator, setWaitingForSeparator] = useState(false)
   const id = useId()
   const { data: capabilities } = useInstanceCapabilities(crossSeedInstanceId)
   const suggestsFolders = capabilities?.supportsPathAutocomplete ?? false
   const { suggestions, handleInputChange, handleSelect, handleKeyDown, handleBlur, highlightedIndex, showSuggestions, inputRef, listRef } =
-    usePathAutocomplete(onChange, crossSeedInstanceId)
+    usePathAutocomplete(path.pick, crossSeedInstanceId)
+  const suggestionLabel = (entry: string) => incognito.savePath(incognito.on && !endsWithSeparator(entry) ? entry + pathSeparator(entry) : entry)
+
+  const change = (next: string) => {
+    const wait = incognito.on && (path.hidden || waitingForSeparator) && lastSeparatorIndex(next) < 0
+    setWaitingForSeparator(wait)
+    path.edit(next)
+    if (suggestsFolders) handleInputChange(wait ? "" : next)
+  }
 
   return (
     <div className="space-y-1">
-      <Label htmlFor={id} className="text-xs text-muted-foreground">{baseDir}</Label>
+      <Label htmlFor={id} size="sm" className="text-muted-foreground">{incognito.savePath(baseDir)}</Label>
       <Input
-        ref={inputRef}
+        ref={input => {
+          inputRef.current = input
+          path.clearOnDelete(input, change)
+        }}
         id={id}
         autoComplete="off"
         spellCheck={false}
-        value={value}
+        value={path.value}
         disabled={disabled}
-        placeholder={t("routeForm.samePathPlaceholder")}
-        onChange={(e) => {
-          onChange(e.target.value)
-          if (suggestsFolders) handleInputChange(e.target.value)
-        }}
-        onKeyDown={handleKeyDown}
+        placeholder={path.placeholder ?? t("routeForm.samePathPlaceholder")}
+        onChange={event => change(event.target.value)}
+        onKeyDown={waitingForSeparator ? undefined : handleKeyDown}
         onBlur={handleBlur}
       />
-      {suggestsFolders && showSuggestions && (
+      {suggestsFolders && !waitingForSeparator && showSuggestions && (
         <div className="relative">
           <div ref={listRef} className="absolute left-0 right-0 z-50 mt-1 rounded-md border bg-popover text-popover-foreground shadow-md">
             <div className="max-h-55 overflow-y-auto py-1">
@@ -397,7 +409,7 @@ function RoutePathInput({ baseDir, crossSeedInstanceId, value, onChange, disable
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => handleSelect(entry)}
                 >
-                  <TruncatedText className="block text-left" openOnTap={false}>{entry}</TruncatedText>
+                  <TruncatedText className="block text-left" openOnTap={false}>{suggestionLabel(entry)}</TruncatedText>
                 </button>
               ))}
             </div>

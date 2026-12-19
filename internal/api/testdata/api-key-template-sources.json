@@ -1,0 +1,34 @@
+{
+  "quiRoutesOnly": ["autobrr", "arrDirScan"],
+  "tools": [
+    {
+      "name": "dashbrr",
+      "repo": "autobrr/dashbrr",
+      "ref": "develop",
+      "templates": ["dashbrr"],
+      "files": {
+        "internal/services/qui/qui.go": "6944c6a268415ccec73c94c2b5bab954f8df6eef",
+        "internal/api/handlers/poller.go": "7ae0b0a393164a0d98d70f8fcd00acd74e8c6ef3"
+      }
+    },
+    {
+      "name": "Homepage",
+      "repo": "gethomepage/homepage",
+      "ref": "dev",
+      "templates": ["homepage"],
+      "files": {
+        "src/widgets/qui/widget.js": "31b9f7f6f42bb81cb959f841dec46a4a284e9815",
+        "src/widgets/qui/component.jsx": "457086e03d2d7f7d4e32918971598ffc52bdce00"
+      }
+    },
+    {
+      "name": "qui-extension",
+      "repo": "autobrr/qui-extension",
+      "ref": "main",
+      "templates": ["quiExtension", "quiExtensionCrossSeed"],
+      "files": {
+        "lib/api.ts": "e2786c30261c85c436215affc35ddc6ca50016c2"
+      }
+    }
+  ]
+}

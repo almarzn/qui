@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { TorrentSelectionProvider } from "@/contexts/TorrentSelectionContext"
+import { TorrentSelectionProvider, useTorrentSelectionContext } from "@/contexts/TorrentSelectionContext"
 import { type SelectionRow, type UseTorrentSelectionParams, useTorrentSelection } from "@/hooks/torrent-table/useTorrentSelection"
 import { COLLAPSED_COPY_GROUPS } from "@/lib/copy-groups"
 import { makeTorrent } from "@/test/mockTorrent"
@@ -52,6 +52,7 @@ describe("useTorrentSelection — read-only mode", () => {
     act(() => result.current.selectAll())
     act(() => result.current.handleCheckboxChange(DEFAULT_TORRENTS[0], "0", true))
     act(() => result.current.selectOnly(DEFAULT_TORRENTS[1], 1))
+    act(() => result.current.extendRange({ startKey: "h0", cursorKey: "h1", rangeKeys: ["h0", "h1"] }, 1))
     expect(result.current.hasSelection).toBe(false)
   })
 })
@@ -76,7 +77,6 @@ describe("useTorrentSelection — shift-click anchor", () => {
     expect(result.current.lastSelectedIndexRef.current).toBeNull()
   })
 
-  // regression: #3930
   it.each([
     ["Group copies turns off", true, false],
     ["grouped rows arrive after Grouping…", false, true],
@@ -86,6 +86,14 @@ describe("useTorrentSelection — shift-click anchor", () => {
     expect(result.current.lastSelectedIndexRef.current).toBe(1)
     rerender(props(DEFAULT_TORRENTS, { groupedRows: after }))
     expect(result.current.lastSelectedIndexRef.current).toBeNull()
+  })
+  it("extends a range run and moves the anchor", () => {
+    const { result } = render()
+    act(() => result.current.selectOnly(DEFAULT_TORRENTS[0], 0))
+    act(() => result.current.extendRange({ startKey: "h0", cursorKey: "h1", rangeKeys: ["h0", "h1"] }, 1))
+    expect([...result.current.selectedKeys].sort()).toEqual(["h0", "h1"])
+    expect(result.current.rangeRun).toMatchObject({ startKey: "h0", cursorKey: "h1" })
+    expect(result.current.lastSelectedIndexRef.current).toBe(1)
   })
 })
 
@@ -104,5 +112,25 @@ describe("useTorrentSelection — rows that are no longer visible", () => {
     rerender(props(DEFAULT_TORRENTS.slice(1)))
     expect(result.current.isAllSelected).toBe(true)
     expect([...result.current.excludedFromSelectAll]).toEqual(["h0"])
+  })
+})
+
+describe("useTorrentSelection — a filter change", () => {
+  it("keeps the row callbacks when nothing is ticked, and replaces them when it drops a tick", () => {
+    const { result } = renderHook(() => ({
+      table: useTorrentSelection(props(DEFAULT_TORRENTS)),
+      dispatch: useTorrentSelectionContext().dispatch,
+    }), { wrapper: TorrentSelectionProvider })
+
+    const untouched = result.current.table
+    act(() => result.current.dispatch({ type: "scope", scope: "stopped" }))
+    expect(result.current.table.isTorrentSelected).toBe(untouched.isTorrentSelected)
+    expect(result.current.table.handleSelectAll).toBe(untouched.handleSelectAll)
+
+    act(() => result.current.table.handleCheckboxChange(DEFAULT_TORRENTS[0], "0", true))
+    const ticked = result.current.table
+    act(() => result.current.dispatch({ type: "scope", scope: "seeding" }))
+    expect(result.current.table.isTorrentSelected).not.toBe(ticked.isTorrentSelected)
+    expect(result.current.table.isTorrentSelected(DEFAULT_TORRENTS[0])).toBe(false)
   })
 })

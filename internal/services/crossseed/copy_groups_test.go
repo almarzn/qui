@@ -24,8 +24,6 @@ import (
 
 var copyGroupTestKey = []byte("0123456789abcdef0123456789abcdef")
 
-// copyGroupFixture is one torrent for FindCopyGroups. files nil means the job
-// holds no file list for it.
 type copyGroupFixture struct {
 	instanceID                    int
 	hash, name, savePath, content string
@@ -33,8 +31,6 @@ type copyGroupFixture struct {
 	files                         qbt.TorrentFiles
 }
 
-// findCopyGroups runs FindCopyGroups over the fixtures and returns each group
-// as its sorted "instance|hash" members.
 func findCopyGroups(t *testing.T, svc *Service, fixtures ...copyGroupFixture) ([][]string, []CopyGroup) {
 	t.Helper()
 	return findCopyGroupsWithKey(t, svc, copyGroupTestKey, fixtures...)
@@ -49,7 +45,7 @@ func findCopyGroupsWithKey(t *testing.T, svc *Service, key []byte, fixtures ...c
 func findCopyGroupsAndLinks(t *testing.T, svc *Service, key []byte, fixtures ...copyGroupFixture) ([][]string, []CopyGroup, *CopyLinks) {
 	t.Helper()
 	if svc == nil {
-		svc = newTestService()
+		svc = newTestService(t)
 	}
 	torrents, files := copyGroupInput(fixtures...)
 	groups, links, err := svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), nil, nil, key)
@@ -87,8 +83,6 @@ func copyGroupInput(fixtures ...copyGroupFixture) (map[int][]qbittorrent.CrossIn
 	return torrents, files
 }
 
-// heldCopyGroupFiles answers FindCopyGroups from files. It adds each torrent
-// that the call asks for to asked, as "instance|hash".
 func heldCopyGroupFiles(files map[int]map[string]qbt.TorrentFiles, asked *[]string) CopyGroupFiles {
 	return func(_ context.Context, instanceID int, torrents []qbittorrent.CrossInstanceTorrentView) (map[string]qbt.TorrentFiles, error) {
 		out := make(map[string]qbt.TorrentFiles, len(torrents))
@@ -248,10 +242,7 @@ func TestFindCopyGroups(t *testing.T) {
 
 func TestFindCopyGroups_ReadsOnlyTheHeldFileLists(t *testing.T) {
 	a, b, c := cgHash('a'), cgHash('b'), cgHash('c')
-	// The client would return a list for b, and nothing for the files of the
-	// season folder that only the held list gives.
-	svc := newTestService()
-	svc.syncManager = &tierSyncManager{files: map[string]qbt.TorrentFiles{b: cgPackFiles()}}
+	svc := testService(t, Parts{Sync: &tierSyncManager{files: map[string]qbt.TorrentFiles{b: cgPackFiles()}}})
 	seasonFiles := qbt.TorrentFiles{
 		{Name: "Season 1/" + cgEpisode1, Size: 1000},
 		{Name: "Season 1/" + cgEpisode2, Size: 2000},
@@ -281,11 +272,10 @@ func TestFindCopyGroups_AsksOnlyForTheListsOfPossibleCopies(t *testing.T) {
 	add(a, cgPack, "/data/a", cgPackFiles())
 	add(b, cgPack, "/data/b", cgPackFiles())
 	add(c, single, "/data/c", qbt.TorrentFiles{{Name: single + ".mkv", Size: 777}})
-	// The name of a season folder reads too little, so its files give the read.
 	add(d, "Season 1", "/data/d", qbt.TorrentFiles{{Name: "Season 1/" + cgEpisode1, Size: 1000}, {Name: "Season 1/" + cgEpisode2, Size: 2000}})
 
 	var asked []string
-	groups, _, err := newTestService().FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, &asked), nil, nil, copyGroupTestKey)
+	groups, _, err := newTestService(t).FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, &asked), nil, nil, copyGroupTestKey)
 	require.NoError(t, err)
 
 	require.Len(t, groups, 1)
@@ -294,9 +284,6 @@ func TestFindCopyGroups_AsksOnlyForTheListsOfPossibleCopies(t *testing.T) {
 	assert.Equal(t, []string{"1|" + a, "1|" + b, "1|" + d}, asked)
 }
 
-// The first read of an instance gets no file list for the torrents of the
-// other instances, so a flat folder there must cost its torrent count.
-// regression: #4024
 func TestFindCopyGroups_AnUnreadFlatFolderCostsItsTorrentCount(t *testing.T) {
 	const count = 300
 	torrents := map[int][]qbittorrent.CrossInstanceTorrentView{}
@@ -311,7 +298,7 @@ func TestFindCopyGroups_AnUnreadFlatFolderCostsItsTorrentCount(t *testing.T) {
 			InstanceID:  1,
 		})
 	}
-	svc := newTestService()
+	svc := newTestService(t)
 
 	allocs := testing.AllocsPerRun(1, func() {
 		groups, _, err := svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(nil, nil), nil, nil, copyGroupTestKey)
@@ -319,7 +306,6 @@ func TestFindCopyGroups_AnUnreadFlatFolderCostsItsTorrentCount(t *testing.T) {
 		require.Empty(t, groups)
 	})
 
-	// A pick for each pair of torrents takes over 1,500 allocations for each torrent.
 	assert.Less(t, allocs/count, 300.0)
 }
 
@@ -335,22 +321,17 @@ func TestFindCopyGroups_ACopyThatHoldsSomeFilesSharesThemButStaysOutOfTheGroup(t
 	members, _, links := findCopyGroupsAndLinks(t, nil, copyGroupTestKey,
 		fixture(a, cgPack, "/data", cgPackFiles(episode3)),
 		fixture(c, cgPack, "/data/b", cgPackFiles(episode3)),
-		// b holds two of the three episodes.
 		fixture(b, cgPack, "/links", cgPackFiles()),
-		// d is another release with files of the same sizes.
 		fixture(d, other, "/data", qbt.TorrentFiles{
 			{Name: other + "/Quiet.Meadow.S01E01.1080p.WEB.h264-OTHER.mkv", Size: 1000},
 			{Name: other + "/Quiet.Meadow.S01E02.1080p.WEB.h264-OTHER.mkv", Size: 2000},
 			{Name: other + "/Quiet.Meadow.S01E03.1080p.WEB.h264-OTHER.mkv", Size: 500},
 		}),
-		// e skips the third episode, so qBittorrent holds only two of its files.
 		copyGroupFixture{instanceID: 1, hash: e, name: cgPack, savePath: "/data/e", content: "/data/e/" + cgPack, files: skipped},
-		// f holds only an extra file, and skips the episode of the size that a holds.
 		copyGroupFixture{instanceID: 1, hash: f, name: cgPack, savePath: "/data/f", content: "/data/f/" + cgPack, files: qbt.TorrentFiles{
 			{Name: cgPack + "/Harbor.Watch.S01E03.1080p.WEB.h264-GRP.mkv", Size: 500},
 			{Name: cgPack + "/Harbor.Watch.S01.Extras.mkv", Size: 777, Priority: 1},
 		}},
-		// g has another name, but it uses the files of a. Only a links it to b.
 		copyGroupFixture{instanceID: 1, hash: g, name: "Calm.Orchard.S01.1080p.WEB.h264-THIRD", savePath: "/data", content: "/data/" + cgPack, files: wanted(cgPackFiles(episode3))},
 	)
 	require.Equal(t, [][]string{{"1|" + a, "1|" + c, "1|" + e, "1|" + g}}, members, "only the copies with equal file sizes group")
@@ -369,9 +350,7 @@ func TestFindCopyGroups_AnEpisodeSharesItsFileWithItsSeasonPack(t *testing.T) {
 	members, _, links := findCopyGroupsAndLinks(t, nil, copyGroupTestKey,
 		copyGroupFixture{instanceID: 1, hash: a, name: cgPack, savePath: "/data", content: "/data/" + cgPack, files: wanted(cgPackFiles())},
 		episode(b, "Harbor.Watch.S01E01.1080p.WEB.h264-GRP", "/links", 1000),
-		// c is the first episode of the next season, with a file of the same size.
 		episode(c, "Harbor.Watch.S02E01.1080p.WEB.h264-GRP", "/links", 1000),
-		// d is the second episode from another source, with another size.
 		episode(d, "Harbor.Watch.S01E02.1080p.WEB.h264-GRP", "/links", 1999),
 	)
 	require.Empty(t, members, "a pack and its episode are not copies")
@@ -381,8 +360,6 @@ func TestFindCopyGroups_AnEpisodeSharesItsFileWithItsSeasonPack(t *testing.T) {
 	}, partHolders(links.parts), "the pack and its first episode share one file, and c and d share nothing")
 }
 
-// A call that starts from the links of the call before it must find the groups
-// that a call with no links finds, after each change of the library.
 func TestFindCopyGroups_LinksGiveTheGroupsOfAFullSearch(t *testing.T) {
 	type release struct {
 		name  string
@@ -408,7 +385,6 @@ func TestFindCopyGroups_LinksGiveTheGroupsOfAFullSearch(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	place := func(tr *torrent, r release, folder string) {
 		tr.files = wanted(r.files)
-		// qBittorrent gives the content path from the files, not from the name.
 		root, _, _ := strings.Cut(r.files[0].Name, "/")
 		tr.view.Name, tr.view.SavePath, tr.view.ContentPath = r.name, folder, folder+"/"+root
 		tr.view.Size = sourceFilesTotalSize(r.files)
@@ -436,7 +412,7 @@ func TestFindCopyGroups_LinksGiveTheGroupsOfAFullSearch(t *testing.T) {
 		return out
 	}
 
-	svc := newTestService()
+	svc := newTestService(t)
 	var links *CopyLinks
 	grouped, split := 0, 0
 	for step := range 400 {
@@ -453,7 +429,6 @@ func TestFindCopyGroups_LinksGiveTheGroupsOfAFullSearch(t *testing.T) {
 			tr := pick()
 			delete(library, cacheKeyForTorrentFiles(tr.view.InstanceID, tr.view.Hash))
 		case op < 8:
-			// A move or a rename gives the torrent a new torrent value, as a sync does.
 			tr := pick()
 			moved := *tr.view.Torrent
 			tr.view.TorrentView = &qbittorrent.TorrentView{Torrent: &moved}
@@ -489,8 +464,6 @@ func TestFindCopyGroups_LinksGiveTheGroupsOfAFullSearch(t *testing.T) {
 	require.Greater(t, split, 100, "the library must hold Shared parts in most steps")
 }
 
-// wanted returns the files with the priority that qBittorrent gives a file
-// that it downloads.
 func wanted(files qbt.TorrentFiles) qbt.TorrentFiles {
 	out := slices.Clone(files)
 	for i := range out {
@@ -499,8 +472,6 @@ func wanted(files qbt.TorrentFiles) qbt.TorrentFiles {
 	return out
 }
 
-// partHolders gives each Shared part as its size and its sorted holders, so
-// two results compare without their part ids.
 func partHolders(parts map[int]map[string][]qbittorrent.SharedPart) []string {
 	holders := map[qbittorrent.SharedPart][]string{}
 	for instanceID, byHash := range parts {
@@ -525,7 +496,6 @@ func TestFindCopyGroups_AsksOnlyForTheChangedTorrentsAndTheirCopies(t *testing.T
 	torrents := map[int][]qbittorrent.CrossInstanceTorrentView{}
 	files := map[int]map[string]qbt.TorrentFiles{1: {}}
 	add := func(hash, name, folder string, list qbt.TorrentFiles) {
-		// The content path is the folder of the files, so two names can share it.
 		content, _, _ := strings.Cut(list[0].Name, "/")
 		torrents[1] = append(torrents[1], qbittorrent.CrossInstanceTorrentView{
 			TorrentView: &qbittorrent.TorrentView{Torrent: &qbt.Torrent{Hash: hash, Name: name, SavePath: folder, ContentPath: folder + "/" + content, Size: sourceFilesTotalSize(list)}},
@@ -533,7 +503,7 @@ func TestFindCopyGroups_AsksOnlyForTheChangedTorrentsAndTheirCopies(t *testing.T
 		})
 		files[1][hash] = list
 	}
-	svc := newTestService()
+	svc := newTestService(t)
 	var links *CopyLinks
 	search := func() (groups []CopyGroup, asked []string) {
 		var err error
@@ -543,8 +513,6 @@ func TestFindCopyGroups_AsksOnlyForTheChangedTorrentsAndTheirCopies(t *testing.T
 		return groups, asked
 	}
 
-	// a and b share a folder, c has its own, and the season folder f gives its
-	// read from its files.
 	add(a, cgPack, "/data", cgPackFiles())
 	add(b, "Harbor.Watch.S01.1080p.WEB.h264-OTHER", "/data", cgPackFiles())
 	add(c, cgPack, "/data/c", cgPackFiles())
@@ -569,7 +537,6 @@ func TestFindCopyGroups_AsksOnlyForTheChangedTorrentsAndTheirCopies(t *testing.T
 	require.Len(t, groups[0].Members, 4)
 }
 
-// regression: #4024
 func TestFindCopyGroups_ATorrentWhoseListNoLongerReadsLeavesItsGroup(t *testing.T) {
 	a, b, c := cgHash('a'), cgHash('b'), cgHash('c')
 	copyOf := func(hash string) qbittorrent.CrossInstanceTorrentView {
@@ -581,12 +548,11 @@ func TestFindCopyGroups_ATorrentWhoseListNoLongerReadsLeavesItsGroup(t *testing.
 	}
 	torrents := map[int][]qbittorrent.CrossInstanceTorrentView{1: {copyOf(a), copyOf(b)}}
 	files := map[int]map[string]qbt.TorrentFiles{1: {a: cgPackFiles(), b: cgPackFiles(), c: cgPackFiles()}}
-	svc := newTestService()
+	svc := newTestService(t)
 	groups, links, err := svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), nil, nil, copyGroupTestKey)
 	require.NoError(t, err)
 	require.Len(t, groups, 1)
 
-	// The new copy makes the search read a again, and that read gives no list.
 	delete(files[1], a)
 	torrents[1] = append(torrents[1], copyOf(c))
 	groups, _, err = svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), links, nil, copyGroupTestKey)
@@ -607,20 +573,18 @@ func TestFindCopyGroups_APackThatMovesKeepsTheFileOfItsEpisode(t *testing.T) {
 	episode := view(b, strings.TrimSuffix(cgEpisode1, ".mkv"), "/links", cgEpisode1, 1000)
 	torrents := map[int][]qbittorrent.CrossInstanceTorrentView{1: {view(a, cgPack, "/data", cgPack, 3000), episode}}
 	files := map[int]map[string]qbt.TorrentFiles{1: {a: wanted(cgPackFiles()), b: wanted(qbt.TorrentFiles{{Name: cgEpisode1, Size: 1000}})}}
-	svc := newTestService()
+	svc := newTestService(t)
 	_, links, err := svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), nil, nil, copyGroupTestKey)
 	require.NoError(t, err)
 	shared := []string{fmt.Sprintf("1000 [1|%s 1|%s]", a, b), fmt.Sprintf("2000 [1|%s]", a)}
 	require.Equal(t, shared, partHolders(links.parts))
 
-	// Only the pack changes, so the search does not compare the episode by its name again.
 	torrents[1] = []qbittorrent.CrossInstanceTorrentView{view(a, cgPack, "/moved", cgPack, 3000), episode}
 	_, links, err = svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), links, nil, copyGroupTestKey)
 	require.NoError(t, err)
 	require.Equal(t, shared, partHolders(links.parts))
 }
 
-// regression: #4041
 func TestFindCopyGroups_APackThatSkipsAFileNoLongerHoldsIt(t *testing.T) {
 	a, b := cgHash('a'), cgHash('b')
 	view := func(hash, name, content string, size, totalSize int64) qbittorrent.CrossInstanceTorrentView {
@@ -632,12 +596,11 @@ func TestFindCopyGroups_APackThatSkipsAFileNoLongerHoldsIt(t *testing.T) {
 	episode := view(b, strings.TrimSuffix(cgEpisode1, ".mkv"), cgEpisode1, 1000, 1000)
 	torrents := map[int][]qbittorrent.CrossInstanceTorrentView{1: {view(a, cgPack, cgPack, 3000, 3000), episode}}
 	files := map[int]map[string]qbt.TorrentFiles{1: {a: wanted(cgPackFiles()), b: wanted(qbt.TorrentFiles{{Name: cgEpisode1, Size: 1000}})}}
-	svc := newTestService()
+	svc := newTestService(t)
 	_, links, err := svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), nil, nil, copyGroupTestKey)
 	require.NoError(t, err)
 	require.Equal(t, []string{fmt.Sprintf("1000 [1|%s 1|%s]", a, b), fmt.Sprintf("2000 [1|%s]", a)}, partHolders(links.parts))
 
-	// The user deselects the second episode of the pack. Its total size stays.
 	skipped := wanted(cgPackFiles())
 	skipped[1].Priority = 0
 	files[1][a] = skipped
@@ -676,4 +639,191 @@ func TestFindCopyGroups_GroupID(t *testing.T) {
 		require.Len(t, otherKey, 1)
 		assert.NotEqual(t, before[0].ID, otherKey[0].ID)
 	})
+}
+
+func TestFindCopyGroups_ARetainedSharedLinkUsesTheFreshWantedSizes(t *testing.T) {
+	a, b, c := cgHash('a'), cgHash('b'), cgHash('c')
+	episode3 := qbt.TorrentFile{Name: cgPack + "/Harbor.Watch.S01E03.1080p.WEB.h264-GRP.mkv", Size: 3000}
+	before := wanted(cgPackFiles(episode3))
+	before[2].Priority = 0
+	fixture := func(hash string, files qbt.TorrentFiles) copyGroupFixture {
+		return copyGroupFixture{instanceID: 1, hash: hash, name: cgPack, savePath: "/data/" + hash[:1], content: "/data/" + hash[:1] + "/" + cgPack, files: files}
+	}
+	torrents, files := copyGroupInput(fixture(a, before), fixture(c, wanted(cgPackFiles()[:1])))
+	svc := newTestService(t)
+	_, links, err := svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), nil, nil, copyGroupTestKey)
+	require.NoError(t, err)
+	require.Equal(t, []string{fmt.Sprintf("1000 [1|%s 1|%s]", a, c), fmt.Sprintf("2000 [1|%s]", a)}, partHolders(links.parts))
+
+	after := wanted(cgPackFiles(episode3))
+	after[0].Priority, after[1].Priority = 0, 0
+	files[1][a] = after
+	added, addedFiles := copyGroupInput(fixture(b, wanted(qbt.TorrentFiles{{Name: cgPack + "/Harbor.Watch.S01.Extras.mkv", Size: 700}})))
+	torrents[1] = append(torrents[1], added[1]...)
+	files[1][b] = addedFiles[1][b]
+	_, links, err = svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), links, nil, copyGroupTestKey)
+	require.NoError(t, err)
+	require.NotContains(t, partHolders(links.parts), fmt.Sprintf("1000 [1|%s 1|%s]", a, c), "a no longer wants its 1000-byte file")
+}
+
+func TestFindCopyGroups_ASliceThatCannotReadATorrentDropsItsEarlierLinks(t *testing.T) {
+	a, b, c := cgHash('a'), cgHash('b'), cgHash('c')
+	fixture := func(hash string) copyGroupFixture {
+		return copyGroupFixture{instanceID: 1, hash: hash, name: cgPack, savePath: "/data/" + hash[:1], content: "/data/" + hash[:1] + "/" + cgPack, files: wanted(cgPackFiles())}
+	}
+	torrents, files := copyGroupInput(fixture(a), fixture(b), fixture(c))
+	reads := 0
+	read := func(ctx context.Context, instanceID int, list []qbittorrent.CrossInstanceTorrentView) (map[string]qbt.TorrentFiles, error) {
+		out, err := heldCopyGroupFiles(files, nil)(ctx, instanceID, list)
+		if _, ok := out[c]; ok {
+			if reads++; reads > 1 {
+				delete(out, c)
+			}
+		}
+		return out, err
+	}
+	nextSlices := 0
+	groups, _, err := newTestService(t).findCopyGroups(t.Context(), torrents, read, nil, nil, copyGroupTestKey, 1, func() { nextSlices++ })
+	require.NoError(t, err)
+	require.Equal(t, 2, nextSlices, "each torrent reads in its own slice")
+	require.Len(t, groups, 1)
+	assert.ElementsMatch(t, []qbittorrent.CopyGroupMember{{InstanceID: 1, Hash: a}, {InstanceID: 1, Hash: b}}, groups[0].Members, "c stays ungrouped after a read that fails")
+}
+
+func TestFindCopyGroups_SlicesTheChangedTorrents(t *testing.T) {
+	movie := func(i int, folder string) copyGroupFixture {
+		name := fmt.Sprintf("Quiet.Harbor.%02d.2019.1080p.BluRay.x264-GRP", i)
+		return copyGroupFixture{
+			instanceID: 1, hash: fmt.Sprintf("%040x", i+1), name: name, savePath: folder, content: folder + "/" + name,
+			files: wanted(qbt.TorrentFiles{{Name: name + "/" + name + ".mkv", Size: int64(5000 + i)}}),
+		}
+	}
+	movies := func(n int) []copyGroupFixture {
+		out := make([]copyGroupFixture, 0, n)
+		for i := range n {
+			out = append(out, movie(i, fmt.Sprintf("/data/%d", i)))
+		}
+		return out
+	}
+	sharedFolders := movies(6)
+	for i := range 4 {
+		shared := sharedFolders[i-i%2]
+		sharedFolders[i].savePath, sharedFolders[i].content = shared.savePath, shared.content
+	}
+	tests := []struct {
+		name       string
+		fixtures   []copyGroupFixture
+		sliceFrom  int
+		nextSlices int
+	}{
+		{name: "as many changed torrents as the limit read in one pass", fixtures: movies(3), sliceFrom: 3, nextSlices: 0},
+		{name: "ten changed torrents read in five slices of two", fixtures: movies(10), sliceFrom: 1, nextSlices: 4},
+		{name: "the torrents of a shared folder read in one slice", fixtures: sharedFolders, sliceFrom: 1, nextSlices: 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			torrents, files := copyGroupInput(tc.fixtures...)
+			nextSlices := 0
+			_, _, err := newTestService(t).findCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), nil, nil, copyGroupTestKey, tc.sliceFrom, func() { nextSlices++ })
+			require.NoError(t, err)
+			require.Equal(t, tc.nextSlices, nextSlices)
+		})
+	}
+}
+
+func TestFindCopyGroups_APackAndAnEpisodeShareOnlyOnTheSameDate(t *testing.T) {
+	a, b := cgHash('a'), cgHash('b')
+	const (
+		datedPack      = "Harbor.Watch.S01.2025.03.10.1080p.WEB.h264-GRP"
+		undatedPack    = "Harbor.Watch.S01.1080p.WEB.h264-GRP"
+		datedEpisode   = "Harbor.Watch.S01E01.2025.03.10.1080p.WEB.h264-GRP"
+		undatedEpisode = "Harbor.Watch.S01E01.1080p.WEB.h264-GRP"
+	)
+	fixtures := func(pack, episode string) []copyGroupFixture {
+		return []copyGroupFixture{
+			{instanceID: 1, hash: a, name: pack, savePath: "/data/a", content: "/data/a/" + pack, files: wanted(qbt.TorrentFiles{
+				{Name: pack + "/" + episode + ".mkv", Size: 1000},
+				{Name: pack + "/Harbor.Watch.S01E02.1080p.WEB.h264-GRP.mkv", Size: 2000},
+			})},
+			{instanceID: 1, hash: b, name: episode, savePath: "/data/b", content: "/data/b/" + episode + ".mkv", files: wanted(qbt.TorrentFiles{
+				{Name: episode + ".mkv", Size: 1000},
+			})},
+		}
+	}
+	shares := []string{fmt.Sprintf("1000 [1|%s 1|%s]", a, b), fmt.Sprintf("2000 [1|%s]", a)}
+	tests := []struct {
+		name          string
+		pack, episode string
+		want          []string
+	}{
+		{name: "a pack and an episode of the same date", pack: datedPack, episode: datedEpisode, want: shares},
+		{name: "a pack and an episode without a date", pack: undatedPack, episode: undatedEpisode, want: shares},
+		{name: "a dated pack and an episode without a date", pack: datedPack, episode: undatedEpisode},
+		{name: "a pack without a date and a dated episode", pack: undatedPack, episode: datedEpisode},
+	}
+	for _, tc := range tests {
+		for _, sliceFrom := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, slice from %d", tc.name, sliceFrom), func(t *testing.T) {
+				torrents, files := copyGroupInput(fixtures(tc.pack, tc.episode)...)
+				_, links, err := newTestService(t).findCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), nil, nil, copyGroupTestKey, sliceFrom, func() {})
+				require.NoError(t, err)
+				if tc.want == nil {
+					require.Empty(t, links.parts)
+					return
+				}
+				require.Equal(t, tc.want, partHolders(links.parts))
+			})
+		}
+	}
+}
+
+func TestFindCopyGroups_ASlicedPackReadsAnEarlierEpisodeOnce(t *testing.T) {
+	a, b := cgHash('a'), cgHash('b')
+	const (
+		episode = "Harbor.Watch.S01E01.1080p.WEB.h264-GRP"
+		pack    = "harbor.watch.S01.1080p.WEB.h264-GRP"
+	)
+	torrents, files := copyGroupInput(
+		copyGroupFixture{instanceID: 1, hash: a, name: pack, savePath: "/data/a", content: "/data/a/" + pack, files: wanted(qbt.TorrentFiles{
+			{Name: pack + "/" + episode + ".mkv", Size: 1000},
+			{Name: pack + "/Harbor.Watch.S01E02.1080p.WEB.h264-GRP.mkv", Size: 2000},
+		})},
+		copyGroupFixture{instanceID: 1, hash: b, name: episode, savePath: "/data/b", content: "/data/b/" + episode + ".mkv", files: wanted(qbt.TorrentFiles{
+			{Name: episode + ".mkv", Size: 1000},
+		})},
+	)
+	var asked []string
+	nextSlices := 0
+	_, links, err := newTestService(t).findCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, &asked), nil, nil, copyGroupTestKey, 1, func() { nextSlices++ })
+	require.NoError(t, err)
+	require.Equal(t, 1, nextSlices, "the episode sorts first and reads in the first slice")
+	require.Equal(t, []string{fmt.Sprintf("1000 [1|%s 1|%s]", a, b), fmt.Sprintf("2000 [1|%s]", a)}, partHolders(links.parts))
+	assert.ElementsMatch(t, []string{"1|" + a, "1|" + b}, asked, "the pack's slice does not read the episode again")
+}
+
+func TestFindCopyGroups_IncrementalFindsACopyByItsNameAlone(t *testing.T) {
+	u, c := cgHash('a'), cgHash('c')
+	const name = "Disc.1"
+	disc := func(hash string, files qbt.TorrentFiles) copyGroupFixture {
+		return copyGroupFixture{instanceID: 1, hash: hash, name: name, savePath: "/data/" + hash[:1], content: "/data/" + hash[:1] + "/" + name, files: wanted(files)}
+	}
+	fixtures := make([]copyGroupFixture, 0, 7)
+	fixtures = append(fixtures, disc(u, qbt.TorrentFiles{{Name: name + "/01.m2ts", Size: 1000}, {Name: name + "/02.m2ts", Size: 2000}}))
+	for i := range 6 {
+		movie := fmt.Sprintf("Quiet.Harbor.%02d.2019.1080p.BluRay.x264-GRP", i)
+		fixtures = append(fixtures, copyGroupFixture{
+			instanceID: 1, hash: fmt.Sprintf("%040x", i+1), name: movie, savePath: fmt.Sprintf("/data/%d", i), content: fmt.Sprintf("/data/%d/%s", i, movie),
+			files: wanted(qbt.TorrentFiles{{Name: movie + "/" + movie + ".mkv", Size: int64(5000 + i)}}),
+		})
+	}
+	svc := newTestService(t)
+	torrents, files := copyGroupInput(fixtures...)
+	_, links, err := svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), nil, nil, copyGroupTestKey)
+	require.NoError(t, err)
+
+	torrents, files = copyGroupInput(append(fixtures, disc(c, qbt.TorrentFiles{{Name: name + "/01.m2ts", Size: 1000}}))...)
+	_, links, err = svc.FindCopyGroups(t.Context(), torrents, heldCopyGroupFiles(files, nil), links, nil, copyGroupTestKey)
+	require.NoError(t, err)
+	require.Equal(t, []string{fmt.Sprintf("1000 [1|%s 1|%s]", u, c), fmt.Sprintf("2000 [1|%s]", u)}, partHolders(links.parts),
+		"the new disc shares a name and nothing else with the old one")
 }

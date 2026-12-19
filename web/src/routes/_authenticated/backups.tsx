@@ -3,13 +3,18 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { InstanceBackups } from "@/pages/InstanceBackups"
+import { BackupsPending } from "@/components/layout/PendingPages"
+import { lazyPage } from "@/lib/lazy-route"
+import { warmWhenSignedIn } from "@/lib/query-client"
 import { createFileRoute } from "@tanstack/react-router"
 
 export const Route = createFileRoute("/_authenticated/backups")({
-  component: BackupsRoute,
+  staticData: {
+    title: { titleKey: "nav.backups", titleNs: "common" },
+  },
+  loader: ({ context }) => warmWhenSignedIn(context.queryClient, (client) => {
+    void import("@/components/layout/page-warm").then(m => m.warmBackups(client))
+  }),
+  component: lazyPage(() => import("@/pages/InstanceBackups"), "InstanceBackups", ["instances"]),
+  pendingComponent: BackupsPending,
 })
-
-function BackupsRoute() {
-  return <InstanceBackups />
-}

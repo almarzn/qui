@@ -4,64 +4,91 @@
  */
 
 import { AlertTriangle, ArrowRight, Download, ExternalLink, Info, Loader2 } from "lucide-react"
+import { useRef } from "react"
 import { useTranslation } from "react-i18next"
 
-import {
-  AlertDialog,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from "@/components/ui/alert-dialog"
+import { DialogActions } from "@/components/kit/DialogActions"
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
+import { useReturnFocus } from "@/components/kit/use-return-focus"
+import { Elapsed } from "@/components/settings/Elapsed"
+import { useUpdateGuidance } from "@/components/settings/update-guidance"
 import { Button } from "@/components/ui/button"
+import { LoadingNote } from "@/components/ui/loading-note"
+import { Progress } from "@/components/ui/progress"
 import type { SelfUpdate } from "@/hooks/useSelfUpdate"
 
 interface InstallUpdateButtonProps {
-  // The parent owns the hook and renders its RestartOverlay outside the
-  // ["latest-version"] condition: that query turns null while qui is down.
   selfUpdate: SelfUpdate
-  // The request installs this tag, so the notes the user reads match what
-  // qui installs.
-  release: { tag_name: string; html_url: string }
+  release: { tag_name: string }
   className?: string
+  onShowNotes?: () => void
 }
 
-export function InstallUpdateButton({ selfUpdate, release, className }: InstallUpdateButtonProps) {
+export function InstallUpdateButton({ selfUpdate, release, className, onShowNotes }: InstallUpdateButtonProps) {
   const { t } = useTranslation("settings")
+  const returnFocus = useReturnFocus()
+  const cancelRef = useRef<HTMLButtonElement>(null)
   const {
-    selfUpdateAvailable, selfUpdateUnavailableReason, supportChecking, supportCheckFailed, retrySupportCheck,
-    currentVersion, confirmOpen, setConfirmOpen, install, pending, error,
+    selfUpdateAvailable, supportChecking, supportCheckFailed, retrySupportCheck,
+    currentVersion, confirmOpen, setConfirmOpen, install, pending, error, progress, overlay,
   } = selfUpdate
   const supported = selfUpdateAvailable && !supportCheckFailed && !supportChecking
-  const guidanceByReason = {
-    container: { reason: t("application.update.unavailable.container.reason"), step: t("application.update.unavailable.container.step"), url: "https://getqui.com/docs/getting-started/docker/" },
-    disabled: { reason: t("application.update.unavailable.disabled.reason"), step: t("application.update.unavailable.disabled.step"), url: "https://getqui.com/docs/configuration/reference/#settings" },
-    development: { reason: t("application.update.unavailable.development.reason"), step: t("application.update.unavailable.development.step"), url: "https://getqui.com/docs/getting-started/installation/#manual-download" },
-    directory: { reason: t("application.update.unavailable.directory.reason"), step: t("application.update.unavailable.directory.step"), url: "https://getqui.com/docs/getting-started/installation/#updating" },
-  }
-  const guidance = selfUpdateUnavailableReason ? guidanceByReason[selfUpdateUnavailableReason] : undefined
+  const { guidance, howTo } = useUpdateGuidance(selfUpdate)
+  const version = release.tag_name
+  const percent = progress?.stage === "downloading" && progress.totalBytes > 0 ? Math.min(100, Math.floor(progress.receivedBytes * 100 / progress.totalBytes)) : undefined
+  const stageText = progress?.stage === "checking" ? t("application.update.stages.checking", { version })
+    : percent !== undefined ? t("application.update.stages.downloadingPercent", { version, percent })
+      : progress?.stage === "installing" ? t("application.update.stages.installing", { version })
+        : t("application.update.stages.downloading", { version })
 
+  const focusCancel = (event: Event) => {
+    event.preventDefault()
+    returnFocus.remember()
+    cancelRef.current?.focus()
+  }
+
+  const restoreFocus = (event: Event) => {
+    if (overlay !== "hidden") {
+      event.preventDefault()
+      return
+    }
+    returnFocus.restore(event)
+  }
 
   return (
     <>
-      <Button variant="outline" size="sm" className={className} disabled={supportChecking} onClick={() => setConfirmOpen(true)}>
-        {supportChecking ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}
-        {t("application.update.button")}
+      <Button variant="outline" size="sm" className={className} pending={supportChecking} onClick={() => setConfirmOpen(true)}>
+        {howTo ? <Info /> : <Download />}
+        {howTo ? t("application.update.howTo") : t("application.update.button")}
       </Button>
-      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {supportChecking ? (
-                <span className="flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" aria-hidden />{t("application.update.support.checkingTitle")}</span>
-              ) : supportCheckFailed ? t("application.update.support.failedTitle") : supported ? t("application.update.confirmTitle") : t("application.update.button")}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {supportChecking ? t("application.update.support.checkingDescription") : supportCheckFailed ? t("application.update.support.failedDescription") : supported ? t("application.update.confirmDescription") : t("application.update.unavailable.description")}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
+      <ResponsiveDialog
+        kind="quick"
+        role="alertdialog"
+        size="default"
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        dismissible={!pending}
+        onOpenAutoFocus={focusCancel}
+        onCloseAutoFocus={restoreFocus}
+        title={supportChecking ? (
+          <span className="flex items-center gap-2"><LoadingNote className="flex"><Loader2 className="h-4 w-4 animate-spin" aria-hidden /></LoadingNote>{t("application.update.support.checkingTitle")}</span>
+        ) : supportCheckFailed ? t("application.update.support.failedTitle") : supported ? t("application.update.confirmTitle") : t("application.update.button")}
+        description={supportChecking ? t("application.update.support.checkingDescription") : supportCheckFailed ? t("application.update.support.failedDescription") : supported ? t("application.update.confirmDescription") : t("application.update.unavailable.description")}
+        footer={(
+          <DialogActions>
+            <Button ref={cancelRef} type="button" variant="outline" disabled={pending} onClick={() => setConfirmOpen(false)}>
+              {t(supported ? "common:actions.cancel" : "common:actions.close")}
+            </Button>
+            {supportCheckFailed && <Button type="button" onClick={retrySupportCheck}>{t("application.update.support.retry")}</Button>}
+            {supported && (
+              <Button type="button" onClick={() => install(release.tag_name)} pending={pending}>
+                {t("application.update.confirm")}
+              </Button>
+            )}
+          </DialogActions>
+        )}
+      >
+        <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md border bg-muted/40 px-4 py-3">
             <dl className="flex items-center gap-4">
               <div>
@@ -74,21 +101,30 @@ export function InstallUpdateButton({ selfUpdate, release, className }: InstallU
                 <dd className="font-mono text-sm font-semibold">{release.tag_name}</dd>
               </div>
             </dl>
-            <a className="ml-auto inline-flex items-center gap-1 text-sm underline" href={release.html_url} target="_blank" rel="noopener noreferrer">
-              {t("application.update.releaseNotes")}
-              <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            {onShowNotes && (
+              <button type="button" className="ml-auto text-sm underline" onClick={() => { setConfirmOpen(false); onShowNotes() }}>
+                {t("application.update.releaseNotes")}
+              </button>
+            )}
           </div>
-          {supported && (
+          {supported && pending && (
+            <div role="status" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />
+              <span>{stageText}</span>
+              <Elapsed className="ml-auto" />
+              {percent !== undefined && <Progress value={percent} aria-label={stageText} className="basis-full" />}
+            </div>
+          )}
+          {supported && !pending && (
             <p className="flex gap-2 text-xs text-muted-foreground">
               <Info className="mt-px h-3.5 w-3.5 shrink-0" aria-hidden />
               {t("application.update.runningWork")}
             </p>
           )}
           {!supportChecking && !supported && (supportCheckFailed || guidance) && (
-            <div className={`space-y-3 rounded-md border p-4 ${supportCheckFailed ? "border-destructive/40 bg-destructive/5" : "border-blue-500/30 bg-blue-500/5"}`}>
-              <h3 className={`flex items-center gap-2 text-sm font-medium ${supportCheckFailed ? "text-destructive" : "text-blue-600 dark:text-blue-400"}`}>
-                {supportCheckFailed ? <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" aria-hidden /> : <Info className="h-4 w-4 shrink-0 text-blue-500" aria-hidden />}
+            <div className={`space-y-3 rounded-md border p-4 ${supportCheckFailed ? "border-destructive/40 bg-destructive/5" : "border-info/30 bg-info/5"}`}>
+              <h3 className={`flex items-center gap-2 text-sm font-medium ${supportCheckFailed ? "text-destructive" : "text-info"}`}>
+                {supportCheckFailed ? <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" aria-hidden /> : <Info className="h-4 w-4 shrink-0 text-info" aria-hidden />}
                 {t("application.update.unavailable.nextStep")}
               </h3>
               {!supportCheckFailed && guidance && <p className="text-sm leading-relaxed">{guidance.reason}</p>}
@@ -103,18 +139,8 @@ export function InstallUpdateButton({ selfUpdate, release, className }: InstallU
           {supported && error && (
             <p className="text-sm text-destructive">{error.message}</p>
           )}
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={pending}>{t(supported ? "common:actions.cancel" : "common:actions.close")}</AlertDialogCancel>
-            {supportCheckFailed && <Button onClick={retrySupportCheck}>{t("application.update.support.retry")}</Button>}
-            {supported && (
-              <Button onClick={() => install(release.tag_name)} disabled={pending}>
-                {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                {t("application.update.confirm")}
-              </Button>
-            )}
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        </div>
+      </ResponsiveDialog>
     </>
   )
 }

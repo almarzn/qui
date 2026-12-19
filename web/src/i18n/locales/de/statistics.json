@@ -2,7 +2,6 @@
   "title": "Statistiken",
   "recordingSince": "Aufzeichnung seit {{date}}",
   "notRecording": "qui hat noch keinen Transfer aufgezeichnet.",
-  "partial": "Unvollständiger Zeitraum",
   "periods": {
     "24h": "24 Stunden",
     "7d": "7 Tage",
@@ -48,10 +47,8 @@
     "upload": "Upload",
     "download": "Download",
     "other": "Andere",
-    "otherCount": "Andere ({{groups}})",
     "total": "Gesamt",
     "gap": "Enthält eine Aufzeichnungslücke von {{duration}}",
-    "gapLabel": "Lücke {{duration}}",
     "foldedDay": "(ganzer Tag, UTC)",
     "weekOf": "Woche ab {{date}}",
     "empty": "Kein Transfer in diesem Zeitraum."
@@ -71,10 +68,6 @@
     "weekendsDetail": "des Uploads an einem Samstag oder Sonntag",
     "months": "Upload pro Monat, nach Tracker"
   },
-  "groups": {
-    "public": "Öffentlich",
-    "noTracker": "Kein Tracker"
-  },
   "errors": {
     "load": "Die Statistiken konnten nicht geladen werden: {{message}}"
   },
@@ -90,7 +83,7 @@
     "title": "Gelöschte Torrents",
     "description": "Wer jeden Torrent gelöscht hat und mit welchen Werten er endete. Die neueste Löschung steht oben.",
     "filters": {
-      "all": "Alle",
+      "label": "Gelöscht von",
       "automation": "Automatisierungen",
       "user": "Du",
       "other": "Andere"

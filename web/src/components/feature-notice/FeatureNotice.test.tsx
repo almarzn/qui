@@ -19,7 +19,6 @@ vi.mock("react-i18next", () => ({
 
 vi.mock("./notices", async () => {
   const { readRaw } = await import("@/lib/client-settings")
-  // Fake keys, built so that the i18n checker does not look them up.
   const testNotice = (id: string) => ({
     id,
     titleKey: `${id}.title`,
@@ -41,7 +40,6 @@ function Absent() {
   return null
 }
 
-// The mocked list has its own ids.
 function noticeTree(id: string, onAction: () => void) {
   return (
     <FeatureNotice id={id as FeatureNoticeId} onAction={onAction}>
@@ -55,7 +53,6 @@ function renderNotice(id: string, onAction = vi.fn()) {
   return onAction
 }
 
-// The same two calls that useClientSettingsSync makes for the first server snapshot.
 function loadServerSnapshot(settings: Record<string, string> = {}) {
   act(() => {
     applyServerSettings(settings)
@@ -70,11 +67,6 @@ beforeEach(() => {
   _resetClientSettingsForTests()
   _resetFeatureNoticesForTests()
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200 }))
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
 })
 
 afterEach(() => {
@@ -136,6 +128,17 @@ describe("FeatureNotice", () => {
     expect(readRaw(FIRST_SEEN)).toBe("true")
   })
 
+  it("stores seen for a feature in use only after the first server snapshot arrives", () => {
+    localStorage.setItem("qui-test-first-on", "true")
+    renderNotice("first")
+    expect(readRaw(FIRST_SEEN)).toBeNull()
+
+    loadServerSnapshot({ "qui-test-first-on": "true" })
+
+    expect(bubbleShown()).toBe(false)
+    expect(readRaw(FIRST_SEEN)).toBe("true")
+  })
+
   it("shows nothing when the server says the notice was seen", () => {
     loadServerSnapshot({ [FIRST_SEEN]: "true" })
     renderNotice("first")
@@ -154,7 +157,6 @@ describe("FeatureNotice", () => {
     loadServerSnapshot()
     render(<button type="button">elsewhere</button>)
     renderNotice("first")
-    // An outside-click listener would attach on the next tick, as the one of a Radix popover does.
     await act(() => new Promise((resolve) => setTimeout(resolve, 0)))
 
     const elsewhere = screen.getByRole("button", { name: "elsewhere" })
@@ -163,7 +165,6 @@ describe("FeatureNotice", () => {
     fireEvent.click(elsewhere)
     expect(bubbleShown()).toBe(true)
 
-    // The torrent page clears its selection on an Esc that is not prevented while no dialog is open.
     const pageEscape = vi.fn((event: KeyboardEvent) => ({
       prevented: event.defaultPrevented,
       dialogOpen: document.querySelector("[role=\"dialog\"]") !== null,
@@ -200,6 +201,24 @@ describe("FeatureNotice", () => {
     expect(screen.queryByText("second.title")).not.toBeNull()
   })
 
+  it("shows a later notice when an earlier one is not mounted, and keeps it one per load", () => {
+    loadServerSnapshot()
+    renderNotice("second")
+    expect(screen.queryByText("second.title")).not.toBeNull()
+
+    renderNotice("first")
+    expect(bubbleShown()).toBe(false)
+
+    fireEvent.click(screen.getByRole("button", { name: "common:featureNotice.gotIt" }))
+    expect(screen.queryByText("second.title")).toBeNull()
+    expect(bubbleShown()).toBe(false)
+
+    cleanup()
+    _resetFeatureNoticesForTests()
+    renderNotice("first")
+    expect(bubbleShown()).toBe(true)
+  })
+
   it("shows nothing and stores nothing while the control is not in the page", () => {
     loadServerSnapshot()
     render(
@@ -228,7 +247,6 @@ describe("FeatureNotice", () => {
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "next control" }))
   })
 
-  // regression: #4070
   it.each([
     ["Got it", "common:featureNotice.gotIt"],
     ["the primary action", "first.action"],

@@ -5,20 +5,27 @@
 
 import { createRouter } from "@tanstack/react-router"
 import { routeTree } from "./routeTree.gen"
+import { PagePending } from "./components/layout/PagePending"
+import { RouteError } from "./components/layout/RouteError"
 import { getBaseUrl } from "./lib/base-url"
+import { recordRouteError } from "./lib/browser-errors"
+import { queryClient } from "./lib/query-client"
+import { showPendingOnFirstLoadOnly } from "./lib/route-pending"
 
-// Get the base path from the injected global variable
-// Remove trailing slash for TanStack Router
 const basepath = getBaseUrl().slice(0, -1) || undefined
 
 export const router = createRouter({
   routeTree,
   basepath,
   defaultPreload: "intent",
-  context: {
-    auth: undefined!,
-  },
+  defaultPreloadStaleTime: 0,
+  defaultErrorComponent: RouteError,
+  defaultOnCatch: recordRouteError,
+  defaultPendingComponent: PagePending,
+  context: { queryClient },
 })
+
+showPendingOnFirstLoadOnly(router, "/_authenticated")
 
 declare module "@tanstack/react-router" {
   interface Register {

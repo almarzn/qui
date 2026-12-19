@@ -64,8 +64,6 @@ for (const locale of allLocales) {
     ]) {
       assert.ok(result.stdout.includes(message), result.stdout)
     }
-    // Every locale gets untranslated reporting, uk included: before the checkers were merged, uk
-    // was the one locale with 116 English-identical values and no warning for any of them.
     assert.match(result.stdout, /Untranslated \(kept intentionally[^\]]*\)] 1 warning/)
   })
 
@@ -121,10 +119,6 @@ for (const locale of allLocales) {
     assert.ok(f.run(locale).stdout.includes(`${locale} locale file missing`))
   })
 }
-
-// --- plural categories -------------------------------------------------------
-// Configured per locale, never from CLDR: i18next resolves a category a locale lacks against
-// English, and the categories that are actually reachable are narrower than CLDR lists.
 
 for (const locale of ["fr", "de", "it", "pt-BR", "ca", "cs", "uk"]) {
   test(`${locale}: _one is required`, (t) => {
@@ -208,8 +202,6 @@ for (const locale of ["cs", "uk"]) {
   })
 }
 
-// An unsuffixed key is i18next's last-resort in-language lookup: it answers every category the
-// locale omits, so a base carrying one needs no _few or _many.
 const englishWithCatchAll = { items: "{{count}} item", ...english }
 
 for (const locale of ["cs", "uk"]) {
@@ -328,9 +320,38 @@ test("without an argument every configured locale is checked in one process", (t
     assert.ok(passing.stdout.includes(`${locale} translation coverage: all checks passed.`), `no report for ${locale}`)
   }
 
-  // One bad locale fails the whole run, so a single invocation can replace the per-locale ones.
   fs.writeFileSync(path.join(f.localeRoot, "..", "ca", "common.json"), JSON.stringify({ extra: "Unexpected" }))
   const failing = f.run()
   assert.equal(failing.status, 1, failing.stdout)
   assert.match(failing.stdout, /=== ca Translation Coverage Report ===/)
+})
+
+test("each supported language has its folder, its locale rules, its test locale, and its check script", () => {
+  const source = fs.readFileSync(new URL("../src/i18n/index.ts", import.meta.url), "utf8")
+  const declared = source.match(/export const supportedLanguages = \[([^\]]*)\] as const/)
+  assert.ok(declared, "supportedLanguages moved: update this test")
+  const supported = [...declared[1].matchAll(/"([^"]+)"/g)].map(match => match[1]).filter(language => language !== "en").sort()
+
+  const unknown = spawnSync(process.execPath, [fileURLToPath(checker), "no-such-locale"], { encoding: "utf8", timeout: 10_000 })
+  const ruled = unknown.stderr.match(/Use one of: (.*)/)
+  assert.ok(ruled, unknown.stderr)
+  assert.deepEqual(ruled[1].split(", ").sort(), supported, "localeRules in check-locale-coverage.mjs")
+  assert.deepEqual([...allLocales].sort(), supported, "allLocales in check-locale-coverage.test.mjs")
+
+  const folders = fs.readdirSync(new URL("../src/i18n/locales/", import.meta.url)).filter(folder => folder !== "en").sort()
+  assert.deepEqual(folders, supported, "folders in src/i18n/locales")
+
+  const scripts = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts
+  for (const language of supported) {
+    assert.equal(scripts[`check:i18n:${language.toLowerCase()}`], `node scripts/check-locale-coverage.mjs ${language}`, `check:i18n:${language.toLowerCase()} in package.json`)
+  }
+})
+
+test("a namespace file that no list names is still checked", (t) => {
+  const f = fixture(t, "fr")
+  fs.writeFileSync(path.join(f.enRoot, "brand-new.json"), JSON.stringify({ title: "Title" }))
+  fs.writeFileSync(path.join(f.localeRoot, "brand-new.json"), "{}")
+  const result = f.run("fr")
+  assert.equal(result.status, 1, result.stdout)
+  assert.match(result.stdout, /brand-new\.title/)
 })

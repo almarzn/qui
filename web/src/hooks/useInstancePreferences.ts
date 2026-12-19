@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { useMemo } from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 
 import { api } from "@/lib/api"
+import { WARM_STALE_MS } from "@/lib/query-client"
 import type { AppPreferences, PreferenceField } from "@/types"
 
 interface UseInstancePreferencesOptions {
@@ -15,29 +15,30 @@ interface UseInstancePreferencesOptions {
 
 export const valuesOf = (fields: PreferenceField[]) => Object.fromEntries(fields.map(field => [field.key, field.value]))
 
-// The view holds only the keys that the catalog shows. usePreferenceValues.test.tsx fails when a
-// screen reads a key outside the view.
 const preferencesOf = (fields: PreferenceField[]) => valuesOf(fields) as unknown as AppPreferences
 
-// Reads the preference values from the preferences view. The view is fetched when a screen opens
-// and set again from the view that a save returns.
+export const instancePreferencesQuery = (instanceId: number) => ({
+  queryKey: ["instance-preferences", instanceId] as const,
+  queryFn: async () => preferencesOf(await api.getInstancePreferenceView(instanceId)),
+  gcTime: 1800000,
+})
+
+export function warmAddTorrent(queryClient: QueryClient, instanceId: number) {
+  void queryClient.prefetchQuery({ ...instancePreferencesQuery(instanceId), staleTime: WARM_STALE_MS })
+}
+
 export function useInstancePreferences(
   instanceId: number | undefined,
   options: UseInstancePreferencesOptions = {}
 ) {
   const { enabled = true } = options
   const queryClient = useQueryClient()
-  const queryKey = useMemo(
-    () => ["instance-preferences", instanceId] as const,
-    [instanceId]
-  )
+  const query = instancePreferencesQuery(instanceId ?? 0)
+  const queryKey = query.queryKey
 
   const { data: preferences } = useQuery({
-    queryKey,
-    queryFn: async () => preferencesOf(await api.getInstancePreferenceView(instanceId!)),
-    // Instance 0 is the all-instances view, which has no preferences.
+    ...query,
     enabled: enabled && instanceId !== undefined && instanceId > 0,
-    gcTime: 1800000,
   })
 
   const updateMutation = useMutation<

@@ -40,7 +40,7 @@ If you turned off authentication for listed networks with `QUI__AUTH_DISABLED` a
 3. Set the three fields. They start with the defaults from **Settings → Shares**:
    - **Days until a Share ends**: 7 by default, 365 at most.
    - **End at the first complete download**: the Share ends when one client has every file. On by default.
-   - **Only the first downloader**: the tracker gives your address to the first client that downloads, and to no other client. On by default. This controls who learns your address from the tracker. It does not control who can connect to your client.
+   - **Only the first downloader**: when on, the tracker gives your address only to the first address that downloads, so two clients behind one address both get it. When off, each client that has the `.torrent` gets your address and the addresses of the other recipients, so they can download from each other. On by default. This controls who learns your address from the tracker. It does not control who can connect to your client.
 4. Click **Create**.
 5. Click **.torrent** to download the file, and click **Copy message** to copy the message.
 6. Send the `.torrent` and the message to your friend.
@@ -56,7 +56,7 @@ A Share ends when one of these occurs:
 - One client completes the download, if **End at the first complete download** is on.
 - The days of the Share pass.
 - You click **Stop**.
-- The real torrent is deleted, moved, or renamed. When you do this in qui, the Share ends first, and then qui does the change.
+- The files of the real torrent are deleted, moved, or renamed, also through a new category or Auto TMM on. When you do this in qui, or an app does it through the [Client proxy](./reverse-proxy.md), the Share ends first, and then qui does the change. A change that leaves the files in their folder keeps the Share, such as a move to the folder that the torrent is already in, or a new category whose own save path is that same folder. A category without a save path of its own follows the default save path of qBittorrent, which qui cannot be sure of at that moment, so a change to it ends the Share. **Edit category** with a new save path and **Delete category** end the Shares of torrents with Auto TMM on in that category or a subcategory whose files they move. A new default save path or download path in the instance settings or through the Client proxy ends each Share whose real torrent uses Auto TMM. When qui cannot read the torrent list, it ends the Share to be safe, but refuses a change to all torrents, a category edit, a category delete, or a new default path.
 - The Share torrent leaves your client.
 
 When a Share ends, qui removes the Share torrent from your client, and the open connections stop. qui never deletes files when a Share ends. If your client is offline, the Share shows **Ending** until qui can remove the Share torrent.

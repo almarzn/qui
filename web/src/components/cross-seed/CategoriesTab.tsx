@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { SaveFooter } from "@/components/ui/save-footer"
+import { sameForm, useUnsavedMark, type UnsavedRef } from "@/components/cross-seed/unsaved"
+import { TabSaveFooter } from "@/components/cross-seed/UnsavedMark"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { FieldHelp } from "@/components/ui/field-help"
 import { Input } from "@/components/ui/input"
@@ -31,7 +32,6 @@ interface CategoriesFormState {
   inheritSourceTags: boolean
 }
 
-// Exactly one category mode is active; priority when the flags disagree: custom > indexer > affix > reuse.
 function categoryModeOf(settings: CrossSeedAutomationSettings): CategoryMode {
   if (settings.useCustomCategory) return "custom"
   if (settings.useCategoryFromIndexer) return "indexer"
@@ -48,19 +48,25 @@ function categoriesPatch({ categoryMode, ...rest }: CategoriesFormState): CrossS
   }
 }
 
-export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSettings }) {
-  const { t } = useTranslation("crossseed")
-  const patchSettings = usePatchCrossSeedSettings()
-  const { activeInstanceIds } = useActiveInstances()
-  const { data: metadata } = useAggregatedInstanceMetadata(activeInstanceIds)
-
-  const [form, setForm] = useState<CategoriesFormState>(() => ({
+function seedCategoriesForm(settings: CrossSeedAutomationSettings): CategoriesFormState {
+  return {
     categoryMode: categoryModeOf(settings),
     categoryAffixMode: settings.categoryAffixMode,
     categoryAffix: settings.categoryAffix,
     customCategory: settings.customCategory ?? "",
     inheritSourceTags: settings.inheritSourceTags,
-  }))
+  }
+}
+
+export function CategoriesTab({ settings, unsavedRef }: { settings: CrossSeedAutomationSettings; unsavedRef?: UnsavedRef }) {
+  const { t } = useTranslation("crossseed")
+  const patchSettings = usePatchCrossSeedSettings()
+  const { activeInstanceIds } = useActiveInstances()
+  const { data: metadata } = useAggregatedInstanceMetadata(activeInstanceIds)
+
+  const [form, setForm] = useState<CategoriesFormState>(() => seedCategoriesForm(settings))
+  const dirty = !sameForm(form, seedCategoriesForm(settings))
+  useUnsavedMark(unsavedRef, dirty)
   const [customCategoryError, setCustomCategoryError] = useState("")
 
   const customCategorySelectOptions = useMemo(
@@ -74,7 +80,9 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
       setCustomCategoryError(t("toast.customCategoryRequired"))
       return
     }
-    patchSettings.mutate(categoriesPatch(form))
+    patchSettings.mutate(categoriesPatch(form), {
+      onSuccess: (saved) => setForm(current => sameForm(current, form) ? seedCategoriesForm(saved) : current),
+    })
   }
 
   return (
@@ -84,7 +92,6 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
         <CardDescription>{t("rules.tabDescriptions.categories")}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {/* Categories */}
         <div className="rounded-lg border border-border/70 bg-muted/40 p-4 space-y-3">
           <div className="space-y-1">
             <p className="text-sm font-medium leading-none">{t("rules.categories.title")}</p>
@@ -99,7 +106,7 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
               <RadioGroupItem value="reuse" id="category-reuse" className="mt-0.5" />
               <div className="space-y-0.5 flex-1">
                 <div className="flex items-center gap-1.5">
-                  <Label htmlFor="category-reuse" className="font-medium cursor-pointer">{t("rules.categories.reuseCategory")}</Label>
+                  <Label htmlFor="category-reuse" className="cursor-pointer">{t("rules.categories.reuseCategory")}</Label>
                   <FieldHelp>{t("rules.categories.reuseCategoryHelp")}</FieldHelp>
                 </div>
                 <p className="text-xs text-muted-foreground">{t("rules.categories.reuseCategoryDescription")}</p>
@@ -109,7 +116,7 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
               <RadioGroupItem value="affix" id="category-affix" className="mt-0.5" />
               <div className="space-y-0.5 flex-1">
                 <div className="flex items-center gap-1.5">
-                  <Label htmlFor="category-affix" className="font-medium cursor-pointer">{t("rules.categories.categoryAffix")}</Label>
+                  <Label htmlFor="category-affix" className="cursor-pointer">{t("rules.categories.categoryAffix")}</Label>
                   <FieldHelp>{t("rules.categories.categoryAffixHelp")}</FieldHelp>
                 </div>
                 <p className="text-xs text-muted-foreground">{t("rules.categories.categoryAffixDescription")}</p>
@@ -145,7 +152,7 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
               <RadioGroupItem value="indexer" id="category-indexer" className="mt-0.5" />
               <div className="space-y-0.5 flex-1">
                 <div className="flex items-center gap-1.5">
-                  <Label htmlFor="category-indexer" className="font-medium cursor-pointer">{t("rules.categories.indexerCategory")}</Label>
+                  <Label htmlFor="category-indexer" className="cursor-pointer">{t("rules.categories.indexerCategory")}</Label>
                   <FieldHelp>{t("rules.categories.indexerCategoryHelp")}</FieldHelp>
                 </div>
                 <p className="text-xs text-muted-foreground">{t("rules.categories.indexerCategoryDescription")}</p>
@@ -155,7 +162,7 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
               <RadioGroupItem value="custom" id="category-custom" className="mt-0.5" />
               <div className="space-y-0.5 flex-1">
                 <div className="flex items-center gap-1.5">
-                  <Label htmlFor="category-custom" className="font-medium cursor-pointer">{t("rules.categories.customCategory")}</Label>
+                  <Label htmlFor="category-custom" className="cursor-pointer">{t("rules.categories.customCategory")}</Label>
                   <FieldHelp>{t("rules.categories.customCategoryHelp")}</FieldHelp>
                 </div>
                 <p className="text-xs text-muted-foreground">{t("rules.categories.customCategoryDescription")}</p>
@@ -187,7 +194,6 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
           </RadioGroup>
         </div>
 
-        {/* Tagging */}
         <div className="rounded-lg border border-border/70 bg-muted/40 p-4 space-y-3">
           <div className="space-y-1">
             <p className="text-sm font-medium leading-none">{t("rules.tagging.title")}</p>
@@ -195,7 +201,7 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
           </div>
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-1.5">
-              <Label htmlFor="inherit-source-tags" className="font-medium">{t("rules.tagging.inheritSourceTags")}</Label>
+              <Label htmlFor="inherit-source-tags">{t("rules.tagging.inheritSourceTags")}</Label>
               <FieldHelp>{t("rules.tagging.inheritSourceTagsDescription")}</FieldHelp>
             </div>
             <Switch
@@ -206,7 +212,7 @@ export function CategoriesTab({ settings }: { settings: CrossSeedAutomationSetti
           </div>
         </div>
       </CardContent>
-      <SaveFooter pending={patchSettings.isPending} onSave={handleSave} label={t("rules.saveChanges")} />
+      <TabSaveFooter dirty={dirty} pending={patchSettings.isPending} onSave={handleSave} label={t("rules.saveChanges")} />
     </Card>
   )
 }

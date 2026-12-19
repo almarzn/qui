@@ -7,8 +7,10 @@ import type { ListFacts, TorrentSelectionSummary } from "@/contexts/TorrentSelec
 import type { InstanceMetadata } from "@/hooks/useInstanceMetadata"
 import type { TorrentAction } from "./bulk-action-requests"
 import type { api } from "@/lib/api"
+import type { BulkActionDataPick, BulkActionPick } from "@/lib/bulk-actions"
 import { ALL_INSTANCES_ID } from "@/lib/instances"
-import type { TorrentActionTarget } from "@/lib/torrent-action-targets"
+import { hasScheduledDelete } from "@/lib/scheduled-delete"
+import { buildTorrentActionTargets, type TorrentActionTarget } from "@/lib/torrent-action-targets"
 import { actionTargetRequest } from "@/lib/torrent-selection"
 import { getTotalSize } from "@/lib/torrent-utils"
 import type { Category } from "@/types"
@@ -16,19 +18,12 @@ import type { Category } from "@/types"
 type QueueAction = "topPriority" | "increasePriority" | "decreasePriority" | "bottomPriority"
 type ValueDialogAction = "setTags" | "setShareLimit" | "setSpeedLimits" | "setComment" | "renameTorrent" | "transfer" | "share"
 
-// A pick that runs its request at once.
 export type RequestPick =
   | { action: "pause" | "resume" | "recheck" | "reannounce" | QueueAction }
   | { action: "forceStart" | "toggleSequentialDownload" | "toggleAutoTMM"; enable: boolean }
   | { action: "setCategory"; category: string }
 
-// The Bulk action that the user picked on an Action surface, with its option.
-// It holds no Action target and no request: the module reads the published target.
-// Set category with a category comes from the category submenu, and runs at once.
-export type BulkActionPick =
-  | RequestPick
-  | { action: "delete" | "setLocation" | "export" | ValueDialogAction }
-  | { action: "setCategory"; category?: undefined }
+export type BulkWarmAction = "delete" | "setTags"
 
 export type BulkDialog =
   | { name: "closed" }
@@ -36,7 +31,6 @@ export type BulkDialog =
   | { name: "reannounce" }
   | { name: "toggleAutoTMM"; enable: boolean }
   | { name: "delete"; deleteCrossSeeds: boolean }
-  | { name: "locationWarning" }
   | { name: "setLocation" | "setCategory" | ValueDialogAction }
 
 type OpenBulkDialog = Exclude<BulkDialog, { name: "closed" }>
@@ -50,9 +44,9 @@ export function isConfirmationDialog(dialog: BulkDialog): dialog is Confirmation
 export type BulkDialogEvent =
   | { type: "open"; dialog: OpenBulkDialog }
   | { type: "close" }
-  | { type: "requestSucceeded"; action: BulkActionPick["action"] | TorrentAction }
+  | { type: "requestSent"; action: TorrentAction | "renameTorrent" }
+  | { type: "requestSucceeded"; action: TorrentAction | "renameTorrent" }
   | { type: "deleteCrossSeeds"; checked: boolean }
-  | { type: "locationWarningConfirmed" }
 
 export const CLOSED_DIALOG: BulkDialog = { name: "closed" }
 
@@ -62,70 +56,110 @@ export function bulkDialogReducer(state: BulkDialog, event: BulkDialogEvent): Bu
       return event.dialog
     case "close":
       return CLOSED_DIALOG
+    case "requestSent":
+      return state.name === event.action && event.action !== "setLocation" ? CLOSED_DIALOG : state
     case "requestSucceeded":
-      return state.name === event.action ? CLOSED_DIALOG : state
+      return state.name === "setLocation" && event.action === "setLocation" ? CLOSED_DIALOG : state
     case "deleteCrossSeeds":
       return state.name === "delete" ? { ...state, deleteCrossSeeds: event.checked } : state
-    case "locationWarningConfirmed":
-      return state.name === "locationWarning" ? { name: "setLocation" } : state
   }
 }
 
-export type PickOutcome = { kind: "run"; pick: RequestPick } | { kind: "open"; dialog: OpenBulkDialog } | { kind: "export" }
+export type PickOutcome =
+  | { kind: "run"; pick: RequestPick }
+  | { kind: "open"; dialog: OpenBulkDialog }
+  | { kind: "export" }
+  | { kind: "cancelScheduledDelete" }
 
-// count is the count of the Action target. One torrent needs no confirmation.
-export function resolvePick(pick: BulkActionPick, count: number): PickOutcome {
-  switch (pick.action) {
-    case "recheck":
-    case "reannounce":
-      return count > 1 ? { kind: "open", dialog: { name: pick.action } } : { kind: "run", pick }
-    case "toggleAutoTMM":
-      return { kind: "open", dialog: { name: pick.action, enable: pick.enable } }
-    case "delete":
-      return { kind: "open", dialog: { name: pick.action, deleteCrossSeeds: false } }
-    case "setLocation":
-      return { kind: "open", dialog: { name: "locationWarning" } }
-    case "setCategory":
-      return pick.category === undefined ? { kind: "open", dialog: { name: pick.action } } : { kind: "run", pick }
-    case "setTags":
-    case "setShareLimit":
-    case "setSpeedLimits":
-    case "setComment":
-    case "renameTorrent":
-    case "transfer":
-    case "share":
-      return { kind: "open", dialog: { name: pick.action } }
-    case "export":
+function resolveDataPick(pick: BulkActionDataPick): PickOutcome {
+  switch (pick.kind) {
+    case "category":
+      return { kind: "run", pick: { action: "setCategory", category: pick.category } }
+  }
+}
+
+export function resolvePick(pick: BulkActionPick, count: number, checkAgain = false): PickOutcome | null {
+  if (typeof pick !== "string") {
+    return resolveDataPick(pick)
+  }
+
+  switch (pick) {
+    case "torrent.pause":
+      return { kind: "run", pick: { action: "pause" } }
+    case "torrent.resume":
+      return { kind: "run", pick: { action: "resume" } }
+    case "torrent.recheck":
+      return count > 1 && !checkAgain ? { kind: "open", dialog: { name: "recheck" } } : { kind: "run", pick: { action: "recheck" } }
+    case "torrent.reannounce":
+      return count > 1 && !checkAgain ? { kind: "open", dialog: { name: "reannounce" } } : { kind: "run", pick: { action: "reannounce" } }
+    case "torrent.delete":
+      return { kind: "open", dialog: { name: "delete", deleteCrossSeeds: false } }
+    case "torrent.cancel-scheduled-delete":
+      return { kind: "cancelScheduledDelete" }
+    case "torrent.top-priority":
+      return { kind: "run", pick: { action: "topPriority" } }
+    case "torrent.increase-priority":
+      return { kind: "run", pick: { action: "increasePriority" } }
+    case "torrent.decrease-priority":
+      return { kind: "run", pick: { action: "decreasePriority" } }
+    case "torrent.bottom-priority":
+      return { kind: "run", pick: { action: "bottomPriority" } }
+    case "torrent.force-start-on":
+      return { kind: "run", pick: { action: "forceStart", enable: true } }
+    case "torrent.force-start-off":
+      return { kind: "run", pick: { action: "forceStart", enable: false } }
+    case "torrent.sequential-download-on":
+      return { kind: "run", pick: { action: "toggleSequentialDownload", enable: true } }
+    case "torrent.sequential-download-off":
+      return { kind: "run", pick: { action: "toggleSequentialDownload", enable: false } }
+    case "torrent.auto-tmm-on":
+      return { kind: "open", dialog: { name: "toggleAutoTMM", enable: true } }
+    case "torrent.auto-tmm-off":
+      return { kind: "open", dialog: { name: "toggleAutoTMM", enable: false } }
+    case "torrent.set-category":
+      return { kind: "open", dialog: { name: "setCategory" } }
+    case "torrent.set-tags":
+      return { kind: "open", dialog: { name: "setTags" } }
+    case "torrent.set-location":
+      return { kind: "open", dialog: { name: "setLocation" } }
+    case "torrent.set-share-limits":
+      return { kind: "open", dialog: { name: "setShareLimit" } }
+    case "torrent.set-speed-limits":
+      return { kind: "open", dialog: { name: "setSpeedLimits" } }
+    case "torrent.set-comment":
+      return { kind: "open", dialog: { name: "setComment" } }
+    case "torrent.rename":
+      return count === 1 ? { kind: "open", dialog: { name: "renameTorrent" } } : null
+    case "torrent.export":
       return { kind: "export" }
-    default:
-      return { kind: "run", pick }
+    case "torrent.transfer":
+      return { kind: "open", dialog: { name: "transfer" } }
+    case "torrent.share":
+      return { kind: "open", dialog: { name: "share" } }
   }
 }
 
-// The pick that the confirm button of an open confirmation runs.
 export function dialogPick(dialog: ConfirmationDialog): RequestPick {
   return dialog.name === "toggleAutoTMM" ? { action: dialog.name, enable: dialog.enable } : { action: dialog.name }
 }
 
-// The instance scope of a bulk request: the instance of the page, or the
-// all-instances scope in the Unified view, where the target names each
-// instance. A request for targets on another instance goes to the
-// all-instances scope. #3784 and #3737 change this function.
 export function requestInstanceId(published: TorrentSelectionSummary, targets: TorrentActionTarget[] = []): number {
   return targets.some(target => target.instanceId !== published.instanceId) ? ALL_INSTANCES_ID : published.instanceId
 }
 
-// The values of a request that a dialog sends, without the Action target.
 export type BulkRequestValues = Omit<Parameters<typeof api.bulkAction>[1], "action" | "hashes" | "targets" | "selectAll" | "filters" | "search" | "excludeHashes" | "excludeTargets" | "instanceIds"> & { action: TorrentAction }
 
-// The request of a pick or a dialog value on the published Action target
-// (ADR 0034), with the count for the toast. A Select all target carries its own
-// instance subset.
+export function editTargets({ actionTarget, instanceId }: Pick<TorrentSelectionSummary, "actionTarget" | "instanceId">): TorrentActionTarget[] {
+  if (actionTarget.kind === "selectAll") return buildTorrentActionTargets(actionTarget.previewTorrents, instanceId)
+  return actionTarget.targets ?? actionTarget.hashes.map(hash => ({ instanceId, hash }))
+}
+
 export function bulkRequest(values: BulkRequestValues, published: TorrentSelectionSummary) {
   const { actionTarget, instanceIds } = published
   return {
     scope: requestInstanceId(published),
-    count: actionTarget.count,
+    count: values.requireSingle ? 1 : actionTarget.count,
+    editTargets: editTargets(published),
     body: { ...values, instanceIds, ...actionTargetRequest(actionTarget) },
   }
 }
@@ -134,14 +168,10 @@ export interface DeleteRequest {
   scope: number
   count: number
   clientHashes: string[]
+  editTargets: TorrentActionTarget[]
   body: Parameters<typeof api.bulkAction>[1]
 }
 
-// The requests of a delete of the published Action target with the chosen
-// cross-seeds, in order, with the hashes and the count for the optimistic
-// removal and the toast. A Select all request cannot list hashes, and a
-// request on one instance leaves out targets on other instances, so these
-// cross-seeds go in a second request.
 export function deleteRequests(published: TorrentSelectionSummary, crossSeedTargets: TorrentActionTarget[], deleteFiles: boolean): DeleteRequest[] {
   const { actionTarget, instanceIds } = published
   const crossSeedScope = requestInstanceId(published, crossSeedTargets)
@@ -153,6 +183,7 @@ export function deleteRequests(published: TorrentSelectionSummary, crossSeedTarg
     scope: requestInstanceId(published),
     count: actionTarget.count + mergedHashes.length,
     clientHashes: [...targetHashes, ...mergedHashes],
+    editTargets: [...editTargets(published), ...merged],
     body: {
       action: "delete",
       deleteFiles,
@@ -162,21 +193,51 @@ export function deleteRequests(published: TorrentSelectionSummary, crossSeedTarg
       targets: request.targets && [...request.targets, ...merged],
     },
   }]
-  // The cross-seed warning leaves out every selected torrent, so the second
-  // delete never repeats a torrent of the Select all delete (#3341).
   if (merged.length === 0 && crossSeedTargets.length > 0) {
     requests.push({
       scope: crossSeedScope,
       count: crossSeedTargets.length,
       clientHashes: crossSeedTargets.map(target => target.hash),
+      editTargets: crossSeedTargets,
       body: { action: "delete", deleteFiles, instanceIds, hashes: [], targets: crossSeedTargets },
     })
   }
   return requests
 }
 
-// The size that the delete dialog shows. With no total size for the filter,
-// it is the size of the loaded torrents of the Action target.
+export interface CancelScheduledDeleteRequest {
+  scope: number
+  count: number | "unknown"
+  editTargets: TorrentActionTarget[]
+  body: Parameters<typeof api.bulkAction>[1]
+}
+
+export function cancelScheduledDeleteRequest(published: TorrentSelectionSummary): CancelScheduledDeleteRequest | null {
+  const { actionTarget, instanceId, instanceIds } = published
+  const scheduled = actionTarget.previewTorrents.filter(hasScheduledDelete)
+  if (actionTarget.kind === "selectAll") {
+    const notLoaded = Math.max(0, actionTarget.count - actionTarget.previewTorrents.length)
+    if (scheduled.length === 0 && notLoaded === 0) return null
+    return {
+      scope: requestInstanceId(published),
+      count: notLoaded > 0 ? "unknown" : scheduled.length,
+      editTargets: buildTorrentActionTargets(scheduled, instanceId),
+      body: { action: "cancelScheduledDelete", instanceIds, ...actionTargetRequest(actionTarget) },
+    }
+  }
+  if (scheduled.length === 0) return null
+  const targets = buildTorrentActionTargets(scheduled, instanceId)
+  const useTargets = Boolean(actionTarget.targets?.length) || targets.some(target => target.instanceId !== instanceId) || instanceId === ALL_INSTANCES_ID
+  return {
+    scope: useTargets ? ALL_INSTANCES_ID : instanceId,
+    count: targets.length,
+    editTargets: targets,
+    body: useTargets
+      ? { action: "cancelScheduledDelete", hashes: [], targets, selectAll: false, instanceIds }
+      : { action: "cancelScheduledDelete", hashes: targets.map(target => target.hash), selectAll: false, instanceIds },
+  }
+}
+
 export function deleteSize({ actionTarget, totalSize, excludedSize }: TorrentSelectionSummary): number {
   const size = actionTarget.kind === "selectAll" ? Math.max(totalSize - excludedSize, 0) : getTotalSize(actionTarget.previewTorrents)
   return size > 0 ? size : getTotalSize(actionTarget.previewTorrents)
@@ -189,10 +250,6 @@ export interface DialogLists {
   isLoadingCategories: boolean
 }
 
-// The tags and the categories that the tag editor, Set category, and the
-// category submenu list. A cross-instance list shows those of its response,
-// with the metadata of the instance as the fallback. A single instance shows
-// its metadata.
 export function dialogLists(facts: ListFacts | undefined, metadata: InstanceMetadata | undefined, isMetadataLoading: boolean): DialogLists {
   const metadataTags = metadata?.tags ?? []
   const metadataCategories = metadata?.categories ?? {}

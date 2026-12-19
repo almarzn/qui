@@ -4,6 +4,7 @@
  */
 
 import type { FilesystemMode } from "./instances"
+import type { FilePath } from "./sensitive"
 
 export type OrphanScanRunStatus =
   | "pending"
@@ -57,7 +58,6 @@ export interface OrphanScanRun {
   instanceId: number
   status: OrphanScanRunStatus
   triggeredBy: OrphanScanTriggerType
-  // Only the response for one run includes scanPaths; the runs list sends scanPathCount alone.
   scanPaths?: string[]
   scanPathCount: number
   filesFound: number
@@ -69,16 +69,26 @@ export interface OrphanScanRun {
   errorMessage?: string | null
   startedAt: string
   completedAt?: string | null
-  // The mode the run scanned under, which can differ from the instance's current one.
   filesystemMode: FilesystemMode
-  // A remote run deletes only when its scan read every file's identity.
   identityComplete: boolean
+  progress?: OrphanScanProgress
+}
+
+export type OrphanScanStage = "torrents" | "walking" | "checking" | "saving"
+
+export interface OrphanScanProgress {
+  stage: OrphanScanStage
+  torrents: number
+  rootsDone: number
+  rootsTotal: number
+  filesSeen: number
+  orphansFound: number
 }
 
 export interface OrphanScanFile {
   id: number
   runId: number
-  filePath: string
+  filePath: FilePath
   fileSize: number
   isAbandonedDir: boolean
   modifiedAt?: string | null

@@ -18,7 +18,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { TruncatedText } from "@/components/ui/truncated-text"
 import { api } from "@/lib/api"
 import { useDateTimeFormatters } from "@/hooks/useDateTimeFormatters"
-import type { TorrentCreationStatus } from "@/types"
+import { EmptyTile } from "@/components/kit/EmptyTile"
+import { ListPlaceholder } from "@/components/kit/Placeholder"
+import { patchCache, type Rollback } from "@/lib/optimistic"
+import type { TorrentCreationStatus, TorrentCreationTask } from "@/types"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { CheckCircle2, Clock, Download, Loader2, Trash2, XCircle } from "lucide-react"
 import { useTranslation } from "react-i18next"
@@ -26,13 +29,16 @@ import { toast } from "sonner"
 
 interface TorrentCreationTasksProps {
   instanceId: number
+  onCreateTorrent: () => void
 }
 
+const ACTIVE_STATUSES: readonly TorrentCreationStatus[] = ["Queued", "Running"]
+
 const STATUS_COLORS: Record<TorrentCreationStatus, string> = {
-  Queued: "bg-yellow-500 p-1",
-  Running: "bg-blue-500 p-1",
-  Finished: "bg-green-500 p-1",
-  Failed: "bg-red-500 p-1",
+  Queued: "bg-warning text-background p-1",
+  Running: "bg-info text-background p-1",
+  Finished: "bg-success text-background p-1",
+  Failed: "bg-destructive text-background p-1",
 }
 
 const STATUS_ICONS: Record<TorrentCreationStatus, React.ReactNode> = {
@@ -42,14 +48,26 @@ const STATUS_ICONS: Record<TorrentCreationStatus, React.ReactNode> = {
   Failed: <XCircle className="h-4 w-4" />,
 }
 
-export function TorrentCreationTasks({ instanceId }: TorrentCreationTasksProps) {
+const STATUS_LABEL_KEYS: Record<TorrentCreationStatus, string> = {
+  Queued: "creationTasks.statusLabels.Queued",
+  Running: "creationTasks.statusLabels.Running",
+  Finished: "creationTasks.statusLabels.Finished",
+  Failed: "creationTasks.statusLabels.Failed",
+}
+
+function statusLabelKey(status: TorrentCreationStatus): string {
+  return Object.hasOwn(STATUS_LABEL_KEYS, status) ? STATUS_LABEL_KEYS[status] : "common:status.unknown"
+}
+
+export function TorrentCreationTasks({ instanceId, onCreateTorrent }: TorrentCreationTasksProps) {
   const { t } = useTranslation("torrents")
   const queryClient = useQueryClient()
   const { formatDate } = useDateTimeFormatters()
 
-  // Keep table responsive while tasks run and ease off polling once queue clears
+  const tasksKey = ["torrent-creation-tasks", instanceId]
+  const countKey = ["active-task-count", instanceId]
   const { data: tasks, isLoading } = useQuery({
-    queryKey: ["torrent-creation-tasks", instanceId],
+    queryKey: tasksKey,
     queryFn: () => api.getTorrentCreationTasks(instanceId),
     refetchInterval: (query) =>
       query.state.data?.some((task) => task.status === "Running" || task.status === "Queued") ? 2000 : 30000,
@@ -66,44 +84,81 @@ export function TorrentCreationTasks({ instanceId }: TorrentCreationTasksProps) 
     },
   })
 
-  const deleteMutation = useMutation({
-    mutationFn: (taskID: string) => api.deleteTorrentCreationTask(instanceId, taskID),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["torrent-creation-tasks", instanceId] })
-      queryClient.invalidateQueries({ queryKey: ["active-task-count", instanceId] })
-      toast.success(t("creationTasks.toast.taskDeleted"))
+  const deleteMutation = useMutation<unknown, Error, string, Rollback>({
+    mutationFn: (taskID) => api.deleteTorrentCreationTask(instanceId, taskID),
+    onMutate: async (taskID) => {
+      const wasActive = tasks?.some(task => task.taskID === taskID && ACTIVE_STATUSES.includes(task.status)) ?? false
+      const rollbackTasks = await patchCache<TorrentCreationTask[]>(queryClient, tasksKey, current => current.filter(task => task.taskID !== taskID))
+      const rollbackCount = wasActive ? await patchCache<number>(queryClient, countKey, count => Math.max(0, count - 1)) : () => {}
+      return () => {
+        rollbackTasks()
+        rollbackCount()
+      }
     },
-    onError: (error: Error) => {
+    onError: (error, _taskID, rollback) => {
+      rollback?.()
       toast.error(error.message || t("creationTasks.toast.taskDeleteFailed"))
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: tasksKey })
+      void queryClient.invalidateQueries({ queryKey: countKey })
     },
   })
 
+  const downloading = (taskID: string) => downloadMutation.isPending && downloadMutation.variables === taskID
+
+  const taskActions = (task: TorrentCreationTask) => (
+    <div className="flex justify-end gap-2">
+      {task.status === "Finished" && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => downloadMutation.mutate(task.taskID)}
+              pending={downloading(task.taskID)}
+              aria-label={t("creationTasks.downloadTorrent")}
+            >
+              <Download className="h-4 w-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t("creationTasks.downloadTorrent")}</TooltipContent>
+        </Tooltip>
+      )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => deleteMutation.mutate(task.taskID)}
+            aria-label={t("creationTasks.deleteTask")}
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{t("creationTasks.deleteTask")}</TooltipContent>
+      </Tooltip>
+    </div>
+  )
+
   if (isLoading) {
-    return (
-      <div className="p-4 text-center text-muted-foreground">
-        {t("creationTasks.loadingTasks")}
-      </div>
-    )
+    return <ListPlaceholder />
   }
 
   if (!tasks || tasks.length === 0) {
     return (
-      <div className="p-4 text-center text-muted-foreground">
-        {t("creationTasks.noTasks")}
-      </div>
+      <EmptyTile title={t("creationTasks.noTasks")} onAdd={onCreateTorrent} description={t("creationTasks.createTorrent")} />
     )
   }
 
   return (
     <div>
-      {/* Mobile/Tablet Card Layout */}
-      <div className="lg:hidden space-y-3 p-4">
+      <div className="lg:hidden space-y-3">
         {tasks.map((task) => (
           <div
             key={task.taskID}
             className="border rounded-lg p-4 space-y-3 bg-card"
           >
-            {/* Header with source and status */}
             <div className="flex items-start justify-between gap-3">
               <div className="flex-1 min-w-0 space-y-1">
                 <Tooltip>
@@ -114,15 +169,15 @@ export function TorrentCreationTasks({ instanceId }: TorrentCreationTasksProps) 
                   </TooltipTrigger>
                   <TooltipContent>{task.sourcePath}</TooltipContent>
                 </Tooltip>
-                <div className="flex flex-wrap gap-2items-center">
+                <div className="flex flex-wrap gap-2 items-center">
                   <Badge variant="outline" className={STATUS_COLORS[task.status]}>
                     <span className="flex items-center gap-1">
                       {STATUS_ICONS[task.status]}
-                      {t(`creationTasks.statusLabels.${task.status}`, task.status)}
+                      {t(statusLabelKey(task.status))}
                     </span>
                   </Badge>
                   {task.private && (
-                    <Badge variant="outline" className="text-xs">
+                    <Badge variant="outline">
                       {t("creationTasks.private")}
                     </Badge>
                   )}
@@ -130,7 +185,6 @@ export function TorrentCreationTasks({ instanceId }: TorrentCreationTasksProps) 
               </div>
             </div>
 
-            {/* Progress bar for running tasks */}
             {task.status === "Running" && task.progress !== undefined && (
               <div className="space-y-1.5">
                 <Progress value={task.progress} className="h-2" />
@@ -140,44 +194,22 @@ export function TorrentCreationTasks({ instanceId }: TorrentCreationTasksProps) 
               </div>
             )}
 
-            {/* Error message */}
             {task.errorMessage && (
               <div className="text-xs text-destructive break-words">
                 {task.errorMessage}
               </div>
             )}
 
-            {/* Footer with date and actions */}
             <div className="flex items-center justify-between gap-3 pt-2 border-t">
               <div className="text-xs text-muted-foreground">
                 {formatDate(new Date(task.timeAdded))}
               </div>
-              <div className="flex gap-2">
-                {task.status === "Finished" && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => downloadMutation.mutate(task.taskID)}
-                    disabled={downloadMutation.isPending}
-                  >
-                    <Download className="h-4 w-4" />
-                  </Button>
-                )}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => deleteMutation.mutate(task.taskID)}
-                  disabled={deleteMutation.isPending}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </Button>
-              </div>
+              {taskActions(task)}
             </div>
           </div>
         ))}
       </div>
 
-      {/* Desktop Table Layout */}
       <div className="hidden lg:block">
         <Table>
           <TableHeader>
@@ -198,7 +230,7 @@ export function TorrentCreationTasks({ instanceId }: TorrentCreationTasksProps) 
                       {task.sourcePath.split("/").pop() || task.sourcePath}
                     </TruncatedText>
                     {task.private && (
-                      <Badge variant="outline" className="text-xs">
+                      <Badge variant="outline">
                         {t("creationTasks.private")}
                       </Badge>
                     )}
@@ -211,7 +243,7 @@ export function TorrentCreationTasks({ instanceId }: TorrentCreationTasksProps) 
                   <Badge variant="outline" className={STATUS_COLORS[task.status]}>
                     <span className="flex items-center gap-1">
                       {STATUS_ICONS[task.status]}
-                      {t(`creationTasks.statusLabels.${task.status}`, task.status)}
+                      {t(statusLabelKey(task.status))}
                     </span>
                   </Badge>
                 </TableCell>
@@ -233,26 +265,7 @@ export function TorrentCreationTasks({ instanceId }: TorrentCreationTasksProps) 
                   </div>
                 </TableCell>
                 <TableCell className="text-right">
-                  <div className="flex justify-end gap-2">
-                    {task.status === "Finished" && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => downloadMutation.mutate(task.taskID)}
-                        disabled={downloadMutation.isPending}
-                      >
-                        <Download className="h-4 w-4" />
-                      </Button>
-                    )}
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => deleteMutation.mutate(task.taskID)}
-                      disabled={deleteMutation.isPending}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
+                  {taskActions(task)}
                 </TableCell>
               </TableRow>
             ))}

@@ -13,6 +13,7 @@ import (
 	"github.com/autobrr/qui/internal/database"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/services/jackett"
+	"github.com/autobrr/qui/internal/services/runhistory"
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
@@ -30,7 +31,7 @@ func TestMarkFeedItemWritesOnlyChangedOutcomes(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		stored     models.CrossSeedFeedItemStatus // pending: no row yet
+		stored     models.CrossSeedFeedItemStatus
 		storedSeen time.Time
 		status     models.CrossSeedFeedItemStatus
 		infoHash   *string
@@ -75,7 +76,10 @@ func TestMarkFeedItemWritesOnlyChangedOutcomes(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			service := &Service{automationStore: store}
+			service := testService(t, Parts{
+				CrossSeedStore: store,
+				Settings:       store,
+			})
 			_, previous, err := store.HasProcessedFeedItem(ctx, result.GUID, indexerID)
 			require.NoError(t, err)
 			service.markFeedItem(ctx, result, previous, tt.status, tt.infoHash)
@@ -102,7 +106,6 @@ func TestRunPruneLeavesFeedItemsPostgresIntegration(t *testing.T) {
 	checkRunPruneLeavesFeedItems(t, testdb.NewMigratedPostgres)
 }
 
-// CreateRun prunes the oldest run on every automation run; the feed rows written during it stay as they are.
 func checkRunPruneLeavesFeedItems(t *testing.T, newDB func(testing.TB, string) *database.DB) {
 	t.Helper()
 
@@ -112,9 +115,12 @@ func checkRunPruneLeavesFeedItems(t *testing.T, newDB func(testing.TB, string) *
 	require.NoError(t, err)
 	postgres := db.Dialect() == string(database.DialectPostgres)
 	indexerID := insertFeedTestIndexer(t, db)
-	service := &Service{automationStore: store}
+	service := testService(t, Parts{
+		CrossSeedStore: store,
+		Settings:       store,
+	})
 	hash := "0123456789abcdef0123456789abcdef01234567"
-	start := time.Now().UTC().Add(-time.Hour)
+	start := time.Now().UTC().Add(-8 * 24 * time.Hour)
 
 	createRun := func(startedAt time.Time) int64 {
 		run, err := store.CreateRun(ctx, &models.CrossSeedRun{TriggeredBy: "test", Mode: models.CrossSeedRunModeAuto, Status: models.CrossSeedRunStatusRunning, StartedAt: startedAt})
@@ -129,7 +135,6 @@ func checkRunPruneLeavesFeedItems(t *testing.T, newDB func(testing.TB, string) *
 	service.markFeedItem(ctx, inserted, models.CrossSeedFeedItemStatusPending, models.CrossSeedFeedItemStatusSkipped, nil)
 	service.markFeedItem(ctx, updated, models.CrossSeedFeedItemStatusSkipped, models.CrossSeedFeedItemStatusProcessed, &hash)
 
-	// Postgres gives every updated row a new xmin; SQLite has none, so a trigger counts updates.
 	if !postgres {
 		for _, stmt := range []string{
 			"CREATE TABLE feed_writes (n INTEGER NOT NULL)",
@@ -154,6 +159,7 @@ func checkRunPruneLeavesFeedItems(t *testing.T, newDB func(testing.TB, string) *
 	for i := 1; i <= 10; i++ {
 		createRun(start.Add(time.Duration(i) * time.Minute))
 	}
+	require.NoError(t, runhistory.New(db, nil).Prune(ctx, runhistory.RSS))
 
 	pruned, err := store.GetRun(ctx, oldest)
 	require.NoError(t, err)

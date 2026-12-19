@@ -16,9 +16,40 @@
     "generalSettings": "Configuració general",
     "manageInstances": "Gestiona les instàncies",
     "appearance": "Aspecte",
-    "instanceBackups": "Còpies de seguretat de les instàncies",
     "backToSite": "Torna a getqui.com",
-    "docs": "Documentació"
+    "docs": "Documentació",
+    "searchIndexersFailing_one": "{{count}} indexador ha fallat l'última prova",
+    "searchIndexersFailing_other": "{{count}} indexadors han fallat l'última prova",
+    "backupsFailing_one": "{{count}} instància amb una còpia de seguretat fallida",
+    "backupsFailing_other": "{{count}} instàncies amb una còpia de seguretat fallida",
+    "automationsFailing_one": "{{count}} acció fallida en les últimes 24 hores",
+    "automationsFailing_other": "{{count}} accions fallides en les últimes 24 hores",
+    "rssFeedsFailing_one": "{{count}} canal no s'ha pogut actualitzar",
+    "rssFeedsFailing_other": "{{count}} canals no s'han pogut actualitzar"
+  },
+  "pages": {
+    "search": {
+      "title": "Cerca als indexadors",
+      "description": "Cerca als teus indexadors i afegeix una release a qBittorrent."
+    },
+    "crossSeed": {
+      "description": "Identifica torrents compatibles i automatitza el cross-seeding entre les teves instàncies."
+    },
+    "automations": {
+      "description": "Serveis d'automatització a escala d'instància gestionats per qui."
+    },
+    "transfers": {
+      "description": "Segueix el que qui mou entre instàncies i el que comparteixes amb altres persones."
+    },
+    "backups": {
+      "description": "Gestiona les còpies de seguretat dels torrents de les teves instàncies"
+    },
+    "rss": {
+      "description": "Gestiona els canals RSS natius de qBittorrent i les regles de baixada automàtica"
+    },
+    "settings": {
+      "description": "Gestiona les preferències i la seguretat de l'aplicació"
+    }
   },
   "sidebar": {
     "instances": "Instàncies",
@@ -36,25 +67,62 @@
     "hideSidebar": "Amaga la barra lateral",
     "showSidebar": "Mostra la barra lateral",
     "keepOpen": "Mantén la barra lateral oberta",
-    "menu": "Menú"
+    "menu": "Menú",
+    "addInstance": "Afegeix una instància…",
+    "enableInstance": "Activa una instància"
   },
   "problemReports": {
     "reportProblem": "Informa d'un problema",
+    "reportThis": "Informa d'això",
     "subtitle": "El teu informe va als mantenidors de qui.",
+    "whatHappened": "Què ha passat?",
+    "systemBrowser": "Sistema i navegador",
+    "selected": "{{selected}} de {{total}} seleccionats",
+    "preview": "Previsualitza",
+    "previewTitle": "Previsualització de l'informe",
+    "previewNote": "Només els detalls seleccionats",
+    "overlap": "Els registres poden contenir informació de les seccions que ometis.",
+    "nothingSent": "Res surt de qui fins que enviïs l'informe.",
+    "lines_one": "{{count}} línia",
+    "lines_other": "{{count}} línies",
+    "entries_one": "{{count}} entrada",
+    "entries_other": "{{count}} entrades",
     "textLabel": "El teu informe",
+    "browserError": "Error del navegador",
+    "recentErrors": "Avisos i errors recents del navegador",
+    "image": {
+      "hint": "Enganxa, deixa anar o tria una imatge PNG, JPEG o WebP.",
+      "pick": "Tria una imatge",
+      "replace": "Substitueix",
+      "remove": "Elimina",
+      "reading": "S'està preparant la imatge…",
+      "preview": "La imatge que s'enviarà",
+      "secrets": "qui elimina les metadades de la imatge, però no els secrets que contingui. Revisa la imatge abans d'enviar-la.",
+      "errors": {
+        "unsupported": "Tria una imatge PNG, JPEG o WebP.",
+        "unreadable": "qui no ha pogut llegir aquesta imatge.",
+        "tooLarge": "La imatge fa més de 10 MB."
+      },
+      "signInFirst": "Inicia la sessió per adjuntar una imatge"
+    },
+    "subject": {
+      "notice": "Avís del sistema",
+      "search": "Cerca de cross-seed per a {{name}}",
+      "searchSummary": "Resultats: {{results}}, coincidències: {{matches}}",
+      "lookupSummary": "Consultes a RED/OPS: {{lookups}}"
+    },
+    "breakdown": {
+      "title": "Detalls de la cerca",
+      "note": "De la cerca de dalt, amb fins a 5 noms de llançament rebutjats per a cada motiu."
+    },
     "placeholders": {
       "menu": "Què ha passat i què esperaves?",
       "notice": "Què estaves fent quan ha passat això?",
       "search": "Quina coincidència esperaves i en quin indexador?"
     },
-    "sentWithIt": "Inclòs amb l'informe",
-    "summary_one": "qui {{version}} i {{count}} instància",
-    "summary_other": "qui {{version}} i {{count}} instàncies",
     "details": "Detalls",
     "view": "Mostra",
     "whatGetsSent": "Què s'envia",
-    "whatGetsSentNote": "qui omple això. Res surt de qui fins que enviïs l'informe.",
-    "loadingFacts": "S'estan carregant els detalls...",
     "factsFailed": "No s'han pogut carregar els detalls: {{message}}",
     "facts": {
       "version": "Versió",
@@ -74,9 +142,23 @@
       },
       "torrentCount_one": "{{count}} torrent",
       "torrentCount_other": "{{count}} torrents",
-      "notices": "Avisos del sistema",
-      "openCount_one": "{{count}} obert",
-      "openCount_other": "{{count}} oberts",
+      "matchPolicy": "Política de coincidència",
+      "sizeTolerance": "Tolerància de mida {{percent}}%",
+      "searchScope": "Abast de la cerca",
+      "scopeCounts": "Indexadors: {{indexers}}, llocs RED/OPS: {{sites}}",
+      "skipped": "omès",
+      "gazelleOff": "no consultat: RED/OPS està desactivat",
+      "gazelleNoKey": "no consultat: no hi ha clau d'API",
+      "policy": {
+        "titleRescue": "Rescata les discrepàncies de títol",
+        "individualEpisodes": "Cerca episodis individuals",
+        "allowMissingCandidateGroup": "Coincideix sense grup de llançament",
+        "skipSizeCheck": "Omet la comprovació de mida",
+        "skipRepackCompare": "Ignora les diferències de REPACK/PROPER",
+        "simplifyHdrCompare": "Simplifica la coincidència d'HDR",
+        "simplifyWebCompare": "Simplifica la coincidència de la font WEB",
+        "skipYearCompare": "Ignora les diferències d'any"
+      },
       "page": "Pàgina",
       "browser": "Navegador",
       "screen": "{{width}} × {{height}}, relació de píxels {{ratio}}",
@@ -87,7 +169,7 @@
       "none": "Cap"
     },
     "logs": {
-      "title": "Registres",
+      "title": "Registres del servidor",
       "scopeLabel": "Línies de registre a incloure",
       "scopes": {
         "warnings": "Avisos i errors",
@@ -95,14 +177,14 @@
         "none": "Omet"
       },
       "notes": {
-        "warnings_one": "{{count}} avís o error recent. qui elimina claus i secrets.",
-        "warnings_other": "{{count}} avisos i errors recents. qui elimina claus i secrets.",
-        "all_one": "{{count}} línia recent al nivell de registre {{level}}. qui elimina claus i secrets.",
-        "all_other": "{{count}} línies recents al nivell de registre {{level}}. qui elimina claus i secrets.",
-        "none": "No s'inclou cap línia de registre a l'informe."
+        "warnings_one": "{{count}} avís o error recent. qui elimina les contrasenyes, les claus i les adreces que desa, i el text que sembla una clau.",
+        "warnings_other": "{{count}} avisos i errors recents. qui elimina les contrasenyes, les claus i les adreces que desa, i el text que sembla una clau.",
+        "all_one": "{{count}} línia recent al nivell de registre {{level}}. qui elimina les contrasenyes, les claus i les adreces que desa, i el text que sembla una clau.",
+        "all_other": "{{count}} línies recents al nivell de registre {{level}}. qui elimina les contrasenyes, les claus i les adreces que desa, i el text que sembla una clau."
       },
       "empty": "No hi ha línies de registre.",
-      "debugMissing": "El nivell de registre és {{level}}, així que qui no desa línies de depuració. Per incloure-les, posa Nivell de registre a DEBUG a Configuració > Registres, reprodueix el problema i torna a informar."
+      "debugMissing": "El nivell de registre és {{level}}, així que qui no desa línies de depuració. Per incloure-les, posa Nivell de registre a DEBUG a Configuració > Registres, reprodueix el problema i torna a informar.",
+      "debugMissingSearch": "El nivell de registre és {{level}}, així que qui no desa línies de depuració d'aquesta cerca. Posa Nivell de registre a DEBUG a Configuració > Registres, torna a cercar i informa de la cerca."
     },
     "privacy": {
       "anonymous": "Anònim: sense nom ni compte. brrbin no guarda cap adreça IP.",
@@ -125,6 +207,7 @@
         "expired": "L'inici de sessió ha caducat. Torna a iniciar la sessió.",
         "popupBlocked": "El teu navegador ha bloquejat la finestra d'inici de sessió. Permet les finestres emergents per a qui i torna a iniciar la sessió.",
         "unavailable": "brrbin no pot iniciar la sessió ara mateix. Torna-ho a provar més tard.",
+        "rateLimited": "Massa intents des de la teva xarxa. Espera un minut i torna a iniciar la sessió.",
         "startFailed": "No s'ha pogut iniciar la sessió: {{message}}",
         "signOutFailed": "No s'ha pogut tancar la sessió: {{message}}"
       }
@@ -141,15 +224,20 @@
       },
       "signInRequired": "Inicia la sessió per enviar aquest informe. El teu text queda aquí com a esborrany.",
       "accountLimit": "Has enviat molts informes en l'última hora. Torna-ho a provar més tard.",
+      "rateLimited": "Massa intents des de la teva xarxa. Espera un minut i torna a enviar-ho. El teu text queda aquí com a esborrany.",
       "reporterFull": "Els teus informes ocupen tot l'espai que brrbin dona a una persona. Esborra un informe antic a Informes enviats i torna a enviar.",
       "tooLarge": "L'informe és massa gran. Tria menys línies de registre o una imatge més petita.",
       "tokenRejected": "La sessió ha acabat. Torna a iniciar la sessió i envia.",
       "unavailable": "brrbin no pot rebre informes ara mateix. Torna-ho a provar més tard.",
+      "secretFound": "qui no ha enviat aquest informe, perquè encara hi quedava un secret després que qui eliminés les claus. És un error de qui.",
+      "reportsOff": "Els informes de problemes estan desactivats. Activa'ls a <settings>Configuració → Aplicació</settings>.",
+      "openFailed": "No s'han pogut obrir els informes de problemes. Torna a carregar la pàgina i torna-ho a provar.",
       "sendFailed": "No s'ha pogut enviar l'informe: {{message}}"
     },
     "sentReports": {
       "title": "Informes enviats",
       "subtitle": "qui comprova l'estat dels informes cada vegada que obres aquesta llista.",
+      "subtitleOff": "Els informes de problemes estan desactivats, així que qui mostra els darrers estats que va desar.",
       "changed_one": "{{count}} estat ha canviat",
       "changed_other": "{{count}} estats han canviat",
       "status": {
@@ -157,14 +245,20 @@
         "issue": "Convertit en incidència #{{number}}",
         "issueClosed": "Incidència #{{number}} tancada",
         "closed": "Tancat: {{reason}}",
-        "closedNoReason": "Tancat"
+        "closedNoReason": "Tancat",
+        "notSent": "No enviat"
       },
+      "sentAnonymously": "Enviat de forma anònima",
+      "viewOnBrrbin": "Mostra a brrbin",
+      "viewOnBrrbinHint": "Inicia la sessió a brrbin amb {{provider}} com a {{name}} per obrir aquest informe.",
       "delete": "Esborra l'informe",
       "deleteUnavailable": "brrbin no pot esborrar informes ara mateix. Torna-ho a provar més tard.",
       "deleteFailed": "No s'ha pogut esborrar l'informe: {{message}}",
       "empty": "No hi ha informes enviats.",
       "back": "Torna a l'informe"
-    }
+    },
+    "sendingWithImage": "qui està reenviant l'informe…",
+    "sendingPercent": "S'està enviant la imatge… {{percent}} %"
   },
   "header": {
     "currentInstance": "Instància actual: {{name}}. Fes clic per canviar d'instància.",
@@ -172,6 +266,10 @@
     "disconnected": "Desconnectat",
     "showFilters": "Mostra els filtres",
     "hideFilters": "Amaga els filtres",
+    "showFiltersWithCount_one": "Mostra els filtres ({{count}} actiu)",
+    "showFiltersWithCount_other": "Mostra els filtres ({{count}} actius)",
+    "activeFiltersCount_one": "{{count}} filtre actiu",
+    "activeFiltersCount_other": "{{count}} filtres actius",
     "addTorrent": "Afegeix un torrent",
     "createTorrent": "Crea un torrent",
     "torrentCreationTasks": "Tasques de creació de torrents",
@@ -181,20 +279,21 @@
     "tasksForInstance": "Tasques de la instància",
     "settingsForInstance": "Configuració per a la instància",
     "clearSearch": "Neteja la cerca",
-    "searchTorrents": "Cerca torrents...",
+    "searchTorrents": "Cerca nom, categoria, etiqueta…",
     "globPattern": "Patró glob...",
     "smartSearchTitle": "Funcions de cerca intel·ligent:",
     "smartSearchGlob": "Patrons glob:",
     "smartSearchGlobExamples": "*.mkv, *1080p*, *S[0-9][0-9]E[0-9][0-9]*",
+    "smartSearchExclude": "Amaga les coincidències:",
+    "smartSearchExcludeExamples": "-x265, -*.mkv",
     "smartSearchFuzzy": "Coincidència aproximada:",
     "smartSearchFuzzyExample": "\"breaking bad\" troba \"Breaking.Bad\"",
     "smartSearchDots": "Gestiona punts, guions baixos i claudàtors",
     "smartSearchFields": "Cerca al nom, la categoria i les etiquetes",
     "smartSearchEnter": "Prem Retorn per cercar a l'instant",
-    "smartSearchAuto": "Cerca automàticament després d'una pausa de 500 ms",
+    "smartSearchAuto": "Cerca automàticament després d'una pausa de 250 ms",
     "smartSearchShortcut": "Prem {{shortcutKey}} per anar a la cerca",
     "smartSearchPalette": "Prem {{shortcutKey}} per obrir la paleta d'ordres",
-    "torrentCreationTasksTitle": "Tasques de creació de torrents",
     "allScope": "TOTES",
     "unified": "Unificat"
   },
@@ -221,6 +320,8 @@
     "torrentMatches_one": "{{count}} torrent coincideix",
     "torrentMatches_other": "{{count}} torrents coincideixen",
     "noTorrentMatches": "Cap torrent coincideix",
+    "torrentCount_one": "{{count}} torrent",
+    "torrentCount_other": "{{count}} torrents",
     "searching": "S'està cercant...",
     "searchFailed": "La cerca de torrents ha fallat",
     "listFiltersApply": "S'apliquen els filtres de la llista",
@@ -242,7 +343,6 @@
     "qbittorrentClients": "Clients de qBittorrent",
     "instances": "Instàncies",
     "loading": "S'està carregant...",
-    "noActiveClients": "No hi ha cap client actiu",
     "updateAvailable": "Actualització disponible",
     "updateVersion": "Versió {{version}}",
     "rssRunning": "RSS de cross-seed en execució",
@@ -250,7 +350,15 @@
     "scanRunning": "Exploració en curs",
     "logout": "Tanca la sessió",
     "version": "Versió {{version}}",
-    "viewOnGitHub": "Mostra-ho a GitHub"
+    "viewOnGitHub": "Mostra-ho a GitHub",
+    "addInstance": "Afegeix instància",
+    "enableInstance": "Activa instància",
+    "more": "Més",
+    "find": "Troba",
+    "groupPages": "Pàgines",
+    "groupApp": "Aplicació",
+    "disconnectedCount_one": "{{count}} instància desconnectada",
+    "disconnectedCount_other": "{{count}} instàncies desconnectades"
   },
   "footer": {
     "copyright": "© {{years}} autobrr • GPL-2.0-or-later"
@@ -262,10 +370,16 @@
     "scrollToTop": "Vés a dalt de tot",
     "search": "Cerca",
     "select": "Selecciona",
-    "copyValue": "Copia {{label}}"
+    "copyValue": "Copia {{label}}",
+    "clearSearch": "Esborra la cerca",
+    "removeItem": "Treu {{item}}"
   },
   "featureNotice": {
-    "gotIt": "Entesos"
+    "gotIt": "Entesos",
+    "problemReports": {
+      "title": "Informa d'un problema des de qui",
+      "description": "Explica als mantenidors què ha fallat. qui hi afegeix els detalls que necessiten i no envia res fins que tu ho facis."
+    }
   },
   "placeholders": {
     "search": "Cerca...",
@@ -319,12 +433,72 @@
     "switchedToMode": "S'ha canviat al mode {{mode}}",
     "switchedToTheme": "S'ha canviat al tema {{theme}}",
     "switchedToThemeVariation": "S'ha canviat al tema {{theme}} ({{variation}})",
-    "premiumThemeError": "Aquest tema necessita una llicència. Obre Configuració → Temes per activar-ne una."
+    "premiumThemeError": "Aquest tema necessita una llicència. Obre Configuració → Temes per activar-ne una.",
+    "unlockThemes": "Desbloqueja temes"
   },
   "updateBanner": {
     "updateAvailable": "Actualització disponible",
     "versionAvailable": "La versió {{version}} ja està disponible",
-    "dismiss": "Descarta"
+    "dismiss": "Descarta",
+    "whatsNew": "Novetats",
+    "updatedTo": "Actualitzat a {{version}}"
+  },
+  "whatsNew": {
+    "title": "Novetats de {{version}}",
+    "released": "Publicada {{when}}",
+    "releasedWithCurrent": "Publicada {{when}} · Fas servir la v{{version}}",
+    "empty": "Aquesta versió no té notes.",
+    "allChanges": "Tots els canvis",
+    "groups": {
+      "breaking": "Canvis incompatibles",
+      "features": "Funcions noves",
+      "fixes": "Correccions d'errors",
+      "improvements": "Millores"
+    },
+    "general": "General",
+    "areas": {
+      "api": "API",
+      "authentication": "Autenticació",
+      "automations": "Automatitzacions",
+      "backups": "Còpies de seguretat",
+      "clientMigration": "Migració de clients",
+      "clientProxy": "Proxy del client",
+      "configuration": "Configuració",
+      "crossSeed": "Cross-Seed",
+      "dashboard": "Tauler",
+      "database": "Base de dades",
+      "dirScan": "Explorador de directoris",
+      "docker": "Docker",
+      "filesAndPaths": "Fitxers i camins",
+      "indexers": "Indexadors",
+      "instances": "Instàncies",
+      "integrations": "Integracions",
+      "license": "Llicència",
+      "liveUpdates": "Actualitzacions en directe",
+      "logs": "Registres",
+      "metrics": "Mètriques",
+      "orphanScan": "Exploració d'orfes",
+      "peers": "Parells",
+      "preferences": "Preferències",
+      "problemReports": "Informes de problemes",
+      "qbittorrent": "qBittorrent",
+      "rss": "RSS",
+      "search": "Cerca",
+      "selfUpdate": "Actualització automàtica",
+      "shares": "Comparticions",
+      "ssh": "SSH",
+      "statistics": "Estadístiques",
+      "support": "Suport",
+      "systemNotices": "Avisos del sistema",
+      "themes": "Temes",
+      "torrents": "Torrents",
+      "trackerIcons": "Icones dels trackers",
+      "transfers": "Transferències",
+      "webUi": "Web UI",
+      "windows": "Windows"
+    },
+    "contributors": "Col·laboradors:",
+    "fullNotes": "Notes de la versió completes"
   },
   "systemNotice": {
     "needsAttention": "Requereix atenció",
@@ -355,6 +529,13 @@
             "menuFix": "Atura l'altre programa i torna-ho a provar"
           }
         }
+      },
+      "pre_migration_copy_failed": {
+        "short": "La còpia de la base de dades ha fallat",
+        "title": "La còpia de la base de dades ha fallat",
+        "effect": "qui no ha pogut desar una còpia de la base de dades per a aquesta actualització, així que no hi ha manera de tornar a la versió anterior.",
+        "fix": "qui funciona com sempre. Assegura't que la carpeta de dades té espai lliure i que qui hi pot escriure, perquè qui pugui desar una còpia abans de la propera actualització.",
+        "menuFix": "Allibera espai abans de la propera actualització"
       },
       "low_disk": {
         "short": "Poc espai al disc",
@@ -388,9 +569,13 @@
         "menuFix": "Comprova la configuració de l'exploració",
         "action": "Obre la configuració de l'exploració de la biblioteca",
         "reasons": {
-          "torznab_off_no_gazelle": {
-            "fix": "Torznab està desactivat a la configuració de l'exploració de la biblioteca, i no hi ha cap clau API de RED ni d'OPS. Activa Torznab, o afegeix una clau de RED o d'OPS a la configuració Gazelle (OPS/RED). qui ho torna a provar cada hora.",
-            "menuFix": "Activa Torznab, o afegeix una clau de RED o d'OPS"
+          "torznab_pick_no_indexer": {
+            "fix": "La configuració de l'exploració de la biblioteca només tria indexadors Torznab, i no hi ha cap indexador Torznab activat. Activa un indexador Torznab, o tria altres llocs a la configuració de l'exploració de la biblioteca. qui ho torna a provar cada hora.",
+            "menuFix": "Activa un indexador Torznab"
+          },
+          "gazelle_pick_no_key": {
+            "fix": "La configuració de l'exploració de la biblioteca només tria RED o OPS, i cap lloc triat no té clau API. Afegeix la clau a la configuració Gazelle (OPS/RED), o tria altres llocs a la configuració de l'exploració de la biblioteca. qui ho torna a provar cada hora.",
+            "menuFix": "Afegeix la clau de RED o d'OPS"
           },
           "no_indexer": {
             "fix": "No hi ha cap indexador activat. Activa un indexador Torznab, o afegeix una clau de RED o d'OPS a la configuració Gazelle (OPS/RED). qui ho torna a provar cada hora.",
@@ -414,18 +599,28 @@
       "effect": "qui ha trobat un error que necessita una acció teva.",
       "fix": "El registre de qui té els detalls.",
       "menuFix": "Llegeix el registre de qui"
-    }
+    },
+    "dismissFailed": "No s'ha pogut descartar l'avís"
+  },
+  "passwordBanner": {
+    "title": "S'han detectat problemes amb les contrasenyes",
+    "description": "Hi ha instàncies que no poden desxifrar les contrasenyes desades, probablement després d'un canvi de configuració. Torna a introduir la contrasenya de cada instància afectada.",
+    "openSettings": "Torna a introduir les contrasenyes"
   },
   "databaseShrink": {
     "done": "Fitxer de la base de dades reduït de {{before}} a {{after}}",
     "nextStart": "La reducció s'executa en el proper inici de qui",
-    "failed": "No s'ha pogut demanar la reducció"
+    "failed": "No s'ha pogut demanar la reducció",
+    "overlayTitle": "S'està reduint la base de dades…",
+    "overlayDetail": "Pot trigar uns minuts en una base de dades gran. La pàgina es torna a carregar quan qui torna a respondre."
   },
-  "pwaUpdate": {
+  "pageVersion": {
+    "updated": "qui ara és {{version}}",
+    "pageShows": "Aquesta pàgina encara mostra {{pageVersion}}",
+    "buildChanged": "La compilació de qui ha canviat",
+    "pageShowsPrevious": "Aquesta pàgina encara mostra la interfície anterior",
     "reload": "Recarrega",
-    "waitingDescription": "Recarrega per aplicar la darrera versió de qui.",
-    "activatedTitle": "qui s'ha actualitzat",
-    "activatedDescription": "Recarrega quan et vagi bé per acabar d'instal·lar la darrera versió."
+    "reloading": "S'està recarregant..."
   },
   "notFound": {
     "title": "Ups! T'has perdut dins de l'eixam?",
@@ -434,7 +629,9 @@
     "reportTo": "no dubtis a informar-ne al nostre",
     "githubRepository": "repositori de GitHub",
     "getBackOnTrack": "Si no, deixa que t'ajudem a tornar al bon camí!",
-    "returnToDashboard": "Torna al tauler"
+    "returnToDashboard": "Torna al tauler",
+    "path": "No hi ha cap pàgina a",
+    "openPalette": "Cerca pàgines…"
   },
   "magnetHandler": {
     "registerPrompt": "Registra qui com a gestor dels enllaços magnet",
@@ -499,7 +696,6 @@
   },
   "support": {
     "title": "Fes costat a qui",
-    "description": "Les maneres de donar suport a qui i els seus preus.",
     "heading": "Ajuda a mantenir qui",
     "intro": "qui és gratuït i funciona igual tant si pagues com si no. El suport paga el temps i les eines que s'hi dediquen.",
     "licensed": "Gràcies per la teva llicència dels temes.",
@@ -511,14 +707,17 @@
       "yearly": "{{price}} l'any",
       "yearlyNote": "{{price}} al mes, pagament anual",
       "yearlyNoteWithLicense": "{{price}} al mes, pagament anual. Inclou la llicència dels temes.",
+      "once": "{{price}} un sol cop",
+      "lifetimeNote": "Mecenes de per vida",
+      "lifetimeNoteWithLicense": "Mecenes de per vida. Inclou la llicència dels temes.",
       "license": "Llicència dels temes, des de {{price}}",
-      "licenseNote": "Tots els temes prèmium actuals i futurs, de per vida",
-      "onePayment": "un sol pagament"
+      "licenseNote": "Tots els temes prèmium actuals i futurs, de per vida"
     },
     "checkout": "Continua al pagament",
     "fromPrice": "des de {{price}}",
     "terms": {
       "yearly": "Pagues {{price}} avui i després {{price}} cada any fins que cancel·lis.",
+      "once": "Pagues {{price}} avui, un sol cop. No es renova res. Per donar més, <amount>tria l'import que vulguis</amount>.",
       "license": "Un sol pagament de {{price}} o més, que tries en pagar. Sense subscripció."
     },
     "perks": {
@@ -531,7 +730,8 @@
       "help": "La clau de mecenes és a la pàgina de pagament i al correu amb el rebut.",
       "label": "Clau de mecenes",
       "submit": "Afegeix la clau",
-      "back": "Enrere"
+      "back": "Enrere",
+      "activating": "S'està activant…"
     },
     "ended": "La clau de mecenes d'aquest servidor ja no és vàlida. qui la torna a comprovar cada dia. Si el teu suport ha acabat, conserves la llicència dels temes. Troba'n la clau al <portal>portal de llicències</portal> i afegeix-la a Configuració, a Temes.",
     "removeKey": "Elimina la clau de mecenes d'aquest servidor",
@@ -559,6 +759,11 @@
       "hiddenToastDescription": "qui no ho tornarà a demanar. Recupera la drecera a Configuració, a Aplicació.",
       "notForYou": "No és per a tu? <reminder>Desactiva el recordatori anual</reminder> o <heart>amaga el cor</heart>. La configuració els recupera tots dos.",
       "notForYouHeart": "No és per a tu? <heart>Amaga el cor</heart>. La configuració el recupera."
+    },
+    "removeKeyConfirm": {
+      "title": "Vols suprimir la clau de suport?",
+      "description": "Aquest servidor perd l'accés de suport fins que tornis a afegir la clau.",
+      "confirm": "Suprimeix la clau de suport"
     }
   },
   "labels": {
@@ -571,6 +776,155 @@
     "edit": "Edita",
     "moreActions": "Més accions",
     "enabled": "Activat",
-    "clearSelection": "Esborra la selecció"
+    "clearSelection": "Esborra la selecció",
+    "undo": "Desfés",
+    "unsaved": "Canvis sense desar",
+    "refreshFailed": "No s'ha pogut actualitzar. Els valors que es mostren poden estar desfasats."
+  },
+  "listFilter": {
+    "all": "Tots"
+  },
+  "indexerWait": {
+    "unavailableInProwlarr": "No disponible a Prowlarr fins a {{time}}",
+    "prowlarrQueryLimit": "S'ha assolit el límit de consultes de Prowlarr"
+  },
+  "codeBlock": {
+    "json": "JSON",
+    "shell": "Shell",
+    "toml": "TOML"
+  },
+  "konami": {
+    "title": "Cursa del conill",
+    "hint": "Prem Espai o toca per saltar.",
+    "sound": "Efectes de so",
+    "shield": "Recull tres pastanagues per aconseguir un escut.",
+    "score": "Puntuació: {{score}}",
+    "best": "Rècord: {{score}}",
+    "gameOver": "Fi de la partida"
+  },
+  "clientSettings": {
+    "syncFailed": "La configuració no ha arribat al servidor. Els altres navegadors encara mostren l'anterior.",
+    "tryAgain": "Torna-ho a provar"
+  },
+  "auth": {
+    "unreachableTitle": "No es pot connectar amb qui",
+    "unreachableDescription": "qui no ha respost. Potser s'està reiniciant després d'una actualització, o la xarxa no funciona.",
+    "retry": "Torna-ho a provar",
+    "retrying": "S'està tornant a provar…"
+  },
+  "routeError": {
+    "title": "Aquesta pàgina ha tingut un error",
+    "description": "Torna a carregar la pàgina. Si l'error torna, informa'n perquè els mantenidors el puguin corregir.",
+    "reload": "Torna a carregar la pàgina",
+    "report": "Informa d'un problema…"
+  },
+  "incognito": {
+    "turnOn": "Activa el mode incògnit",
+    "turnOff": "Desactiva el mode incògnit",
+    "off": "Desactivat",
+    "on": "Activat"
+  },
+  "statistics": {
+    "partial": "Període parcial",
+    "partialHelp": "L'historial és complet des del {{date}}, així que a aquest període li falten dades d'abans d'aquesta data.",
+    "chart": {
+      "gapLabel": "buit {{duration}}",
+      "otherCount": "Altres ({{groups}})"
+    },
+    "groups": {
+      "public": "Públic",
+      "noTracker": "Sense tracker"
+    }
+  },
+  "toasts": {
+    "region": "Missatges",
+    "details": "Detalls",
+    "stillWorking": "Encara en curs",
+    "more_one": "{{count}} missatge més",
+    "more_other": "{{count}} missatges més",
+    "failed_one": "{{count}} fallit",
+    "failed_other": "{{count}} fallits",
+    "recent": {
+      "title": "Missatges recents",
+      "clear": "Neteja",
+      "empty": "Encara no hi ha missatges. Els resultats d'aquesta sessió es mostren aquí.",
+      "now": "ara"
+    }
+  },
+  "shortcuts": {
+    "commands": {
+      "openDashboard": "Obre el Tauler",
+      "openStatistics": "Obre Estadístiques",
+      "openSearch": "Obre Cerca",
+      "openCrossSeed": "Obre Cross-Seed",
+      "openAutomations": "Obre Automatitzacions",
+      "openTransfers": "Obre Transferències",
+      "openBackups": "Obre Còpies de seguretat",
+      "openRss": "Obre RSS",
+      "openSettings": "Obre Configuració",
+      "openLogs": "Obre Registres",
+      "openInstance1": "Obre la instància 1",
+      "openInstance2": "Obre la instància 2",
+      "openInstance3": "Obre la instància 3",
+      "openInstance4": "Obre la instància 4",
+      "openInstance5": "Obre la instància 5",
+      "openInstance6": "Obre la instància 6",
+      "openInstance7": "Obre la instància 7",
+      "openInstance8": "Obre la instància 8",
+      "openInstance9": "Obre la instància 9",
+      "openUnified": "Obre Unificat",
+      "resume": "Reprèn",
+      "pause": "Atura",
+      "forceStartOn": "Força l'inici",
+      "forceStartOff": "Desactiva la forçada d'inici",
+      "recheck": "Força la comprovació",
+      "reannounce": "Reanuncia",
+      "cancelScheduledDelete": "Cancel·la l'eliminació programada",
+      "delete": "Elimina",
+      "topPriority": "Prioritat màxima",
+      "increasePriority": "Augmenta la prioritat",
+      "decreasePriority": "Redueix la prioritat",
+      "bottomPriority": "Prioritat mínima",
+      "setTags": "Defineix les etiquetes",
+      "setCategory": "Defineix la categoria",
+      "setLocation": "Defineix la ubicació",
+      "rename": "Reanomena el torrent",
+      "setComment": "Defineix el comentari",
+      "setShareLimits": "Defineix els límits de compartició",
+      "setSpeedLimits": "Defineix els límits de velocitat",
+      "sequentialDownloadOn": "Activa la baixada seqüencial",
+      "sequentialDownloadOff": "Desactiva la baixada seqüencial",
+      "autoTmmOn": "Activa el TMM",
+      "autoTmmOff": "Desactiva el TMM",
+      "export": "Exporta el torrent",
+      "transfer": "Transfereix a una instància",
+      "share": "Comparteix amb algú"
+    },
+    "keys": {
+      "ctrl": "Ctrl",
+      "alt": "Alt",
+      "shift": "Maj",
+      "meta": "Meta",
+      "enter": "Retorn",
+      "backspace": "Retrocés",
+      "escape": "Esc",
+      "delete": "Supr",
+      "insert": "Ins",
+      "space": "Espai",
+      "tab": "Tab",
+      "arrowUp": "Fletxa amunt",
+      "arrowDown": "Fletxa avall",
+      "arrowLeft": "Fletxa esquerra",
+      "arrowRight": "Fletxa dreta",
+      "home": "Inici",
+      "end": "Fi",
+      "pageUp": "Re Pàg",
+      "pageDown": "Av Pàg",
+      "clear": "Neteja",
+      "contextMenu": "Menú",
+      "help": "Ajuda",
+      "pause": "Pausa",
+      "printScreen": "Impr Pant"
+    }
   }
 }

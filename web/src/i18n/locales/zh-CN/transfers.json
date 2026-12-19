@@ -1,15 +1,15 @@
 {
   "page": {
-    "title": "传输",
-    "description": "查看 qui 在实例之间移动的内容，以及你与他人分享的内容。"
+    "title": "传输"
   },
   "tabs": {
     "transfers": "传输",
-    "shares": "共享"
+    "shares": "共享",
+    "running_one": "{{count}} 个进行中",
+    "running_other": "{{count}} 个进行中"
   },
   "chips": {
     "label": "显示",
-    "all": "全部",
     "active": "进行中",
     "waiting": "等待中",
     "finished": "已完成",
@@ -32,11 +32,12 @@
     "byDeletedRule": "由已删除的规则启动",
     "retryAt": "{{time}}重试",
     "timeLeft": "剩余 {{time}}",
-    "unknownInstance": "实例 {{id}}"
+    "unknownInstance": "实例 {{id}}",
+    "bytes": "{{done}} / {{total}}"
   },
   "ways": {
     "sftp": "通过 SFTP 复制",
-    "local": "在 qui 的磁盘上复制",
+    "local": "在 qui 的磁盘上链接或复制",
     "none": "不复制",
     "bittorrent": "BitTorrent",
     "fallback": "未知方式"
@@ -49,7 +50,8 @@
     "done": "完成",
     "failed": "失败",
     "cancelled": "已取消",
-    "fallback": "未知状态"
+    "fallback": "未知状态",
+    "cancelling": "正在取消…"
   },
   "hints": {
     "tcpAndUtp": "{{instance}} 使用 qBittorrent 的默认设置“TCP 和 μTP”。在 qui 的测试中，“仅 TCP”快约三倍。请在 {{instance}} 的 BitTorrent 设置中更改。"
@@ -61,7 +63,6 @@
     "remove": "移除",
     "retried": "传输将重新运行。",
     "cancelled": "qui 取消此传输并撤销已完成的操作。",
-    "removed": "该行已移除。",
     "failed": "失败：{{message}}"
   },
   "cancelDialog": {
@@ -72,11 +73,18 @@
   },
   "list": {
     "description": "qui 移到其他实例的种子，以及“导出到实例”规则的运行记录。",
-    "empty": "暂无传输。",
     "pages": "列表分页",
     "range": "第 {{from}}–{{to}} 项，共 {{total}} 项",
     "previous": "上一页",
-    "next": "下一页"
+    "next": "下一页",
+    "nothing": {
+      "all": "暂无传输",
+      "active": "没有进行中的传输",
+      "waiting": "没有等待中的传输",
+      "finished": "暂无已完成的传输",
+      "failed": "没有失败的传输"
+    },
+    "nothingHint": "可在种子菜单中选择“传输到实例…”，或通过“导出到实例”规则开始传输。"
   },
   "bulk": {
     "label": "已选行",
@@ -149,40 +157,54 @@
   "form": {
     "target": "目标实例",
     "targetPlaceholder": "选择实例",
+    "noTarget": "无实例",
     "noTargets": "添加另一个实例后才能将种子传输过去。",
     "savePath": "保存路径",
     "savePathHelp": "目标上的文件夹。qui 会在其下保留种子及其辅种的文件夹结构。留空则使用目标上该分类的保存路径，未设置分类时则使用目标的默认保存路径。保存路径留空时，如果自动种子管理是目标的默认模式，种子也会启用自动种子管理。",
     "savePathPlaceholder": "目标的默认保存路径",
     "savePathPlaceholderCategory": "分类的保存路径",
+    "savePathFromSource": "保留来源的保存路径",
+    "savePathFromSourceHelp": "每个种子保留自己的文件夹。如果两个实例在同一路径看到该文件夹，则不会复制任何文件。进入目标辅种实例的辅种使用你的辅种设置中的文件夹。",
     "category": "分类",
     "noCategory": "无分类",
+    "sameAsSource": "与来源相同",
     "tags": "标签",
     "tagsPlaceholder": "标签1, 标签2",
+    "extraTags": "额外标签",
+    "tagsFromSource": "保留来源的标签",
     "after": "传输完成后",
     "afterHelp": "目标开始做种后，qui 如何处理来源上的种子。",
     "afterOptions": {
       "removeWithFiles": "从来源移除种子及其文件",
       "keepFiles": "从来源移除种子但保留文件",
-      "keepSeeding": "在来源上继续做种"
+      "keepSeeding": "在来源上继续做种",
+      "keepStopped": "在来源上停止该种子并保留"
     },
     "leaveStopped": "在目标上保持种子停止",
+    "moveCrossSeeds": "同时移动其辅种",
+    "moveCrossSeedsHelp": "关闭时，其辅种会连同文件留在源上，除非你也传输它们。",
     "way": "方式",
     "wayHelp": "自动：当 qui 能在自己的磁盘上访问某一端的文件时，通过 qui 复制；否则通过两个 qBittorrent 之间的传输种子传递文件。",
     "wayOptions": {
       "auto": "自动",
       "copy": "通过 qui 复制",
       "bittorrent": "传输种子"
-    }
+    },
+    "moreOptions": "更多选项",
+    "moreOptionsHint": "保存路径、分类、标签、辅种、方式、在目标上保持停止",
+    "changedCount_one": "已更改 {{count}} 项",
+    "changedCount_other": "已更改 {{count}} 项"
   },
   "dialog": {
     "title": "传输到另一个实例",
-    "verified": "qui 会在更改来源之前校验目标上的每个分块。",
+    "verified": "qui 只在目标拥有每个分块之后，才会更改来源上的种子及其文件。",
     "warningsMore": "显示完整警告",
     "warningsLess": "每条警告只显示一行",
     "start": "开始传输",
     "starting": "正在开始…",
     "started": "{{name}} 的传输正在排队等待。",
-    "cancel": "关闭"
+    "cancel": "关闭",
+    "showTransfers": "查看传输"
   },
   "summary": {
     "title": "摘要",
@@ -195,11 +217,59 @@
     "free": "目标可用空间",
     "unknown": "未知",
     "freeUnknown": "可用空间未知：在 qBittorrent 5.3 之前，qBittorrent 仅报告其默认保存路径的可用空间。",
+    "newCategories_other": "{{instance}} 上的新分类：{{categories}}",
+    "pathOnBoth": "来源和目标：",
+    "pathOnSource": "来源：",
+    "pathOnTarget": "目标：",
     "notEnoughSpace": "目标的可用空间少于此传输所需的空间。",
     "noFileAccess": "qui 无法查看 {{instance}} 上的文件，因此同一路径下内容不同的文件可能会被替换。",
-    "crossSeedsStay_other": "{{count}} 个辅种会留在 {{source}}。它们通过硬链接读取这些文件，而 qui 在没有文件访问权限时无法在 {{target}} 上创建硬链接。若要一并传输，请为 qui 提供 {{target}} 的文件访问权限（qui 自己的磁盘或 SSH），或在 {{target}} 上重新辅种。",
-    "crossSeedsStayForced_other": "{{count}} 个辅种会留在 {{source}}。它们通过硬链接读取这些文件，而传输种子无法创建硬链接。若要一并传输，请选择方式“自动”或“通过 qui 复制”。",
+    "crossSeedsStay_other": "{{count}} 个辅种会留在 {{source}}。它们通过硬链接保留自己的文件，而 qui 在没有文件访问权限时无法在 {{target}} 上创建硬链接。若要一并传输，请为 qui 提供 {{target}} 的文件访问权限（qui 自己的磁盘或 SSH），或在 {{target}} 上重新辅种。",
+    "crossSeedsStayForced_other": "{{count}} 个辅种会留在 {{source}}。它们通过硬链接保留自己的文件，而传输种子无法创建硬链接。若要一并传输，请选择方式“自动”或“通过 qui 复制”。",
+    "crossSeedsLeft_other": "由于“同时移动其辅种”已关闭，{{count}} 个辅种会留在 {{source}}。",
+    "crossSeedsLeftLinked_other": "由于“同时移动其辅种”已关闭，{{count}} 个辅种会留在 {{source}}。它们通过硬链接保留自己的文件。",
+    "crossSeedsLeftAtPath_other": "由于“同时移动其辅种”已关闭，{{count}} 个辅种会留在 {{source}}。它们在相同路径共享文件，因此这些文件会留在 {{source}}，辅种离开后 qui 也不会删除它们。使用硬链接或 reflink 的辅种可避免这种情况。",
+    "linkedFiles_other": "{{count}} 个文件已在之前的传输中放到 {{target}}。qui 会在那里链接它们，链接失败的文件才复制。",
     "crossSeed": "辅种",
     "crossSeedInstance": "添加到 {{instance}}"
+  },
+  "currentSteps": {
+    "prepare": "正在准备两端",
+    "copyHardlink": "正在复制硬链接",
+    "check": "正在目标上校验",
+    "checkFiles": "正在目标上检查文件",
+    "checkPartials": "正在目标上检查不完整的文件",
+    "place": "正在放置文件",
+    "after": "正在处理来源",
+    "removePlaced": "正在移除放置的文件",
+    "fallBackToSftp": "正在改为通过 SFTP 复制"
+  },
+  "batch": {
+    "from": "来自 {{instance}}",
+    "plan": "qui 为每个种子或每组共享文件的种子启动一个传输。消息会显示进度。",
+    "newCategories": "{{instance}} 会创建它缺少的每个分类。",
+    "planning": "已规划 {{planned, number}} / {{total, number}}",
+    "route": "从 {{source}} 到 {{target}}",
+    "stop": "停止",
+    "done_other": "已启动 {{count, number}} 个种子",
+    "transfers_other": "共 {{count, number}} 次传输",
+    "skipped_other": "已跳过 {{count, number}} 个：{{reason}}",
+    "stopped_other": "已停止，剩余 {{count, number}} 个种子未规划",
+    "lost": "qui 在规划传输时重启了",
+    "lostHint": "请重新勾选这些种子以开始传输。",
+    "reasons": {
+      "held": "另一个传输占用了该种子。",
+      "moving": "qBittorrent 正在移动该种子。",
+      "incomplete": "该种子尚未完成。",
+      "other": "其他原因。qui 日志列出了每个种子。"
+    },
+    "uniqueSize": "唯一大小",
+    "freeAt": "{{folder}} 的可用空间。部分种子可能会放到其他文件夹。每个传输轮到时，会在 qui 能读取时检查其种子共同的顶层文件夹的可用空间。挂载在该文件夹下的磁盘不会被检查。",
+    "linkedTorrents_other": "之前的传输已把 {{count}} 个种子的文件放到 {{target}}，因此 qui 会尽可能链接仍在那里的文件，并复制其余文件。"
+  },
+  "settings": {
+    "title": "传输",
+    "description": "新传输和新的“传输到实例”操作会以这些值开始。已保存的工作流保留自己的值。",
+    "save": "保存",
+    "saved": "传输默认值已保存"
   }
 }

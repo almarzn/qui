@@ -21,15 +21,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/creativeprojects/go-selfupdate"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNewSelfUpdater(t *testing.T) {
-	updater, _, err := NewUpdater(Config{Repository: "autobrr/qui", Version: "1.30.0"}).newSelfUpdater("")
+	updater, _, err := NewUpdater(Config{Repository: "autobrr/qui", Version: "1.30.0"}).newSelfUpdater("", false)
 	require.NoError(t, err)
 	require.NotNil(t, updater)
 }
@@ -45,7 +48,7 @@ func TestReleaseValidatorValidatesSignedChecksums(t *testing.T) {
 	signature := signECDSA(t, privateKey, checksums)
 
 	require.Equal(t, releaseChecksumsAsset, validator.GetValidationAssetName(assetName))
-	require.Equal(t, releaseChecksumsAsset+".sig", validator.GetValidationAssetName(releaseChecksumsAsset))
+	require.Equal(t, releaseSignatureAsset, validator.GetValidationAssetName(releaseChecksumsAsset))
 	require.NoError(t, validator.Validate(assetName, asset, checksums))
 	require.NoError(t, validator.Validate(releaseChecksumsAsset, checksums, signature))
 }
@@ -68,10 +71,34 @@ func TestReleaseValidatorRejectsInvalidPublicKey(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestReleaseConfigSignsTheFileThatSelfUpdateReadsWithTheKeyOfTheEmbeddedCertificate(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".goreleaser.release.yml"))
+	require.NoError(t, err)
+	var config struct {
+		Checksum struct {
+			NameTemplate string `yaml:"name_template"`
+		} `yaml:"checksum"`
+		Signs []struct {
+			Signature string   `yaml:"signature"`
+			Args      []string `yaml:"args"`
+		} `yaml:"signs"`
+	}
+	require.NoError(t, yaml.Unmarshal(raw, &config))
+	require.Equal(t, releaseChecksumsAsset, config.Checksum.NameTemplate)
+
+	var signatures []string
+	for _, sign := range config.Signs {
+		if slices.Contains(sign.Args, "{{ .Env.RELEASE_SIGNING_KEY_FILE }}") {
+			signatures = append(signatures, strings.ReplaceAll(sign.Signature, "${artifact}", config.Checksum.NameTemplate))
+		}
+	}
+	require.Equal(t, []string{releaseSignatureAsset}, signatures)
+}
+
 func generateECDSACertificate(t *testing.T) ([]byte, *ecdsa.PrivateKey) {
 	t.Helper()
 
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privateKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
 
 	template := &x509.Certificate{
@@ -110,15 +137,16 @@ func (a fakeAsset) GetSize() int                  { return len(a.data) }
 func (a fakeAsset) GetBrowserDownloadURL() string { return "http://127.0.0.1/" + a.name }
 
 type fakeRelease struct {
-	id     int64
-	tag    string
-	assets []fakeAsset
+	id         int64
+	tag        string
+	prerelease bool
+	assets     []fakeAsset
 }
 
 func (r fakeRelease) GetID() int64              { return r.id }
 func (r fakeRelease) GetTagName() string        { return r.tag }
 func (r fakeRelease) GetDraft() bool            { return false }
-func (r fakeRelease) GetPrerelease() bool       { return false }
+func (r fakeRelease) GetPrerelease() bool       { return r.prerelease }
 func (r fakeRelease) GetPublishedAt() time.Time { return time.Time{} }
 func (r fakeRelease) GetReleaseNotes() string   { return "" }
 func (r fakeRelease) GetName() string           { return r.tag }
@@ -188,7 +216,7 @@ func signedArchiveRelease(t *testing.T, key *ecdsa.PrivateKey, id int64, version
 	return fakeRelease{id: id, tag: "v" + version, assets: []fakeAsset{
 		{id: id*10 + 1, name: archiveName, data: archive.Bytes()},
 		{id: id*10 + 2, name: releaseChecksumsAsset, data: checksums},
-		{id: id*10 + 3, name: releaseChecksumsAsset + ".sig", data: signECDSA(t, key, checksums)},
+		{id: id*10 + 3, name: releaseSignatureAsset, data: signECDSA(t, key, checksums)},
 	}}
 }
 
@@ -206,6 +234,7 @@ func newInstallFixture(t *testing.T) installFixture {
 	certificate, key := generateECDSACertificate(t)
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "qui")
+	//nolint:gosec // G306: the fixture stands for an installed binary, which is executable
 	require.NoError(t, os.WriteFile(binary, []byte("qui 1.30.0"), 0o700))
 
 	source := &fakeSource{releases: []fakeRelease{
@@ -214,7 +243,7 @@ func newInstallFixture(t *testing.T) installFixture {
 		signedRelease(t, key, 1, "1.30.0", []byte("qui 1.30.0 again")),
 	}}
 
-	updater := NewUpdater(Config{Repository: "autobrr/qui", Version: "1.30.0", BinaryPath: binary})
+	updater := NewUpdater(Config{Repository: "autobrr/qui", Version: "1.30.0", BinaryPath: binary, Channel: stableChannel})
 	updater.source = source
 	updater.certificate = certificate
 
@@ -247,7 +276,6 @@ func TestInstallSwapsToRequestedTagAndKeepsBackup(t *testing.T) {
 	require.NoError(t, os.WriteFile(older, []byte("qui 1.29.0"), 0o600))
 	require.NoError(t, os.WriteFile(unrelated, []byte("keep"), 0o600))
 
-	// The source also has v1.32.0; the dialog showed v1.31.0, so that is what installs.
 	result, err := f.updater.Install(t.Context(), "v1.31.0")
 	require.NoError(t, err)
 
@@ -270,6 +298,29 @@ func TestInstallSwapsToRequestedTagAndKeepsBackup(t *testing.T) {
 
 	require.NoFileExists(t, older)
 	require.FileExists(t, unrelated)
+}
+
+func TestPrintedRollbackStepsMoveOnlyTheBinaryAndPointToTheDatabaseCopy(t *testing.T) {
+	f := newInstallFixture(t)
+	result, err := f.updater.Install(t.Context(), "v1.31.0")
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	printRollbackSteps(&out, result)
+
+	backup := filepath.Join(f.dir, backupName("1.30.0"))
+	move := fmt.Sprintf(`mv '%s' '%s'`, backup, f.binary)
+	if runtime.GOOS == "windows" {
+		move = fmt.Sprintf(`cmd /c move /Y "%s" "%s"`, backup, f.binary)
+	}
+	require.Equal(t, "To roll back, stop qui and run:\n"+move+"\n"+
+		"If qui then refuses to start, it names the copy of the database to restore. The steps are at https://getqui.com/docs/getting-started/installation#roll-back-an-update\n", out.String())
+}
+
+func TestPrintedRollbackStepsWarnWithoutABackup(t *testing.T) {
+	var out bytes.Buffer
+	printRollbackSteps(&out, Result{Version: "1.31.0", BackupError: "backup not found"})
+	require.Equal(t, "Warning: backup not found, a rollback needs a manual download\n", out.String())
 }
 
 func TestInstallRefusesTagThatIsNotNewer(t *testing.T) {
@@ -338,9 +389,7 @@ func TestInstallReportsBackupCheckFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "1.31.0", result.Version)
 	require.Empty(t, result.RollbackCommand)
-	// The real cause, not "not found": the backup may exist.
 	require.Equal(t, "stat "+backup+": permission denied", result.BackupError)
-	// Without the new backup, the older one is the only way back.
 	require.FileExists(t, older)
 }
 
@@ -358,6 +407,7 @@ func TestInstallReportsReleaseWithoutAssetForThisPlatform(t *testing.T) {
 func withTray(t *testing.T, f installFixture, archive map[string][]byte) string {
 	t.Helper()
 	tray := filepath.Join(f.dir, "qui-tray")
+	//nolint:gosec // G306: the fixture stands for an installed binary, which is executable
 	require.NoError(t, os.WriteFile(tray, []byte("qui-tray 1.30.0"), 0o700))
 	f.source.releases[1] = signedArchiveRelease(t, f.key, 2, "1.31.0", archive)
 	return tray
@@ -386,7 +436,7 @@ func TestInstallReplacesSiblingBinaryFromSameRelease(t *testing.T) {
 	require.NoFileExists(t, olderTray)
 
 	archiveName := f.source.releases[1].assets[0].name
-	require.Equal(t, map[string]int{archiveName: 1, releaseChecksumsAsset: 1, releaseChecksumsAsset + ".sig": 1}, f.source.downloads)
+	require.Equal(t, map[string]int{archiveName: 1, releaseChecksumsAsset: 1, releaseSignatureAsset: 1}, f.source.downloads)
 }
 
 func TestInstallFromTrayReplacesQui(t *testing.T) {
@@ -421,13 +471,10 @@ func TestInstallReportsSiblingSwapFailure(t *testing.T) {
 	require.ErrorIs(t, err, ErrSwap)
 	require.ErrorContains(t, err, tray)
 
-	// The running binary is already replaced; the sibling keeps its old version.
 	requireFile(t, f.binary, "qui 1.31.0")
 	requireFile(t, tray, "qui-tray 1.30.0")
 }
 
-// Only a missing sibling means a single-binary install. Any other stat error
-// could hide a sibling that stays on the old version.
 func TestInstallReportsSiblingStatFailure(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("needs a symlink loop")
@@ -441,8 +488,6 @@ func TestInstallReportsSiblingStatFailure(t *testing.T) {
 	require.ErrorContains(t, err, tray)
 }
 
-// A failed sibling swap does not restart qui, so the user can retry. The
-// retry must keep the backup of the version that still runs.
 func TestInstallRetryKeepsBackupOfRunningVersion(t *testing.T) {
 	f := newInstallFixture(t)
 	tray := withTray(t, f, map[string][]byte{"qui": []byte("qui 1.31.0")})
@@ -464,8 +509,6 @@ func TestShellQuoteKeepsPathLiteral(t *testing.T) {
 	require.Equal(t, `'/opt/$qui/`+"`id`"+`/it'\''s qui'`, shellQuote("/opt/$qui/`id`/it's qui"))
 }
 
-// A Windows release holds the MSI next to the zip. Self-update must take the
-// zip, because go-selfupdate cannot unpack an MSI (ADR 0013).
 func TestWindowsSelfUpdateTakesTheZipNotTheMSI(t *testing.T) {
 	certificate, _ := generateECDSACertificate(t)
 	validator, err := newReleaseValidator(certificate)
@@ -474,7 +517,7 @@ func TestWindowsSelfUpdateTakesTheZipNotTheMSI(t *testing.T) {
 		{id: 11, name: "qui_1.31.0_windows_x86_64.msi"},
 		{id: 12, name: "qui_1.31.0_windows_x86_64.zip"},
 		{id: 13, name: releaseChecksumsAsset},
-		{id: 14, name: releaseChecksumsAsset + ".sig"},
+		{id: 14, name: releaseSignatureAsset},
 	}}}}
 	updater, err := selfupdate.NewUpdater(selfupdate.Config{Source: source, Validator: validator, OS: "windows", Arch: "amd64"})
 	require.NoError(t, err)

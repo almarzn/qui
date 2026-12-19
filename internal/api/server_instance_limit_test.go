@@ -53,9 +53,7 @@ func (rig *instanceLimitRig) addInstance(t *testing.T, name string) int {
 
 func (rig *instanceLimitRig) limitedKey(t *testing.T, instanceIDs ...int) string {
 	t.Helper()
-	raw, _, err := rig.deps.AuthService.CreateAPIKey(t.Context(), "limited", models.AllPermissions(), instanceIDs)
-	require.NoError(t, err)
-	return raw
+	return newUsedAPIKey(t, rig.authDB, "limited", models.AllPermissions(), instanceIDs)
 }
 
 func (rig *instanceLimitRig) listedInstances(t *testing.T, key string) []int {
@@ -134,7 +132,7 @@ func TestInstanceLimit(t *testing.T) {
 		}
 
 		stored, err := rig.deps.AutomationStore.Create(t.Context(), &models.Automation{
-			InstanceID: first, Name: "saved export", TrackerPattern: "*", Enabled: true,
+			Owner: models.InstanceRuleOwner(first), Name: "saved export", TrackerPattern: "*", Enabled: true,
 			Conditions: &models.ActionConditions{SchemaVersion: "1", ExportToInstance: &models.ExportToInstanceAction{Enabled: true, TargetInstanceID: second, SavePath: "/data"}},
 		})
 		require.NoError(t, err)
@@ -149,7 +147,7 @@ func TestInstanceLimit(t *testing.T) {
 			require.JSONEq(t, refused, body, tc.path)
 		}
 
-		saved, err := rig.deps.AutomationStore.ListByInstance(t.Context(), first)
+		saved, err := rig.deps.AutomationStore.List(t.Context(), models.InstanceRuleOwner(first))
 		require.NoError(t, err)
 		for _, rule := range saved {
 			rule.Enabled = false
@@ -171,30 +169,29 @@ func TestInstanceLimit(t *testing.T) {
 	})
 }
 
-// ADR 0040.
 func TestRoutesThatSpanInstancesRefuseInstanceLimit(t *testing.T) {
 	rig := newInstanceLimitRig(t)
-	// walkAPIRoutes puts 1 in each path parameter.
 	require.Equal(t, 1, rig.addInstance(t, "first"))
 	key := rig.limitedKey(t, 1)
 
 	spansInstances := map[routeKey]struct{}{
-		{http.MethodGet, "/api/instances/{instanceID}/cross-seed/status"}:            {},
-		{http.MethodGet, "/api/torrents/cross-instance"}:                             {},
-		{http.MethodPost, "/api/torrents/export"}:                                    {},
-		{http.MethodPut, "/api/instances/order"}:                                     {},
-		{http.MethodPost, "/api/instances/{instanceID}/torrents/delete-cross-seeds"}: {},
-		{http.MethodGet, "/api/live-samples"}:                                        {},
-		{http.MethodGet, "/api/transfer-history/status"}:                             {},
-		{http.MethodPut, "/api/transfer-history/settings"}:                           {},
-		{http.MethodDelete, "/api/transfer-history"}:                                 {},
-		{http.MethodGet, "/api/database/shrink"}:                                     {},
-		{http.MethodDelete, "/api/database/shrink/result"}:                           {},
+		{http.MethodGet, "/api/instances/{instanceID}/cross-seed/status"}:              {},
+		{http.MethodGet, "/api/torrents/cross-instance"}:                               {},
+		{http.MethodPost, "/api/torrents/export"}:                                      {},
+		{http.MethodPut, "/api/instances/order"}:                                       {},
+		{http.MethodPost, "/api/instances/{instanceID}/torrents/delete-cross-seeds"}:   {},
+		{http.MethodPost, "/api/instances/{instanceID}/torrents/unregistered-warning"}: {},
+		{http.MethodGet, "/api/live-samples"}:                                          {},
+		{http.MethodGet, "/api/transfer-history/status"}:                               {},
+		{http.MethodPut, "/api/transfer-history/settings"}:                             {},
+		{http.MethodDelete, "/api/transfer-history"}:                                   {},
+		{http.MethodGet, "/api/database/shrink"}:                                       {},
+		{http.MethodDelete, "/api/database/shrink/result"}:                             {},
 	}
 	var refused int
 	walkAPIRoutes(t, rig.permissionRig, func(route routeKey, path string) {
 		_, spans := spansInstances[route]
-		spans = spans || strings.HasPrefix(route.Path, "/api/cross-seed/") || strings.HasPrefix(route.Path, "/api/dir-scan/")
+		spans = spans || strings.HasPrefix(route.Path, "/api/cross-seed/") || strings.HasPrefix(route.Path, "/api/dir-scan/") || strings.HasPrefix(route.Path, "/api/automations/global")
 		status, body := rig.send(t, route.Method, path, key, nil)
 		if spans {
 			refused++
@@ -204,6 +201,5 @@ func TestRoutesThatSpanInstancesRefuseInstanceLimit(t *testing.T) {
 		}
 		require.False(t, isInstanceLimitRefusal(body), "%s %s: %d %q", route.Method, route.Path, status, body)
 	})
-	// The cross-seed and Dir Scan areas have about 60 routes.
 	require.GreaterOrEqual(t, refused, 50)
 }

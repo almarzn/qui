@@ -17,9 +17,9 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/autobrr/qui/internal/fsops"
+	"github.com/autobrr/qui/internal/models"
 )
 
-// errnoStatBackend fails Stat of one path with a Windows error code.
 type errnoStatBackend struct {
 	fsops.Backend
 	path  string
@@ -33,18 +33,14 @@ func (b errnoStatBackend) Stat(ctx context.Context, p string) (*fsops.LstatInfo,
 	return b.Backend.Stat(ctx, p)
 }
 
-// Only the code for a link Windows cannot resolve lets the run go on. The
-// neighbouring code means the file is there but cannot be accessed, so it could
-// be a listed file under another path.
-// regression: #3596
 func TestExecuteDeletion_WindowsTorrentFileErrorCodes(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		errno      syscall.Errno
-		wantStatus string
+		wantStatus models.OrphanScanRunStatus
 	}{
-		{"cannot resolve the name", windows.ERROR_CANT_RESOLVE_FILENAME, "completed"},
-		{"cannot access the file", windows.ERROR_CANT_ACCESS_FILE, "failed"},
+		{"cannot resolve the name", windows.ERROR_CANT_RESOLVE_FILENAME, models.OrphanScanRunStatusCompleted},
+		{"cannot access the file", windows.ERROR_CANT_ACCESS_FILE, models.OrphanScanRunStatusFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var orphan, torrentFile string
@@ -63,7 +59,7 @@ func TestExecuteDeletion_WindowsTorrentFileErrorCodes(t *testing.T) {
 			run, err := f.store.GetRun(t.Context(), f.runID)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantStatus, run.Status, "run error: %s", run.ErrorMessage)
-			if tc.wantStatus == "completed" {
+			if tc.wantStatus == models.OrphanScanRunStatusCompleted {
 				require.NoFileExists(t, orphan)
 			} else {
 				require.FileExists(t, orphan)
@@ -72,8 +68,6 @@ func TestExecuteDeletion_WindowsTorrentFileErrorCodes(t *testing.T) {
 	}
 }
 
-// A disc unit whose link cannot be resolved stays and names the link, unlike
-// the same code at a torrent's path, which collectInUseIDs skips.
 func TestCheckEntryInUse_WindowsUnresolvableSymlinkKeepsTheUnit(t *testing.T) {
 	link := filepath.Join(t.TempDir(), "00001.m2ts")
 	backend := errnoStatBackend{Backend: newTestBackend(), path: link, errno: windows.ERROR_CANT_RESOLVE_FILENAME}

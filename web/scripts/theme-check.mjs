@@ -3,9 +3,15 @@ import path from "node:path"
 
 import { converter, formatHex, inGamut, parse, wcagContrast } from "culori"
 
+import { readOnlyLook } from "../src/utils/themeLook.ts"
+
 const scriptPath = fs.realpathSync(import.meta.filename)
 const freeThemesDir = path.resolve(path.dirname(scriptPath), "..", "..", "internal", "themes", "assets")
 const licensedThemesDir = path.join(freeThemesDir, "premium")
+const appCss = fs.readFileSync(path.resolve(path.dirname(scriptPath), "..", "src", "index.css"), "utf8")
+const STATUS = ["success", "warning", "info"]
+const CHARTS = ["chart-1", "chart-2", "chart-3", "chart-4", "chart-5"]
+const CHART_TEXT = [1, 2, 3, 4, 5].map(n => `chart-text-${n}`)
 
 const MODES = [["light", ":root"], ["dark", ".dark"]]
 const TEXT = 4.5
@@ -14,7 +20,7 @@ const GRAPHIC = 3
 const toRgb = converter("rgb")
 const inSrgb = inGamut("rgb")
 
-function declarations(css, selector) {
+export function declarations(css, selector) {
   const block = css.match(new RegExp(`(?:^|\\n)[ \\t]*${selector.replace(".", "\\.")}\\s*{([^}]*)}`))
   if (!block) throw new Error(`the theme has no ${selector} block`)
   return Object.fromEntries(
@@ -34,7 +40,6 @@ function resolve(vars, name) {
   return reference ? resolve(vars, reference[1]) : value
 }
 
-// Paints top on bottom. The alpha of top itself counts, times the alpha of the utility class (bg-muted/40 is 0.4).
 function over(top, bottom, alpha = 1) {
   const a = toRgb(top)
   const b = toRgb(bottom)
@@ -42,7 +47,6 @@ function over(top, bottom, alpha = 1) {
   return { mode: "rgb", r: a.r * k + b.r * (1 - k), g: a.g * k + b.g * (1 - k), b: a.b * k + b.b * (1 - k) }
 }
 
-// Each group names the files that set the classes. A pair is [label, foreground, background, minimum].
 function pairGroups(color, mode) {
   const page = color("background")
   const surface = (name, alpha = 1, base = page) => over(color(name), base, alpha)
@@ -56,8 +60,15 @@ function pairGroups(color, mode) {
     ["hovered row", surface("accent", 0.4)],
     ["selected row", surface("accent")],
   ]
-  const rowText = ["foreground", "muted-foreground", "primary", "destructive", "chart-1", "chart-2", "chart-3", "chart-4", "chart-5"]
+  const rowText = ["foreground", "muted-foreground", "primary", "destructive", ...CHART_TEXT]
   const menuTint = mode === "dark" ? 0.2 : 0.1
+  const statusPairs = name => [
+    [`${name} text on background`, color(name), page, TEXT],
+    [`${name} text on card`, color(name), card, TEXT],
+    [`${name} text on popover`, color(name), popover, TEXT],
+    [`${name} text on ${name} 10% on background`, color(name), surface(name, 0.1), TEXT],
+    ...rows.map(([row, background]) => [`${name} text on ${row}`, color(name), background, TEXT]),
+  ]
 
   return [
     {
@@ -91,10 +102,27 @@ function pairGroups(color, mode) {
       ],
     },
     {
-      source: "web/src/components/torrents/table/TorrentTableRow.tsx, getRowBackgroundClass in web/src/lib/torrent-table/row-display.ts, getRatioColor in web/src/lib/utils.ts",
+      source: "web/src/components/torrents/table/TorrentTableRow.tsx, getRowBackgroundClass in web/src/lib/torrent-table/row-display.ts, getRatioColor in web/src/lib/utils.ts, text-chart-text-2 and text-chart-text-3 speeds",
       pairs: rows.flatMap(([row, background]) =>
         rowText.map(name => [`${name} text on ${row}`, color(name), background, TEXT])
       ),
+    },
+    {
+      source: "web/src (text-success, text-warning, text-info, and their 10% tints)",
+      pairs: STATUS.flatMap(statusPairs),
+    },
+    {
+      source: "web/src/components/settings/LogSettingsPanel.tsx (JSON values in text-chart-text-2 and text-chart-text-3 on bg-muted/30 in the log entry dialog)",
+      pairs: ["chart-text-2", "chart-text-3"].map(name => [
+        `${name} text on muted 30% on background`, color(name), surface("muted", 0.3), TEXT,
+      ]),
+    },
+    {
+      source: "web/src (kind chips: foreground text on bg-chart-1/10 to bg-chart-5/10)",
+      pairs: CHARTS.flatMap(name => [
+        [`foreground on ${name} 10% on background`, color("foreground"), surface(name, 0.1), TEXT],
+        [`foreground on ${name} 10% on card`, color("foreground"), surface(name, 0.1, card), TEXT],
+      ]),
     },
     {
       source: "web/src/components/ui/ (progress, checkbox, focus border)",
@@ -124,12 +152,35 @@ function pairGroups(color, mode) {
   ]
 }
 
+function oneLookProblems(css, onlyLook) {
+  const blocks = Object.fromEntries(MODES.map(([mode, selector]) => [mode, declarations(css, selector)]))
+
+  if (onlyLook) {
+    return Object.keys({ ...blocks.light, ...blocks.dark })
+      .filter(name => blocks.light[name] !== blocks.dark[name])
+      .map(name => `${name} differs between :root and .dark. A theme with one look repeats its block, because a locked theme shows the colors of both blocks`)
+  }
+
+  return MODES.flatMap(([mode, selector]) => {
+    const background = parse(resolve(blocks[mode], "--background"))
+    const look = wcagContrast(background, "#ffffff") > wcagContrast(background, "#000000") ? "dark" : "light"
+    return look === mode ? [] : [`${selector} has a ${look} background. A theme that is always ${look} sets "@${look}Only: true" in its header (internal/themes/AGENTS.md)`]
+  })
+}
+
 export function checkTheme(css) {
   const outsideSrgb = []
   const pairs = []
+  const onlyLook = readOnlyLook(css)
 
   for (const [mode, selector] of MODES) {
+    if (onlyLook && mode !== onlyLook) continue
     const base = declarations(css, selector)
+    const app = declarations(appCss, selector)
+    const defaults = {
+      ...Object.fromEntries(STATUS.map(name => [`--${name}`, app[`--${name}`]])),
+      ...Object.fromEntries(CHART_TEXT.map(name => [`--${name}`, `var(--${name.replace("text-", "")})`])),
+    }
 
     for (const [name, value] of Object.entries(base)) {
       const literal = parse(value)
@@ -138,7 +189,7 @@ export function checkTheme(css) {
 
     const names = variations(css)
     for (const variation of names.length > 0 ? names : [null]) {
-      const vars = variation ? { ...base, "--variation-color": `var(--variation-${variation})` } : base
+      const vars = { ...defaults, ...base, ...(variation && { "--variation-color": `var(--variation-${variation})` }) }
       const color = name => {
         const value = resolve(vars, `--${name}`)
         const parsed = parse(value)
@@ -160,7 +211,7 @@ export function checkTheme(css) {
     }
   }
 
-  return { outsideSrgb, pairs }
+  return { outsideSrgb, pairs, oneLook: oneLookProblems(css, onlyLook) }
 }
 
 export function builtInThemeFiles() {
@@ -170,11 +221,12 @@ export function builtInThemeFiles() {
 }
 
 function report(file) {
-  const { outsideSrgb, pairs } = checkTheme(fs.readFileSync(file, "utf8"))
+  const { outsideSrgb, pairs, oneLook } = checkTheme(fs.readFileSync(file, "utf8"))
   const failed = pairs.filter(pair => !pair.ok)
 
   console.log(`${file}: ${outsideSrgb.length} colors outside sRGB, ${failed.length} of ${pairs.length} pairs below the minimum`)
   for (const line of outsideSrgb) console.log(`  outside sRGB  ${line}`)
+  for (const line of oneLook) console.log(`  one look  ${line}`)
 
   let heading = ""
   for (const pair of failed) {
@@ -184,11 +236,9 @@ function report(file) {
     console.log(`    ${pair.ratio.toFixed(2).padStart(5)} (minimum ${pair.minimum})  ${pair.label}  ${pair.colors}`)
   }
 
-  return outsideSrgb.length + failed.length
+  return outsideSrgb.length + failed.length + oneLook.length
 }
 
-// A path through a symlink, such as /var on macOS, resolves before the compare. The test runner can pass a glob that
-// names no file.
 if (fs.existsSync(process.argv[1] ?? "") && fs.realpathSync(process.argv[1]) === scriptPath) {
   const files = process.argv.length > 2 ? process.argv.slice(2) : builtInThemeFiles()
   const problems = files.reduce((total, file) => total + report(file), 0)

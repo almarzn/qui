@@ -3,31 +3,31 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from "@/components/ui/alert-dialog"
-import { Button } from "@/components/ui/button"
-import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
-import { useIsMobile } from "@/hooks/useMediaQuery"
+import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
+import { Skeleton } from "@/components/ui/skeleton"
 import { CrossSeedWarning } from "./CrossSeedWarning"
+import { DeleteLaterFields } from "./DeleteLater"
+import { useDeleteLater } from "@/hooks/useDeleteLater"
 import { DeleteFilesPreference } from "./DeleteFilesPreference"
+import { RecentlyUnregisteredWarning } from "./RecentlyUnregisteredWarning"
 import type { CrossSeedWarningResult } from "@/hooks/useCrossSeedWarning"
+import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { useRef, type MouseEvent } from "react"
 import { useTranslation } from "react-i18next"
-import type { Torrent } from "@/types"
+import type { Torrent, UnregisteredDeleteWarning } from "@/types"
 import { AlertTriangle } from "lucide-react"
+import { isDemo } from "@/lib/demo"
 import { cn } from "@/lib/utils"
-import { getLinuxIsoName, useIncognitoMode } from "@/lib/incognito"
+import { useIncognito } from "@/lib/incognito"
+import {
+  countReplacedSchedules,
+  hasScheduledDelete,
+  ratioNeverReached,
+  scheduledDeleteRow,
+  sharedScheduledDelete,
+  type DeleteLaterTerms
+} from "@/lib/scheduled-delete"
 
-// From this many torrents, the dialog names a few of them and the button shows the count.
 const LARGE_DELETE = 10
 
 interface DeleteTorrentDialogProps {
@@ -39,18 +39,19 @@ interface DeleteTorrentDialogProps {
   deleteFiles: boolean
   onDeleteFilesChange: (checked: boolean) => void
   isDeleteFilesLocked: boolean
-  onToggleDeleteFilesLock: () => void
+  onToggleDeleteFilesLock: (shown: boolean) => void
   deleteCrossSeeds: boolean
   onDeleteCrossSeedsChange: (checked: boolean) => void
   showBlockCrossSeeds: boolean
   blockCrossSeeds: boolean
   onBlockCrossSeedsChange: (checked: boolean) => void
   crossSeedWarning?: CrossSeedWarningResult | null
-  // The confirm button closes the dialog, unless the handler calls preventDefault on the event.
-  onConfirm: (event: MouseEvent<HTMLButtonElement>) => void
-  isPending?: boolean
+  unregisteredWarning?: UnregisteredDeleteWarning | null
+  isUnregisteredWarningLoading?: boolean
+  onConfirm: () => void
+  onScheduleDelete: (terms: DeleteLaterTerms, deleteFiles: boolean, blockCrossSeeds: boolean) => void
+  onCancelScheduledDelete: () => void
   isAllSelected?: boolean
-  // Loaded torrents that the delete reaches. In select all mode, the others are not loaded in the table.
   previewTorrents?: Torrent[]
 }
 
@@ -70,27 +71,74 @@ export function DeleteTorrentDialog({
   blockCrossSeeds,
   onBlockCrossSeedsChange,
   crossSeedWarning,
+  unregisteredWarning = null,
+  isUnregisteredWarningLoading = false,
   onConfirm,
-  isPending,
+  onScheduleDelete,
+  onCancelScheduledDelete,
   isAllSelected = false,
   previewTorrents = [],
 }: DeleteTorrentDialogProps) {
   const { t } = useTranslation("torrents")
-  const [incognitoMode] = useIncognitoMode()
-  // Include cross-seeds in the displayed count when selected
+  const incognito = useIncognito()
+  const hasAnyScheduled = previewTorrents.some(hasScheduledDelete)
+  const allScheduled = previewTorrents.length > 0 && previewTorrents.every(hasScheduledDelete)
+  const sharedSchedule = sharedScheduledDelete(previewTorrents)
+  const deleteLater = useDeleteLater(open, sharedSchedule)
+  const scheduling = deleteLater.later
+  const useSavedScheduleChoices = scheduling && deleteLater.hasSharedSchedule
+  const effectiveDeleteFiles = useSavedScheduleChoices ? deleteLater.deleteFiles : deleteFiles
+  const handleDeleteFilesChange = (checked: boolean) => {
+    if (!useSavedScheduleChoices || isDeleteFilesLocked) onDeleteFilesChange(checked)
+    if (useSavedScheduleChoices) deleteLater.setDeleteFiles(checked)
+  }
+  const effectiveBlockCrossSeeds = useSavedScheduleChoices
+    ? deleteLater.blockCrossSeeds
+    : (showBlockCrossSeeds && blockCrossSeeds)
+  const handleBlockCrossSeedsChange = useSavedScheduleChoices ? deleteLater.setBlockCrossSeeds : onBlockCrossSeedsChange
   const crossSeedCount = deleteCrossSeeds ? (crossSeedWarning?.affectedTorrents.length ?? 0) : 0
   const displayCount = count + crossSeedCount
   const isLarge = isAllSelected || displayCount >= LARGE_DELETE
   const shown = previewTorrents.slice(0, 3)
   const notLoaded = Math.max(0, count - previewTorrents.length)
-  const isMobile = useIsMobile()
-  const cancelRef = useRef<HTMLButtonElement>(null)
+  const ratioMayNeverFire = deleteLater.terms?.seedingTimeSeconds === undefined && deleteLater.terms?.ratio !== undefined && (
+    notLoaded > 0 ||
+    previewTorrents.some(ratioNeverReached) ||
+    (deleteCrossSeeds && (crossSeedWarning?.affectedTorrents ?? []).some(ratioNeverReached))
+  )
+  const nextSchedule = scheduling && deleteLater.terms
+    ? scheduledDeleteRow(deleteLater.terms, effectiveDeleteFiles, effectiveBlockCrossSeeds)
+    : null
+  const replacedCount = nextSchedule ? countReplacedSchedules(previewTorrents, nextSchedule) : 0
+  const replacedNotice = nextSchedule
+    ? isAllSelected
+      ? (notLoaded > 0 || replacedCount > 0 ? t("scheduledDelete.replaceSelectAll") : null)
+      : (replacedCount > 0 ? t("scheduledDelete.replace", { count: replacedCount }) : null)
+    : null
 
-  const destructiveClass = "bg-destructive text-destructive-foreground hover:bg-destructive/90"
-  const title = isAllSelected ? t("deleteDialog.titleSelectAll", { count }) : t("deleteDialog.title", { count: displayCount })
+  const scheduleDelete = () => {
+    if (!deleteLater.terms) return
+    deleteLater.remember()
+    onScheduleDelete(deleteLater.terms, effectiveDeleteFiles, effectiveBlockCrossSeeds)
+  }
+  const confirm = scheduling
+    ? {
+      title: t("scheduledDelete.title", { count: displayCount }),
+      description: t("scheduledDelete.description"),
+      label: allScheduled ? t("scheduledDelete.update") : t("scheduledDelete.confirm"),
+      onConfirm: scheduleDelete,
+      disabled: deleteLater.terms === null,
+    }
+    : {
+      title: isAllSelected ? t("deleteDialog.titleSelectAll", { count }) : t("deleteDialog.title", { count: displayCount }),
+      description: t("deleteDialog.description"),
+      label: deleteFiles ? t("deleteDialog.deleteCountWithFiles", { count: displayCount }) : t("deleteDialog.deleteCount", { count: displayCount }),
+      onConfirm,
+      disabled: false,
+    }
   const description = (
     <>
-      {t("deleteDialog.description")}
+      {confirm.description}
       {totalSize > 0 && (
         <span className="block mt-2 text-xs text-muted-foreground">
           {t("deleteDialog.totalSize", { size: formattedSize })}
@@ -98,11 +146,13 @@ export function DeleteTorrentDialog({
       )}
     </>
   )
-  const confirmLabel = isLarge ? t("deleteDialog.deleteCount", { count: displayCount }) : t("deleteDialog.delete")
-  // A delete that started cannot stop, so the dialog stays open until it ends.
-  const changeOpen = (next: boolean) => isPending || onOpenChange(next)
   const body = (
     <>
+      {isUnregisteredWarningLoading ? (
+        <Skeleton className="h-9 w-full" />
+      ) : (
+        <RecentlyUnregisteredWarning warning={unregisteredWarning} total={count} />
+      )}
       {isLarge && (
         <div className="flex gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
@@ -114,7 +164,7 @@ export function DeleteTorrentDialog({
               </p>
             )}
             <ul className={cn("space-y-0.5 text-xs text-muted-foreground", isAllSelected && "mt-2")}>
-              {shown.map(torrent => <li key={torrent.hash} className="truncate">{incognitoMode ? getLinuxIsoName(torrent.hash) : torrent.name}</li>)}
+              {shown.map(torrent => <li key={torrent.hash} className="truncate">{incognito.torrentName(torrent)}</li>)}
               {displayCount > shown.length && <li>{t("deleteDialog.andMore", { more: displayCount - shown.length })}</li>}
             </ul>
           </div>
@@ -122,32 +172,30 @@ export function DeleteTorrentDialog({
       )}
       <DeleteFilesPreference
         id="deleteFiles"
-        checked={deleteFiles}
-        onCheckedChange={onDeleteFilesChange}
+        checked={effectiveDeleteFiles}
+        onCheckedChange={handleDeleteFilesChange}
         isLocked={isDeleteFilesLocked}
-        onToggleLock={onToggleDeleteFilesLock}
-        disabled={isPending}
+        onToggleLock={() => onToggleDeleteFilesLock(effectiveDeleteFiles)}
       />
+      {!isDemo && <DeleteLaterFields state={deleteLater} ratioMayNeverFire={ratioMayNeverFire} replacedNotice={replacedNotice} />}
       {crossSeedWarning && (
         <CrossSeedWarning
           affectedTorrents={crossSeedWarning.affectedTorrents}
           uncheckedInstances={crossSeedWarning.uncheckedInstances}
           searchState={crossSeedWarning.searchState}
           hasWarning={crossSeedWarning.hasWarning}
-          deleteFiles={deleteFiles}
+          deleteFiles={effectiveDeleteFiles}
           deleteCrossSeeds={deleteCrossSeeds}
           onDeleteCrossSeedsChange={onDeleteCrossSeedsChange}
           onSearch={crossSeedWarning.search}
-          disabled={isPending}
         />
       )}
       {showBlockCrossSeeds && (
         <div className="mt-3 flex items-center gap-2">
           <Checkbox
             id="blockCrossSeeds"
-            checked={blockCrossSeeds}
-            onCheckedChange={(checked) => onBlockCrossSeedsChange(checked === true)}
-            disabled={isPending}
+            checked={effectiveBlockCrossSeeds}
+            onCheckedChange={(checked) => handleBlockCrossSeedsChange(checked === true)}
           />
           <label
             htmlFor="blockCrossSeeds"
@@ -160,56 +208,32 @@ export function DeleteTorrentDialog({
     </>
   )
 
-  if (isMobile) {
-    return (
-      <Drawer open={open} onOpenChange={changeOpen} dismissible={!isPending}>
-        <DrawerContent
-          className="max-h-[92dvh]"
-          onOpenAutoFocus={(event) => {
-            event.preventDefault()
-            cancelRef.current?.focus({ preventScroll: true })
+  return (
+    <ConfirmDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      size="wide"
+      title={confirm.title}
+      description={description}
+      cancelLabel={t("deleteDialog.cancel")}
+      confirmLabel={confirm.label}
+      onConfirm={confirm.onConfirm}
+      reversible={scheduling}
+      confirmDisabled={confirm.disabled}
+      secondary={hasAnyScheduled ? (
+        <Button
+          type="button"
+          variant="secondary"
+          onClick={() => {
+            onCancelScheduledDelete()
+            onOpenChange(false)
           }}
         >
-          <DrawerHeader className="text-left">
-            <DrawerTitle>{title}</DrawerTitle>
-            <DrawerDescription>{description}</DrawerDescription>
-          </DrawerHeader>
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4">{body}</div>
-          <div className="grid shrink-0 grid-cols-2 gap-2 border-t px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
-            <Button ref={cancelRef} variant="outline" className="h-11" disabled={isPending} onClick={() => onOpenChange(false)}>
-              {t("deleteDialog.cancel")}
-            </Button>
-            <Button
-              className={cn("h-11", destructiveClass)}
-              disabled={isPending}
-              onClick={(event) => {
-                onConfirm(event)
-                if (!event.defaultPrevented) onOpenChange(false)
-              }}
-            >
-              {confirmLabel}
-            </Button>
-          </div>
-        </DrawerContent>
-      </Drawer>
-    )
-  }
-
-  return (
-    <AlertDialog open={open} onOpenChange={changeOpen}>
-      <AlertDialogContent className="sm:max-w-2xl">
-        <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{description}</AlertDialogDescription>
-        </AlertDialogHeader>
-        {body}
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={isPending}>{t("deleteDialog.cancel")}</AlertDialogCancel>
-          <AlertDialogAction onClick={onConfirm} disabled={isPending} className={destructiveClass}>
-            {confirmLabel}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+          {t("scheduledDelete.cancel")}
+        </Button>
+      ) : undefined}
+    >
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-4">{body}</div>
+    </ConfirmDialog>
   )
 }

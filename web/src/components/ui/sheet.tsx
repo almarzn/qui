@@ -8,10 +8,13 @@ import * as SheetPrimitive from "@radix-ui/react-dialog"
 import { XIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
+import { usePanelOpen } from "@/hooks/useCloseOnBack"
 import { cn } from "@/lib/utils"
+import { StatusBarTint } from "@/components/ui/status-bar-tint"
 
-function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {
-  return <SheetPrimitive.Root data-slot="sheet" {...props} />
+function Sheet(props: React.ComponentProps<typeof SheetPrimitive.Root>) {
+  const panel = usePanelOpen(props)
+  return <SheetPrimitive.Root data-slot="sheet" {...props} {...panel} />
 }
 
 function SheetTrigger({
@@ -34,8 +37,9 @@ function SheetPortal({
 
 function SheetOverlay({
   className,
+  tintsStatusBar,
   ...props
-}: React.ComponentProps<typeof SheetPrimitive.Overlay>) {
+}: React.ComponentProps<typeof SheetPrimitive.Overlay> & { tintsStatusBar: boolean }) {
   return (
     <SheetPrimitive.Overlay
       data-slot="sheet-overlay"
@@ -44,12 +48,13 @@ function SheetOverlay({
         className
       )}
       {...props}
-    />
+    >
+      {tintsStatusBar && <StatusBarTint />}
+    </SheetPrimitive.Overlay>
   )
 }
 
-// A transparent top border, not padding, keeps a sheet at the top edge clear of the iOS status bar and its fade: callers set p-0, and the close button positions from inside the border.
-const clearTopEdge = "border-t-[length:calc(var(--app-inset-top)+var(--app-fade-gap))] border-t-transparent"
+const clearTopEdge = "border-t-[length:var(--app-inset-top)] border-t-transparent"
 
 function SheetContent({
   className,
@@ -67,7 +72,7 @@ function SheetContent({
 
   return (
     <SheetPortal>
-      <SheetOverlay className={overlayClassName} />
+      <SheetOverlay className={overlayClassName} tintsStatusBar={side === "bottom"} />
       <SheetPrimitive.Content
         data-slot="sheet-content"
         className={cn(
@@ -85,6 +90,7 @@ function SheetContent({
         )}
         {...props}
       >
+        {side !== "bottom" && <StatusBarTint />}
         {children}
         {!hideClose && (
           <SheetPrimitive.Close className="ring-offset-background focus:ring-ring data-[state=open]:bg-secondary absolute top-4 right-4 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none cursor-pointer">

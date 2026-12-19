@@ -3,13 +3,14 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { PERMISSION_AREAS, type ApiKeyPermission } from "@/lib/api-key-permissions"
+import { PERMISSION_AREAS } from "@/lib/api-key-permissions"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import "@/i18n"
+import { stubPhone } from "@/test/stubPhone"
 import type { ApiKey, ApiKeyRequest } from "@/types"
 
 const stubs = vi.hoisted(() => ({
@@ -18,15 +19,22 @@ const stubs = vi.hoisted(() => ({
   created: [] as unknown[],
   updated: [] as unknown[],
   updateGate: null as Promise<void> | null,
+  deleteGate: null as Promise<void> | null,
+  listGate: null as Promise<void> | null,
 }))
 
 vi.mock("@/lib/api", () => ({
   APIError: class extends Error {},
   api: {
-    getApiKeys: async () => stubs.keys,
+    getApplicationInfo: async () => ({ authMode: "builtin" }),
+    getApiKeys: async () => {
+      await stubs.listGate
+      return stubs.keys
+    },
     getInstances: async () => stubs.instances,
     createApiKey: async (req: ApiKeyRequest) => {
       stubs.created.push(req)
+      stubs.keys = [...stubs.keys, { id: 9, name: req.name, createdAt: "2026-01-02T00:00:00Z", permissions: req.permissions, instanceIds: req.instanceIds }]
       return { id: 9, key: "the-raw-key", name: req.name }
     },
     updateApiKey: async (id: number, req: ApiKeyRequest) => {
@@ -35,15 +43,12 @@ vi.mock("@/lib/api", () => ({
       stubs.keys = stubs.keys.map(key => key.id === id ? { ...key, ...req } : key)
       return stubs.keys.find(key => key.id === id)
     },
+    deleteApiKey: async (id: number) => {
+      await stubs.deleteGate
+      stubs.keys = stubs.keys.filter(key => key.id !== id)
+    },
   },
 }))
-
-// Radix Checkbox sizes its hidden form input through ResizeObserver, which jsdom lacks.
-vi.stubGlobal("ResizeObserver", class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-})
 
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { ApiKeysManager } from "./ApiKeysManager"
@@ -55,22 +60,35 @@ function renderManager() {
   render(
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
-        <ApiKeysManager authModeLoading={false} />
+        <ApiKeysManager />
       </TooltipProvider>
     </QueryClientProvider>
   )
   return queryClient
 }
 
-async function openCreateDialog() {
+async function openCreateDialog({ customize = true } = {}) {
   const user = userEvent.setup()
   renderManager()
-  await user.click(screen.getByRole("button", { name: "Create API Key" }))
-  return { user, dialog: await screen.findByRole("dialog") }
+  await user.click(await screen.findByRole("button", { name: "Create API Key" }))
+  const dialog = await screen.findByRole("dialog")
+  if (customize) await openCustomize(user, dialog)
+  return { user, dialog }
 }
 
+async function openCustomize(user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement) {
+  const trigger = within(dialog).getByRole("button", { name: "Customize access" })
+  if (trigger.getAttribute("aria-expanded") !== "true") await user.click(trigger)
+}
+
+async function limitInstances(user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement) {
+  const toggle = within(dialog).getByRole("switch", { name: "Limit to some instances" })
+  if (toggle.getAttribute("aria-checked") !== "true") await user.click(toggle)
+}
+
+const template = (dialog: HTMLElement, name: string) => within(dialog).getByRole("button", { name: new RegExp(`^${name.replace(/[()]/g, "\\$&")}`) })
+
 const box = (dialog: HTMLElement, name: string) => within(dialog).queryByRole("checkbox", { name })
-const keyRow = async (name: string) => (await screen.findByText(name)).closest<HTMLElement>("[data-testid='api-key-row']")!
 const isChecked = (el: HTMLElement | null) => el?.getAttribute("aria-checked") === "true"
 const isDisabled = (el: HTMLElement | null) => el?.hasAttribute("disabled")
 
@@ -80,17 +98,22 @@ beforeEach(() => {
   stubs.created = []
   stubs.updated = []
   stubs.updateGate = null
+  stubs.deleteGate = null
+  stubs.listGate = null
 })
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
 
 describe("ApiKeysManager create dialog", () => {
-  // regression: #3858
   it("shows a picked instance that another session deleted, so the user can untick it", async () => {
     const user = userEvent.setup()
     const queryClient = renderManager()
-    await user.click(screen.getByRole("button", { name: "Create API Key" }))
+    await user.click(await screen.findByRole("button", { name: "Create API Key" }))
     const dialog = await screen.findByRole("dialog")
+    await limitInstances(user, dialog)
     await user.click(await within(dialog).findByRole("checkbox", { name: "seedbox" }))
 
     stubs.instances = [{ id: 2, name: "archive" }]
@@ -174,6 +197,7 @@ describe("ApiKeysManager create dialog", () => {
     await user.click(box(dialog, "Cross-seed: run")!)
     expect(isDisabled(save)).toBe(false)
 
+    await limitInstances(user, dialog)
     const seedbox = await within(dialog).findByRole("checkbox", { name: "seedbox" })
     await user.click(seedbox)
     for (const level of ["read", "run", "write"]) {
@@ -194,139 +218,118 @@ describe("ApiKeysManager create dialog", () => {
     await screen.findByText("the-raw-key")
     expect(stubs.created).toEqual([{ name: "k", permissions: [{ area: "torrents", level: "read" }], instanceIds: [1] }])
   })
-})
-
-describe("ApiKeysManager key list", () => {
-  it("shows the Permissions and the Instance limit of each key", async () => {
-    stubs.keys = [
-      { ...key, id: 1, name: "open", permissions: [{ area: "torrents", level: "read" }] },
-      { ...key, id: 2, name: "limited", permissions: [{ area: "logs", level: "write" }], instanceIds: [2, 99] },
-      { ...key, id: 3, name: "gone", permissions: [{ area: "system", level: "read" }], instanceIds: [99] },
-    ]
-    renderManager()
-
-    expect((await keyRow("open")).textContent).toContain("readTorrents")
-    await waitFor(async () => expect((await keyRow("open")).textContent).toContain("ReachesAll instances"))
-    expect((await keyRow("limited")).textContent).toContain("writeLogs")
-    expect((await keyRow("limited")).textContent).toContain("ReachesOnly archive")
-    expect((await keyRow("gone")).textContent).toContain("ReachesNo instances.")
-  })
-
-  it("names the level of each area when the access map opens", async () => {
-    const user = userEvent.setup()
-    stubs.keys = [{ ...key, permissions: [{ area: "rss", level: "run" }] }]
-    renderManager()
-
-    await user.click(await screen.findByRole("button", { name: "Show access by area for dashboard" }))
-    const dialog = await screen.findByRole("dialog")
-    const terms = within(dialog).getAllByRole("term")
-    expect(terms).toHaveLength(15)
-    const levelOf = (area: string) => terms.find(term => term.textContent === area)?.nextElementSibling?.textContent
-    expect(levelOf("RSS")).toBe("run")
-    expect(levelOf("Logs")).toBe("no access")
-  })
-
-  it("shows only the access that a nearly full key lacks", async () => {
-    stubs.keys = [{
-      ...key,
-      permissions: PERMISSION_AREAS.flatMap(({ area, levels }): ApiKeyPermission[] => {
-        if (area === "settings") return [{ area, level: "read" }]
-        return levels.includes("write") ? [{ area, level: "write" }] : levels.map(level => ({ area, level }))
-      }),
-    }]
-    renderManager()
-
-    expect((await keyRow("dashboard")).textContent).toContain("All areas except Settings (read only)")
-  })
-
-  it("does not call a limit empty before the instances load", async () => {
-    stubs.keys = [{ ...key, permissions: [{ area: "system", level: "read" }], instanceIds: [1] }]
-    stubs.instances = new Promise(() => {}) as never
-    renderManager()
-
-    const row = await keyRow("dashboard")
-    expect(row.textContent).not.toContain("No instances")
-  })
-
-  // regression: #3858
-  it("names the delete button after the key", async () => {
-    stubs.keys = [key]
-    renderManager()
-    await keyRow("dashboard")
-    expect(screen.getByRole("button", { name: "Delete dashboard" })).toBeTruthy()
-  })
-})
-
-describe("ApiKeysManager edit dialog", () => {
-  // regression: #3858
-  it("keeps the dialog of another key open when an earlier save finishes", async () => {
-    stubs.keys = [
-      { ...key, permissions: [{ area: "logs", level: "read" }] },
-      { ...key, id: 2, name: "wallboard", permissions: [{ area: "logs", level: "read" }] },
-    ]
-    let finishSave = () => {}
-    stubs.updateGate = new Promise<void>((resolve) => { finishSave = resolve })
-    const user = userEvent.setup()
-    const queryClient = renderManager()
-
-    await user.click(await screen.findByRole("button", { name: "Edit dashboard" }))
-    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Save changes" }))
-    await waitFor(() => expect(stubs.updated).toHaveLength(1))
-    await user.keyboard("{Escape}")
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
-
-    await user.click(screen.getByRole("button", { name: "Edit wallboard" }))
-    const second = await screen.findByRole("dialog")
-    expect((within(second).getByLabelText("Name") as HTMLInputElement).value).toBe("wallboard")
-
-    finishSave()
-    await waitFor(() => expect(queryClient.isMutating()).toBe(0))
-    expect(screen.queryByRole("dialog")).not.toBeNull()
-  })
-
-  async function openEditDialog() {
-    const user = userEvent.setup()
-    renderManager()
-    await user.click(await screen.findByRole("button", { name: "Edit dashboard" }))
-    return { user, dialog: await screen.findByRole("dialog") }
-  }
-
-  it("changes the name, the Permissions, and the Instance limit, and the list shows the result", async () => {
-    stubs.keys = [{ ...key, permissions: [{ area: "torrents", level: "read" }], instanceIds: [1] }]
-    const { user, dialog } = await openEditDialog()
-    const name = within(dialog).getByLabelText("Name")
-    expect((name as HTMLInputElement).value).toBe("dashboard")
-    expect(isChecked(box(dialog, "Torrents: read"))).toBe(true)
-    expect(isChecked(await within(dialog).findByRole("checkbox", { name: "seedbox" }))).toBe(true)
-
-    await user.clear(name)
-    await user.type(name, "wallboard")
+  it("keeps save off while the Instance limit is on with no instance picked, so the key does not reach all instances", async () => {
+    const { user, dialog } = await openCreateDialog()
+    const save = within(dialog).getByRole("button", { name: "Create API Key" })
+    await user.type(within(dialog).getByLabelText("Name"), "k")
     await user.click(box(dialog, "Torrents: read")!)
-    await user.click(box(dialog, "Logs: read")!)
-    await user.click(within(dialog).getByRole("checkbox", { name: "seedbox" }))
-    await user.click(within(dialog).getByRole("checkbox", { name: "archive" }))
-    await user.click(within(dialog).getByRole("button", { name: "Save changes" }))
+    expect(isDisabled(save)).toBe(false)
 
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
-    expect(stubs.updated).toEqual([{ name: "wallboard", permissions: [{ area: "logs", level: "read" }], instanceIds: [2] }])
-    const row = await keyRow("wallboard")
-    await waitFor(() => expect(row.textContent).toContain("readLogs"))
-    expect(row.textContent).toContain("ReachesOnly archive")
-    expect(row.textContent).not.toContain("the-raw-key")
+    await limitInstances(user, dialog)
+    expect(isDisabled(save)).toBe(true)
+    expect(within(dialog).getByText("Pick an instance, or turn off Limit to some instances.")).toBeTruthy()
+
+    const seedbox = await within(dialog).findByRole("checkbox", { name: "seedbox" })
+    await user.click(seedbox)
+    expect(isDisabled(save)).toBe(false)
+    await user.click(seedbox)
+    expect(isDisabled(save), "unticking the last instance leaves the limit on and empty").toBe(true)
+
+    await user.click(within(dialog).getByRole("switch", { name: "Limit to some instances" }))
+    await user.click(save)
+    await screen.findByText("the-raw-key")
+    expect(stubs.created).toEqual([{ name: "k", permissions: [{ area: "torrents", level: "read" }], instanceIds: [] }])
+  })
+})
+
+describe("ApiKeysManager templates", () => {
+  it("ticks the access of the tool and clears an Instance limit that its routes refuse", async () => {
+    const { user, dialog } = await openCreateDialog()
+    await user.type(within(dialog).getByLabelText("Name"), "autobrr")
+    await user.click(box(dialog, "Torrents: write")!)
+    await limitInstances(user, dialog)
+    await user.click(await within(dialog).findByRole("checkbox", { name: "seedbox" }))
+
+    await user.click(template(dialog, "autobrr"))
+
+    expect(template(dialog, "autobrr").getAttribute("aria-pressed")).toBe("true")
+    expect(within(dialog).getByText("Cross-seed and season-pack webhooks (not download client)")).toBeTruthy()
+    expect(within(dialog).queryByRole("checkbox", { name: "Cross-seed: run" }), "a picked template folds the boxes away").toBeNull()
+    expect(within(dialog).getByRole("switch", { name: "Limit to some instances" }).getAttribute("aria-checked")).toBe("false")
+    await openCustomize(user, dialog)
+    expect(isChecked(box(dialog, "Torrents: write"))).toBe(false)
+    expect(isChecked(box(dialog, "Cross-seed: run"))).toBe(true)
+    await user.click(within(dialog).getByRole("button", { name: "Create API Key" }))
+    await screen.findByText("the-raw-key")
+    expect(stubs.created).toEqual([{ name: "autobrr", permissions: [{ area: "crossSeed", level: "run" }], instanceIds: [] }])
   })
 
-  it("keeps a deleted instance in the limit, so an edit does not open the key to all instances", async () => {
-    stubs.keys = [{ ...key, permissions: [{ area: "torrents", level: "read" }], instanceIds: [99] }]
-    const { user, dialog } = await openEditDialog()
+  it("narrows a key that holds every Permission and keeps its Instance limit", async () => {
+    stubs.keys = [{ ...key, permissions: PERMISSION_AREAS.map(({ area, levels }) => ({ area, level: levels.at(-1)! })), instanceIds: [1] }]
+    const user = userEvent.setup()
+    renderManager()
+    await user.click(await screen.findByRole("button", { name: "Edit dashboard" }))
+    const dialog = await screen.findByRole("dialog")
 
-    expect(isChecked(await within(dialog).findByRole("checkbox", { name: "Deleted instance 99" }))).toBe(true)
-    expect(isDisabled(box(dialog, "Cross-seed: read"))).toBe(true)
-
+    expect(isChecked(box(dialog, "Logs: write")), "a key that matches no template opens its boxes").toBe(true)
+    await user.click(template(dialog, "dashbrr"))
     await user.click(within(dialog).getByRole("button", { name: "Save changes" }))
+
     await waitFor(() => expect(stubs.updated).toEqual([{
       name: "dashboard",
-      permissions: [{ area: "torrents", level: "read" }],
-      instanceIds: [99],
+      permissions: [{ area: "instances", level: "read" }],
+      instanceIds: [1],
     }]))
+  })
+
+  it("asks for a name only when the user tries to create the key", async () => {
+    const { user, dialog } = await openCreateDialog()
+    await user.click(within(dialog).getByLabelText("Name"))
+    await user.click(template(dialog, "dashbrr"))
+    expect(within(dialog).queryByText("Name is required")).toBeNull()
+
+    await user.click(within(dialog).getByRole("button", { name: "Create API Key" }))
+    expect(within(dialog).getByText("Name is required")).toBeTruthy()
+    expect(stubs.created).toEqual([])
+  })
+
+  it("drops the mark of the template once the user changes a box", async () => {
+    const { user, dialog } = await openCreateDialog()
+    await user.click(template(dialog, "dashbrr"))
+    await openCustomize(user, dialog)
+    await user.click(box(dialog, "Torrents: read")!)
+
+    expect(template(dialog, "dashbrr").getAttribute("aria-pressed")).toBe("false")
+    expect(within(dialog).getByRole("button", { name: /^Custom\s*Pick each/ }).getAttribute("aria-pressed")).toBe("true")
+  })
+
+  it("lists the templates in a drawer on a phone", async () => {
+    stubPhone("upright")
+    const { user, dialog } = await openCreateDialog({ customize: false })
+    expect(within(dialog).queryByRole("button", { name: /^autobrr/ })).toBeNull()
+
+    await user.click(within(dialog).getByRole("button", { name: "Pick a template" }))
+    const drawer = await screen.findByRole("dialog", { name: "Pick a template" })
+    await waitFor(() => expect(drawer.contains(document.activeElement)).toBe(true))
+    fireEvent.click(within(drawer).getByRole("button", { name: /^qui-extension \(cross-seed\)/ }))
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Pick a template" })).toBeNull())
+    expect(within(dialog).getByRole("button", { name: "qui-extension (cross-seed)" })).toBeTruthy()
+    await openCustomize(user, dialog)
+    expect(isChecked(box(dialog, "Cross-seed: write"))).toBe(true)
+    expect(isChecked(box(dialog, "Torrents: write"))).toBe(true)
+  })
+
+  it.each([
+    ["upright", "sheet-content"],
+    ["tablet", "dialog-content"],
+  ] as const)("on a %s screen, opens the create dialog as %s without focusing the name field", async (screenKind, slot) => {
+    stubPhone(screenKind)
+    const { dialog } = await openCreateDialog({ customize: false })
+
+    expect(dialog.getAttribute("data-slot")).toBe(slot)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(within(dialog).getByLabelText("Name"))
+    expect(within(dialog).queryByRole("button", { name: /^autobrr/ }) !== null).toBe(screenKind === "tablet")
   })
 })

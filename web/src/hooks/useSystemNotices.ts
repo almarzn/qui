@@ -3,32 +3,34 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { useQuery } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
+import { useTranslation } from "react-i18next"
+import { toast } from "sonner"
 
 import { api } from "@/lib/api"
+import { useBootDeferred } from "@/lib/boot-defer"
+import { patchCache } from "@/lib/optimistic"
 import type { SystemNotice } from "@/types"
 
 export const systemNoticesQueryKey = ["system-notices"]
 
 const noNotices: SystemNotice[] = []
 
-// useSystemNotices returns the open System notices. qui writes the Transfer
-// history each 5 minutes, so a check each minute is often enough.
-export function useSystemNotices(): SystemNotice[] {
-  const { data } = useQuery({
+export function useSystemNoticesQuery() {
+  const deferred = useBootDeferred()
+  return useQuery({
     queryKey: systemNoticesQueryKey,
     queryFn: () => api.getSystemNotices(),
+    enabled: deferred,
     refetchInterval: 60 * 1000,
   })
-  return data ?? noNotices
 }
 
-// useOpenSystemNotice holds the notice whose detail a menu opened, and the
-// menu button that opened it. It forgets the notice when the server closes it,
-// so that the same kind opening again later does not open its detail with no click.
-// It keeps the menu button after the close, because the dialog gives focus back
-// to it after the dialog is gone.
+export function useSystemNotices(): SystemNotice[] {
+  return useSystemNoticesQuery().data ?? noNotices
+}
+
 export function useOpenSystemNotice(notices: SystemNotice[]) {
   const [openKind, setOpenKind] = useState<string>()
   const [menuButton, setMenuButton] = useState<HTMLElement | null>(null)
@@ -45,4 +47,18 @@ export function useOpenSystemNotice(notices: SystemNotice[]) {
     },
     close: () => setOpenKind(undefined),
   }
+}
+
+export function useDismissSystemNotice() {
+  const { t } = useTranslation("common")
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (kind: string) => api.dismissSystemNotice(kind),
+    onMutate: (kind) => patchCache<SystemNotice[]>(queryClient, systemNoticesQueryKey, (notices) => notices.filter((notice) => notice.kind !== kind)),
+    onError: (error, _kind, rollback) => {
+      rollback?.()
+      toast.error(t("systemNotice.dismissFailed"), { description: error.message })
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: systemNoticesQueryKey }),
+  })
 }

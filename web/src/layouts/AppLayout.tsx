@@ -6,16 +6,24 @@
 import { Outlet, useLocation } from "@tanstack/react-router"
 import { useReturnFocus } from "@/components/kit/use-return-focus"
 import { CommandPalette } from "@/components/command-palette/CommandPalette"
-import { MobileFooterNav } from "@/components/layout/MobileFooterNav"
+import { KonamiEasterEgg } from "@/components/konami/KonamiEasterEgg"
+import { AppShellShortcuts } from "@/components/layout/AppShellShortcuts"
 import { Header } from "@/components/layout/Header"
+import { MobileFooterNav } from "@/components/layout/MobileFooterNav"
+import { PhoneDockProvider } from "@/components/layout/PhoneDock"
+import { PageVersionBar } from "@/components/layout/PageVersionBar"
+import { RouteProgress } from "@/components/layout/RouteProgress"
+import type { DockedSidebar } from "@/components/layout/HeaderBrand"
+import { PageHeaderSlotProvider } from "@/components/layout/PageHeaderSlotProvider"
 import { Sidebar } from "@/components/layout/Sidebar"
-import { ProblemReportDialogRoot } from "@/components/problem-reports/ProblemReportDialog"
-import { SupportDialogRoot } from "@/components/support/SupportDialog"
+import { LazySupportDialogRoot } from "@/components/support/LazySupportDialogRoot"
+import { TransferBatchToasts } from "@/components/transfers/TransferBatchToasts"
 import { ReminderBar } from "@/components/support/SupportReminder"
 import { LayoutRouteProvider, useLayoutRoute } from "@/contexts/LayoutRouteContext"
+import { BELOW_LG_QUERY, useIsMobile, useMediaQuery } from "@/hooks/useMediaQuery"
 import { usePersistedSidebarHidden, usePersistedSidebarIconOnly } from "@/hooks/usePersistedSidebarState"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
-import { useRef, useState, type MouseEvent } from "react"
+import { useRef, useState, type MouseEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { useSpreadsheetDisguise } from "@/lib/spreadsheet-disguise"
 import { cn } from "@/lib/utils"
@@ -34,11 +42,16 @@ function opensInPlace(event: MouseEvent): boolean {
   return link !== null && link.getAttribute("target") !== "_blank" && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
 }
 
-function AppLayoutContent() {
+function AppLayoutContent({ children }: { children?: ReactNode }) {
   const { t } = useTranslation("common")
   const [sidebarIconOnly, setSidebarIconOnly] = usePersistedSidebarIconOnly()
   const [sidebarHidden, setSidebarHidden] = usePersistedSidebarHidden()
+  const belowLg = useMediaQuery(BELOW_LG_QUERY)
+  const isMobile = useIsMobile()
   const pathname = useLocation({ select: (location) => location.pathname })
+  const connectionModalRequested = useLocation({
+    select: (location) => Boolean(location.search && "modal" in location.search && location.search.modal === "connection"),
+  })
   const [flyout, setFlyout] = useState<FlyoutState>(closedFlyout)
   if (flyout.kind === "open" && (!sidebarHidden || flyout.pathname !== pathname)) setFlyout(closedFlyout)
   const flyoutOpen = flyout.kind === "open"
@@ -54,38 +67,44 @@ function AppLayoutContent() {
       dockedSidebarRef.current?.querySelector("button")?.focus()
     }))
   }
+  const dockedSidebar: DockedSidebar = sidebarHidden
+    ? { mode: "hidden", flyoutOpen, openButtonRef: openSidebarButtonRef, onOpen: () => setFlyout({ kind: "open", pathname }) }
+    : { mode: sidebarIconOnly ? "icons" : "full" }
   const { isFooterVisible } = useMobileScroll()
-  const isInstanceRoute = useLayoutRoute().state.instanceId !== null
+  const { instanceId, showInstanceControls } = useLayoutRoute().state
+  const isInstanceRoute = instanceId !== null
   const spreadsheetDisguise = useSpreadsheetDisguise()
-  const topBarShowsSideways = isInstanceRoute || spreadsheetDisguise
+  const showDesktopSidebar = !belowLg
+  const showDesktopHeader = !isMobile || spreadsheetDisguise || (isInstanceRoute && connectionModalRequested)
+  const torrentCardsPadBottom = isMobile && showInstanceControls
 
   return (
-    // Where no top bar shows (the classes of Header and SpreadsheetRibbonTabs), the fade gap goes inside main instead, so it scrolls away with the page.
-    // Off an instance route, each page has 1rem of top padding of its own, so main adds a smaller part of the gap.
-    <div className={cn("flex h-[calc(100dvh-var(--app-inset-top))] bg-background md:pt-(--app-fade-gap)", !topBarShowsSideways && "sideways:pt-0")}>
-      <div
-        ref={dockedSidebarRef}
-        inert={sidebarHidden}
-        className={cn(
-          "hidden lg:flex flex-shrink-0 overflow-hidden transition-[width] duration-300 ease-out motion-reduce:transition-none",
-          sidebarHidden ? "w-0 overflow-clip" : sidebarIconOnly ? "w-16" : "w-64",
-          flyout.kind === "pinning" && "transition-none [&_*]:transition-none!"
-        )}
-      >
-        <div className={cn("h-full w-full", sidebarHidden && (sidebarIconOnly ? "min-w-16" : "min-w-64"))}>
-          <Sidebar
-            iconOnly={sidebarIconOnly}
-            onToggleIconOnly={() => setSidebarIconOnly(!sidebarIconOnly)}
-            onHide={() => {
-              setFlyout(closedFlyout)
-              setSidebarHidden(true)
-              requestAnimationFrame(() => requestAnimationFrame(() => openSidebarButtonRef.current?.focus()))
-            }}
-          />
+    <div className="flex min-h-0 flex-1">
+      {showDesktopSidebar && (
+        <div
+          ref={dockedSidebarRef}
+          inert={sidebarHidden}
+          className={cn(
+            "hidden lg:flex flex-shrink-0 overflow-hidden transition-[width] duration-300 ease-out motion-reduce:transition-none",
+            sidebarHidden ? "w-0 overflow-clip" : sidebarIconOnly ? "w-16" : "w-64",
+            flyout.kind === "pinning" && "transition-none [&_*]:transition-none!"
+          )}
+        >
+          <div className={cn("h-full w-full", sidebarHidden && (sidebarIconOnly ? "min-w-16" : "min-w-64"))}>
+            <Sidebar
+              iconOnly={sidebarIconOnly}
+              onToggleIconOnly={() => setSidebarIconOnly(!sidebarIconOnly)}
+              onHide={() => {
+                setFlyout(closedFlyout)
+                setSidebarHidden(true)
+                requestAnimationFrame(() => requestAnimationFrame(() => openSidebarButtonRef.current?.focus()))
+              }}
+            />
+          </div>
         </div>
-      </div>
+      )}
 
-      {sidebarHidden && (
+      {sidebarHidden && flyoutOpen && (
         <Sheet open={flyoutOpen} onOpenChange={(open) => setFlyout(open ? { kind: "open", pathname } : closedFlyout)}>
           <SheetContent
             side="left"
@@ -111,43 +130,49 @@ function AppLayoutContent() {
       )}
 
       <div className="flex flex-1 flex-col min-w-0 relative">
-        <Header sidebarIconOnly={sidebarIconOnly} sidebarHidden={sidebarHidden} sidebarOpen={flyoutOpen} openSidebarButtonRef={openSidebarButtonRef} onOpenSidebar={() => setFlyout({ kind: "open", pathname })} />
+        <RouteProgress />
+        {showDesktopHeader && <Header sidebar={dockedSidebar} />}
         <ReminderBar />
         <main className={cn(
           "flex-1 overflow-y-auto",
-          isInstanceRoute ? "max-md:pt-(--app-fade-gap)" : "max-md:pt-[max(0px,var(--app-fade-gap)_-_0.5rem)]",
-          !topBarShowsSideways && "sideways:pt-[max(0px,var(--app-fade-gap)_-_0.5rem)]",
-          isFooterVisible ? "pb-[calc(4rem+env(safe-area-inset-bottom))]" : "pb-0",
+          isFooterVisible && !torrentCardsPadBottom ? "pb-[calc(4rem+env(safe-area-inset-bottom))]" : "pb-0",
           "lg:pb-0"
         )}>
-          <Outlet />
+          {children ?? <Outlet />}
         </main>
       </div>
 
-      {/* Mobile Footer Navigation */}
-      <MobileFooterNav />
+      {belowLg && <MobileFooterNav />}
 
+      <AppShellShortcuts />
       <CommandPalette />
-      <SupportDialogRoot />
-      <ProblemReportDialogRoot />
+      <TransferBatchToasts />
+      <LazySupportDialogRoot />
+      <KonamiEasterEgg />
     </div>
   )
 }
 
-export function AppLayout() {
-  // Registers and applies stored custom themes for authenticated users.
+export function AppLayout({ children }: { children?: ReactNode }) {
   useCustomThemes()
   return (
     <LayoutRouteProvider>
-      <TorrentSelectionProvider>
-        <BulkActionProvider>
-          <MobileScrollProvider>
-            <DatabaseShrinkProvider>
-              <AppLayoutContent />
-            </DatabaseShrinkProvider>
-          </MobileScrollProvider>
-        </BulkActionProvider>
-      </TorrentSelectionProvider>
+      <PageHeaderSlotProvider>
+        <TorrentSelectionProvider>
+          <BulkActionProvider>
+            <MobileScrollProvider>
+              <PhoneDockProvider>
+                <DatabaseShrinkProvider>
+                  <div data-page-version-arrival className="flex h-[calc(100dvh-var(--app-inset-top))] flex-col bg-background">
+                    <PageVersionBar />
+                    <AppLayoutContent>{children}</AppLayoutContent>
+                  </div>
+                </DatabaseShrinkProvider>
+              </PhoneDockProvider>
+            </MobileScrollProvider>
+          </BulkActionProvider>
+        </TorrentSelectionProvider>
+      </PageHeaderSlotProvider>
     </LayoutRouteProvider>
   )
 }

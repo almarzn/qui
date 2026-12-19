@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { InstanceSuggestionInput, InstanceValues } from "./InstanceValues";
+import { suggestionKind, type InstanceScope } from "./instance-conditions";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -38,6 +40,7 @@ import {
   getTranslatedSeasonPackStatuses,
   getTranslatedTrackerStatuses,
   type DisabledField,
+  type FieldHint,
   type DisabledStateValue
 } from "./constants";
 import { DisabledOption } from "./DisabledOption";
@@ -52,15 +55,12 @@ function getDurationInputUnits() {
   ];
 }
 
-// Detect best duration unit from seconds value
 function detectDurationUnit(secs: number): number {
   if (secs >= 86400 && secs % 86400 === 0) return 86400;
   if (secs >= 3600 && secs % 3600 === 0) return 3600;
   return 60;
 }
 
-// The value is the byte multiplier and stays numeric; only the label is localized, and it is
-// built on call so it follows a language switch.
 const SPEED_INPUT_LADDER = ["B", "KiB", "MiB"] as const;
 const BYTES_INPUT_LADDER = ["MiB", "GiB", "TiB"] as const;
 
@@ -70,7 +70,6 @@ const getSpeedInputUnits = () =>
 const getBytesInputUnits = () =>
   BYTES_INPUT_LADDER.map((unit) => ({ value: BYTES_PER_UNIT[unit], label: unitLabel(unit) }));
 
-// Decimal precision by unit to avoid float artifacts (e.g., 24.199999999999818)
 const MiB = 1024 * 1024;
 const GiB = 1024 * 1024 * 1024;
 const TiB = 1024 * 1024 * 1024 * 1024;
@@ -83,18 +82,17 @@ const DECIMALS_BY_BYTES_UNIT: Record<number, number> = {
 };
 
 const DECIMALS_BY_SPEED_UNIT: Record<number, number> = {
-  1: 0,      // B/s
-  [KiB]: 0,  // KiB/s
-  [MiB]: 1,  // MiB/s
+  1: 0,
+  [KiB]: 0,
+  [MiB]: 1,
 };
 
 const DEFAULT_GROUP_ID = "cross_seed_content_save_path";
 
-function isGroupingConditionField(field: ConditionField | undefined): boolean {
+function isGroupingConditionField(field: RuleCondition["field"]): boolean {
   return field === "GROUP_SIZE" || field === "IS_GROUPED";
 }
 
-// Format numeric value for display, avoiding floating-point artifacts
 function formatNumericInput(value: number, decimals: number): string {
   return String(Number(value.toFixed(decimals)));
 }
@@ -103,13 +101,10 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-// Detect best bytes unit from value
 function detectBytesUnit(bytes: number): number {
   const tib = 1024 * 1024 * 1024 * 1024;
   const gib = 1024 * 1024 * 1024;
   const mib = 1024 * 1024;
-  // Use magnitude-based detection so fractional values like "24.5 TiB" re-open as TiB,
-  // rather than being reduced to "GiB" due to exact divisibility.
   if (bytes >= tib) return tib;
   if (bytes >= gib) return gib;
   return mib;
@@ -121,13 +116,12 @@ interface LeafConditionProps {
   onChange: (condition: RuleCondition) => void;
   onRemove: () => void;
   isOnly?: boolean;
-  /** Optional category options for EXISTS_IN/CONTAINS_IN operators */
+  instanceScope?: InstanceScope;
   categoryOptions?: Array<{ label: string; value: string }>;
-  /** Optional list of fields to disable with reasons */
+  categoriesLoading?: boolean;
   disabledFields?: DisabledField[];
-  /** Optional list of "state" option values to disable with reasons */
   disabledStateValues?: DisabledStateValue[];
-  /** Available grouping IDs for GROUP_SIZE / IS_GROUPED leaf conditions */
+  fieldHints?: FieldHint[];
   groupOptions?: GroupOption[];
 }
 
@@ -137,9 +131,12 @@ export function LeafCondition({
   onChange,
   onRemove,
   isOnly,
+  instanceScope,
   categoryOptions,
+  categoriesLoading,
   disabledFields,
   disabledStateValues,
+  fieldHints,
   groupOptions,
 }: LeafConditionProps) {
   const { t } = useTranslation("automations");
@@ -160,35 +157,30 @@ export function LeafCondition({
   const isGroupingField = isGroupingConditionField(condition.field);
   const availableGroupOptions = (groupOptions && groupOptions.length > 0)? groupOptions: [{ id: DEFAULT_GROUP_ID, label: t("queryBuilder.defaultGroupLabel") }];
   const groupIdValue = condition.groupId || DEFAULT_GROUP_ID;
+  const fieldHint = fieldHints?.find(h => h.field === condition.field);
 
-  // Track duration unit separately so it persists when value is empty
   const [durationUnit, setDurationUnit] = useState<number>(() =>
     detectDurationUnit(parseFloat(condition.value ?? "0") || 0)
   );
 
-  // Track speed unit separately so it persists when value is empty
   const [speedUnit, setSpeedUnit] = useState<number>(() => {
-    // Initialize from existing value if present, default to MiB/s
     const bytesPerSec = parseFloat(condition.value ?? "0") || 0;
     const mib = 1024 * 1024;
     const kib = 1024;
     if (bytesPerSec >= mib && bytesPerSec % mib === 0) return mib;
     if (bytesPerSec >= kib && bytesPerSec % kib === 0) return kib;
-    if (bytesPerSec === 0) return mib; // Default to MiB/s for new conditions
+    if (bytesPerSec === 0) return mib;
     return 1;
   });
 
-  // Track duration unit for BETWEEN operator (shared for min/max)
   const [betweenDurationUnit, setBetweenDurationUnit] = useState<number>(() =>
     detectDurationUnit(condition.minValue ?? condition.maxValue ?? 0)
   );
 
-  // Track bytes unit separately so it persists when value is empty
   const [bytesUnit, setBytesUnit] = useState<number>(() =>
     detectBytesUnit(parseFloat(condition.value ?? "0") || 0)
   );
 
-  // Track bytes unit for BETWEEN operator (shared for min/max)
   const [betweenBytesUnit, setBetweenBytesUnit] = useState<number>(() =>
     detectBytesUnit(condition.minValue ?? condition.maxValue ?? 0)
   );
@@ -197,7 +189,6 @@ export function LeafCondition({
     const newFieldType = getFieldType(field);
     const defaultOperator = getOperatorsForField(field)[0] ?? "EQUAL";
 
-    // Determine default value based on field type
     let defaultValue = "";
     if (newFieldType === "boolean") {
       defaultValue = "true";
@@ -209,10 +200,12 @@ export function LeafCondition({
 
     onChange({
       ...condition,
-      field: field as ConditionField,
+      field: field as RuleCondition["field"],
+      instances: field === "INSTANCE" ? [] : undefined,
+      regex: field === "INSTANCE" ? undefined : condition.regex,
       operator: defaultOperator,
       groupId: isGroupingConditionField(field as ConditionField) ? (condition.groupId || DEFAULT_GROUP_ID) : undefined,
-      value: defaultValue,
+      value: field === "INSTANCE" ? undefined : defaultValue,
       minValue: undefined,
       maxValue: undefined,
     });
@@ -235,6 +228,7 @@ export function LeafCondition({
     onChange({ ...condition, groupId });
   };
 
+  const kind = instanceScope && suggestionKind(condition);
   const isCategoryEqualityOperator =
     condition.field === "CATEGORY" &&
     (condition.operator === "EQUAL" || condition.operator === "NOT_EQUAL");
@@ -255,15 +249,12 @@ export function LeafCondition({
     onChange({ ...condition, value: actualValue });
   };
 
-  // A CONTENT_TYPE condition saved with regex on holds a pattern, not a type, so it keeps the free-text input.
   const isContentTypeEqualityOperator =
     condition.field === "CONTENT_TYPE" &&
     (condition.operator === "EQUAL" || condition.operator === "NOT_EQUAL") &&
     !condition.regex;
 
   const contentTypeOptions = isContentTypeEqualityOperator ? getTranslatedContentTypes(t) : [];
-  // The evaluator ignores case, so a saved "TV" selects "tv". Any other saved value stays
-  // selected as a flagged option, because rewriting it would change what the rule matches.
   const savedContentType = condition.value ?? "";
   const knownContentType = contentTypeOptions.find((option) => option.value === savedContentType.toLowerCase());
   const contentTypeValue = knownContentType?.value ?? savedContentType;
@@ -292,9 +283,7 @@ export function LeafCondition({
     onChange({ ...condition, regex: !condition.regex });
   };
 
-  // Duration handling - parse seconds to display value using tracked unit
   const getDurationDisplay = (): { value: string; unit: number } => {
-    // Check raw stored value to distinguish empty from "0"
     if (condition.value == null || condition.value === "") {
       return { value: "", unit: durationUnit };
     }
@@ -306,9 +295,7 @@ export function LeafCondition({
   const durationDisplay = fieldType === "duration" ? getDurationDisplay() : null;
 
   const handleDurationChange = (value: string, unit: number) => {
-    // Always update the unit preference
     setDurationUnit(unit);
-    // Only update condition value if there's an actual value
     if (value === "") {
       onChange({ ...condition, value: "" });
     } else {
@@ -318,9 +305,7 @@ export function LeafCondition({
     }
   };
 
-  // Speed handling - parse bytes/s to display value using tracked unit
   const getSpeedDisplay = (): { value: string; unit: number } => {
-    // Check raw stored value to distinguish empty from "0"
     if (condition.value == null || condition.value === "") {
       return { value: "", unit: speedUnit };
     }
@@ -333,9 +318,7 @@ export function LeafCondition({
   const speedDisplay = fieldType === "speed" ? getSpeedDisplay() : null;
 
   const handleSpeedChange = (value: string, unit: number) => {
-    // Always update the unit preference
     setSpeedUnit(unit);
-    // Only update condition value if there's an actual value
     if (value === "") {
       onChange({ ...condition, value: "" });
     } else {
@@ -345,7 +328,6 @@ export function LeafCondition({
     }
   };
 
-  // BETWEEN duration display - convert seconds to display unit
   const getBetweenDurationDisplay = (): { minValue: string; maxValue: string; unit: number } => {
     return {
       minValue: condition.minValue === undefined ? "" : formatNumericInput(condition.minValue / betweenDurationUnit, 2),
@@ -363,9 +345,7 @@ export function LeafCondition({
 
   const betweenDurationDisplay = (fieldType === "duration" && condition.operator === "BETWEEN") ? getBetweenDurationDisplay() : null;
 
-  // Bytes handling - parse bytes to display value using tracked unit
   const getBytesDisplay = (): { value: string; unit: number } => {
-    // Check raw stored value to distinguish empty from "0"
     if (condition.value == null || condition.value === "") {
       return { value: "", unit: bytesUnit };
     }
@@ -378,9 +358,7 @@ export function LeafCondition({
   const bytesDisplay = fieldType === "bytes" ? getBytesDisplay() : null;
 
   const handleBytesChange = (value: string, unit: number) => {
-    // Always update the unit preference
     setBytesUnit(unit);
-    // Only update condition value if there's an actual value
     if (value === "") {
       onChange({ ...condition, value: "" });
     } else {
@@ -390,7 +368,6 @@ export function LeafCondition({
     }
   };
 
-  // BETWEEN bytes display - convert bytes to display unit
   const getBetweenBytesDisplay = (): { minValue: string; maxValue: string; unit: number } => {
     const decimals = DECIMALS_BY_BYTES_UNIT[betweenBytesUnit] ?? 2;
     return {
@@ -409,7 +386,6 @@ export function LeafCondition({
 
   const betweenBytesDisplay = (fieldType === "bytes" && condition.operator === "BETWEEN") ? getBetweenBytesDisplay() : null;
 
-  // Percentage handling - stored as 0-1, displayed as 0-100
   const getPercentageDisplay = (): string => {
     if (condition.value == null || condition.value === "") {
       return "";
@@ -419,8 +395,6 @@ export function LeafCondition({
       return "";
     }
 
-    // Backwards compatibility: older workflows may have stored percentages directly (e.g. 100),
-    // instead of a 0-1 float. Treat those as already-percent values for display.
     const percent = stored > 1 ? stored : stored * 100;
     return formatNumericInput(clampNumber(percent, 0, 100), 2);
   };
@@ -436,7 +410,6 @@ export function LeafCondition({
     }
   };
 
-  // BETWEEN percentage display - convert 0-1 to 0-100 for display
   const getBetweenPercentageDisplay = (): { minValue: string; maxValue: string } => {
     return {
       minValue: condition.minValue === undefined ? "" : formatNumericInput(clampNumber((condition.minValue > 1 ? condition.minValue : condition.minValue * 100), 0, 100), 2),
@@ -454,7 +427,6 @@ export function LeafCondition({
 
   const betweenPercentageDisplay = (fieldType === "percentage" && condition.operator === "BETWEEN") ? getBetweenPercentageDisplay() : null;
 
-  // A reversed range on a clock field is a wrap, not a mistake, so say what it covers.
   const wrapsBetween = condition.operator === "BETWEEN" &&
     condition.field !== undefined &&
     WRAPPING_BETWEEN_FIELDS.has(condition.field) &&
@@ -472,17 +444,16 @@ export function LeafCondition({
         condition.negate && "border-destructive/50"
       )}
     >
-      {/* Drag handle */}
       <button
         type="button"
         className="cursor-grab touch-none text-muted-foreground hover:text-foreground"
         {...attributes}
         {...listeners}
+        aria-label={t("queryBuilder.dragCondition")}
       >
         <GripVertical className="size-5 sm:size-4" />
       </button>
 
-      {/* Negate toggle */}
       <Tooltip>
         <TooltipTrigger asChild>
           <Button
@@ -503,10 +474,8 @@ export function LeafCondition({
         </TooltipContent>
       </Tooltip>
 
-      {/* Field selector */}
-      <FieldCombobox value={condition.field ?? ""} onChange={handleFieldChange} disabledFields={disabledFields} />
+      <FieldCombobox includeInstance={!!instanceScope} value={condition.field ?? ""} onChange={handleFieldChange} disabledFields={disabledFields} />
 
-      {/* Operator selector */}
       <div className="order-2 sm:order-none w-full sm:w-auto">
         <Select
           value={condition.operator ?? ""}
@@ -514,7 +483,14 @@ export function LeafCondition({
           disabled={!condition.field}
         >
           <SelectTrigger className="h-8 w-full sm:w-fit min-w-[80px]">
-            <SelectValue placeholder={t("queryBuilder.operatorPlaceholder")} />
+            <span className="grid min-w-0 text-left">
+              {[...new Set([t("queryBuilder.operatorPlaceholder"), ...operators.map((op) => op.label)])].map((label) => (
+                <span key={label} aria-hidden="true" className="invisible col-start-1 row-start-1 truncate">{label}</span>
+              ))}
+              <span className="col-start-1 row-start-1 truncate">
+                <SelectValue placeholder={t("queryBuilder.operatorPlaceholder")} />
+              </span>
+            </span>
           </SelectTrigger>
           <SelectContent>
             {operators.map((op) => (
@@ -548,14 +524,11 @@ export function LeafCondition({
             </SelectContent>
           </Select>
           <Tooltip>
-            <TooltipTrigger asChild openOnTap>
-              <button
-                type="button"
-                className="inline-flex items-center text-muted-foreground hover:text-foreground"
-                aria-label={t("queryBuilder.aboutGroupSelectionAriaLabel")}
-              >
-                <Info className="size-3.5" />
-              </button>
+            <TooltipTrigger
+              className="inline-flex items-center text-muted-foreground hover:text-foreground"
+              aria-label={t("queryBuilder.aboutGroupSelectionAriaLabel")}
+            >
+              <Info className="size-3.5" />
             </TooltipTrigger>
             <TooltipContent className="max-w-[320px]">
               <p>
@@ -566,9 +539,10 @@ export function LeafCondition({
         </div>
       )}
 
-      {/* Value input - varies by field type */}
       <div className="order-4 sm:order-none w-full sm:w-auto flex items-center gap-1">
-        {condition.operator === "BETWEEN" && fieldType === "duration" && betweenDurationDisplay ? (
+        {condition.field === "INSTANCE" ? (
+          <InstanceValues choices={instanceScope?.choices} selected={condition.instances ?? []} onChange={instances => onChange({ ...condition, instances })} />
+        ) : condition.operator === "BETWEEN" && fieldType === "duration" && betweenDurationDisplay ? (
           <div className="flex items-center gap-1">
             <Input
               type="number"
@@ -738,14 +712,11 @@ export function LeafCondition({
               </SelectContent>
             </Select>
             <Tooltip>
-              <TooltipTrigger asChild openOnTap>
-                <button
-                  type="button"
-                  className="inline-flex items-center text-muted-foreground hover:text-foreground"
-                  aria-label={t("queryBuilder.aboutHardlinkScopeAriaLabel")}
-                >
-                  <Info className="size-3.5" />
-                </button>
+              <TooltipTrigger
+                className="inline-flex items-center text-muted-foreground hover:text-foreground"
+                aria-label={t("queryBuilder.aboutHardlinkScopeAriaLabel")}
+              >
+                <Info className="size-3.5" />
               </TooltipTrigger>
               <TooltipContent className="max-w-[320px]">
                 <p>
@@ -886,6 +857,12 @@ export function LeafCondition({
             />
             <span className="text-sm text-muted-foreground">%</span>
           </div>
+        ) : (condition.field === "CATEGORY" && categoriesLoading && (condition.operator === "EXISTS_IN" || condition.operator === "CONTAINS_IN" || isCategoryEqualityOperator)) ? (
+          <Select disabled>
+            <SelectTrigger className="h-8 flex-1 sm:flex-none sm:w-[160px]">
+              <SelectValue placeholder={t("queryBuilder.loadingCategories")} />
+            </SelectTrigger>
+          </Select>
         ) : ((condition.operator === "EXISTS_IN" || condition.operator === "CONTAINS_IN" || isCategoryEqualityOperator) && categorySelectOptions && categorySelectOptions.length > 0) ? (
           <Select value={getCategoryDisplayValue()} onValueChange={handleCategoryValueChange}>
             <SelectTrigger className="h-8 flex-1 sm:flex-none sm:w-[160px]">
@@ -905,14 +882,23 @@ export function LeafCondition({
           </Select>
         ) : (
           <div className="flex-1 flex items-center gap-1">
-            <Input
-              type={isNumericType(fieldType) ? "number" : "text"}
-              className="h-8 min-w-0 flex-1"
-              value={condition.value ?? ""}
-              onChange={(e) => handleValueChange(e.target.value)}
-              placeholder={getPlaceholder(fieldType, t)}
-            />
-            {/* Regex toggle for string fields - hide for EXISTS_IN/CONTAINS_IN */}
+            {instanceScope && kind ? (
+              <InstanceSuggestionInput
+                condition={condition}
+                sources={instanceScope.sources}
+                kind={kind}
+                onChange={handleValueChange}
+                placeholder={isCategoryEqualityOperator && !condition.regex ? t("queryBuilder.uncategorized") : getPlaceholder(fieldType, t)}
+              />
+            ) : (
+              <Input
+                type={isNumericType(fieldType) ? "number" : "text"}
+                className="h-8 min-w-0 flex-1"
+                value={condition.value ?? ""}
+                onChange={(e) => handleValueChange(e.target.value)}
+                placeholder={getPlaceholder(fieldType, t)}
+              />
+            )}
             {fieldType === "string" &&
             condition.operator !== "MATCHES" &&
             condition.operator !== "EXISTS_IN" &&
@@ -946,7 +932,6 @@ export function LeafCondition({
         )}
       </div>
 
-      {/* Remove button */}
       <Button
         type="button"
         variant="ghost"
@@ -954,9 +939,13 @@ export function LeafCondition({
         className="order-1 sm:order-last ml-auto sm:ml-0 h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
         onClick={onRemove}
         disabled={isOnly}
+        aria-label={t("queryBuilder.removeCondition")}
       >
         <X className="size-4" />
       </Button>
+      {fieldHint && (
+        <p className="order-last basis-full text-xs text-muted-foreground">{fieldHint.hint}</p>
+      )}
     </div>
   );
 }

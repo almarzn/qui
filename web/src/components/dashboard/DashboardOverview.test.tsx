@@ -25,8 +25,10 @@ import {
 } from "@/lib/client-settings"
 import { DEFAULT_DISPLAY_PROFILE_ID } from "@/lib/display-profiles"
 import type { DashboardInstanceStats } from "@/lib/dashboard-overview"
+import { _resetHeldPeriodsForTests } from "@/lib/statistics-queries"
 import { formatBytes } from "@/lib/utils"
 import { server } from "@/test/msw/server"
+import { stubPhone } from "@/test/stubPhone"
 import type { InstanceResponse, LiveSamples, ServerState, TrackerCustomization, TransferHistoryInstance, TransferHistoryRow } from "@/types"
 
 const mocks = vi.hoisted(() => {
@@ -52,10 +54,7 @@ vi.mock("sonner", async (importOriginal) => ({
   toast: { error: mocks.toastError },
 }))
 vi.mock("@/hooks/useTrackerIcons", () => ({ useTrackerIcons: () => mocks.trackerIcons }))
-vi.mock("@/lib/incognito", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@/lib/incognito")>(),
-  useIncognitoMode: () => mocks.incognitoMode,
-}))
+vi.mock("@/lib/incognito/mode", () => ({ useIncognitoMode: () => mocks.incognitoMode }))
 
 const HOUR = 3_600_000
 const GiB = 1024 ** 3
@@ -88,7 +87,6 @@ function stats(id: number, extra: Partial<DashboardInstanceStats> = {}, instance
     altSpeedEnabled: false,
     isLoading: false,
     error: null,
-    streamConnected: true,
     streamError: null,
     hasLiveDashboardStatsPayload: true,
     isDashboardStatsFallbackActive: false,
@@ -124,12 +122,10 @@ function visibleText(node: Element): string {
   return copy.textContent ?? ""
 }
 
-// The host of each open detail band, in the order of the rows.
 function openHosts(table: HTMLElement): string[] {
   return within(table).queryAllByTestId("fact-host").map(fact => fact.textContent ?? "")
 }
 
-// The two calls that useClientSettingsSync makes for the first server snapshot.
 function loadServerSnapshot(settings: Record<string, string> = {}) {
   act(() => {
     applyServerSettings(settings)
@@ -151,11 +147,6 @@ beforeEach(() => {
   mocks.incognitoMode = [false, () => {}]
   mocks.trackerIcons = { data: undefined }
   customizations = []
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: desktop && query.includes("min-width: 1024px"),
     media: query,
@@ -183,6 +174,7 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   localStorage.clear()
+  _resetHeldPeriodsForTests()
 })
 
 describe("DashboardOverview, 24 h", () => {
@@ -210,7 +202,7 @@ describe("DashboardOverview, 24 h", () => {
       `c.test${formatBytes(8 * GiB)}15%`,
       `d.test${formatBytes(7 * GiB)}13%`,
       `e.test${formatBytes(6 * GiB)}11%`,
-      `statistics:chart.otherCount groups=2${formatBytes(9 * GiB)}17%`,
+      `common:statistics.chart.otherCount groups=2${formatBytes(9 * GiB)}17%`,
     ])
     expect(within(section).getByText("trackers.statistics").closest("a")?.getAttribute("href")).toBe("/statistics?period=24h")
   })
@@ -229,8 +221,8 @@ describe("DashboardOverview, 24 h", () => {
     expect(row("a.test").querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,YQ==")
     expect(row("c.test").querySelector("img")).toBeNull()
     expect(row("c.test").querySelector("span[aria-hidden=true]")?.textContent).toBe("C")
-    expect(row("groups.public").querySelector("img, span[aria-hidden=true]")).toBeNull()
-    expect(row("statistics:chart.otherCount groups=2").querySelector("img, span[aria-hidden=true]")).toBeNull()
+    expect(row("statistics.groups.public").querySelector("img, span[aria-hidden=true]")).toBeNull()
+    expect(row("common:statistics.chart.otherCount groups=2").querySelector("img, span[aria-hidden=true]")).toBeNull()
   })
 
   it("reads the transfer route once for each instance at open and again each 5 minutes", async () => {
@@ -254,12 +246,11 @@ describe("DashboardOverview, 24 h", () => {
     answer = () => [hourRow("a.test", 4, GiB, 0, { gapSeconds: 1800 }), hourRow("a.test", 2, GiB, 0)]
     renderOverview([stats(1)])
 
-    await screen.findByText("statistics:partial")
+    await screen.findByText("common:statistics.partial")
     expect(screen.getAllByTestId("gap-mark")).toHaveLength(1)
-    expect(screen.getByText("chart.gapLabel duration=30m")).toBeTruthy()
+    expect(screen.getByText("statistics.chart.gapLabel duration=30m")).toBeTruthy()
   })
 
-  // regression: #4141
   it("labels the hours in the timezone of the date and time preferences", async () => {
     localStorage.setItem("qui-datetime-preferences", JSON.stringify({ timezone: "Asia/Kolkata", timeFormat: "24h", dateFormat: "iso" }))
     answer = () => [hourRow("a.test", 2, GiB, 0)]
@@ -271,7 +262,6 @@ describe("DashboardOverview, 24 h", () => {
     expect(times.every(time => time?.endsWith(":30"))).toBe(true)
   })
 
-  // regression: #4141
   it("opens with a saved timezone that the browser does not know, and labels the hours in the browser zone", async () => {
     localStorage.setItem("qui-datetime-preferences", JSON.stringify({ timezone: "Bogus/Zone", timeFormat: "24h", dateFormat: "iso" }))
     answer = () => [hourRow("a.test", 2, GiB, 0)]
@@ -286,7 +276,7 @@ describe("DashboardOverview, 24 h", () => {
     renderOverview([stats(1)])
 
     await screen.findByRole("region", { name: "trackers.title" })
-    expect(screen.queryByText("statistics:partial")).toBeNull()
+    expect(screen.queryByText("common:statistics.partial")).toBeNull()
     expect(screen.queryAllByTestId("gap-mark")).toHaveLength(0)
   })
 
@@ -321,13 +311,22 @@ describe("DashboardOverview after a failed read", () => {
 })
 
 describe("DashboardOverview, Live", () => {
-  it("opens on the view that the user picked last, after a remount", async () => {
+  it("reads the Live samples once the pointer reaches the Live tab, and opens on the view that the user picked last, after a remount", async () => {
+    let reads = 0
+    server.use(http.get("*/api/live-samples", () => {
+      reads++
+      return HttpResponse.json(liveSamples)
+    }))
     answer = () => [hourRow("a.test", 2, GiB, 0)]
     const { unmount } = renderOverview([stats(1)])
     await screen.findByTestId("tracker-row")
     expect(screen.getByRole("tab", { name: "stream.day" }).getAttribute("aria-selected")).toBe("true")
+    const live = screen.getByRole("tab", { name: "stream.live" })
+    expect(reads).toBe(0)
 
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "stream.live" }), { button: 0 })
+    fireEvent.pointerEnter(live)
+    await vi.waitFor(() => expect(reads).toBe(1))
+    fireEvent.mouseDown(live, { button: 0 })
     expect(readRaw("qui-dashboard-chart-view")).toBe(JSON.stringify("live"))
     unmount()
 
@@ -335,7 +334,6 @@ describe("DashboardOverview, Live", () => {
     expect(screen.getByRole("tab", { name: "stream.live" }).getAttribute("aria-selected")).toBe("true")
   })
 
-  // regression: #4192
   it("waits for the saved view from the server before it offers 24 h and Live, so that a tap is not lost", async () => {
     _resetClientSettingsForTests()
     answer = () => [hourRow("a.test", 2, GiB, 0)]
@@ -351,7 +349,6 @@ describe("DashboardOverview, Live", () => {
     expect(screen.getByRole("tab", { name: "stream.day" }).hasAttribute("disabled")).toBe(false)
   })
 
-  // regression: #4192
   it("offers 24 h and Live with the local view when the saved settings cannot load", async () => {
     _resetClientSettingsForTests()
     localStorage.setItem("qui-dashboard-chart-view", JSON.stringify("live"))
@@ -372,7 +369,6 @@ describe("DashboardOverview, Live", () => {
       now: new Date(now).toISOString(),
       instances: [
         { instanceId: 1, samples: [sample(5, 1024), sample(3, 4096), sample(1, 2048)] },
-        // Not in the list of the Dashboard.
         { instanceId: 9, samples: [sample(3, 1024 ** 3), sample(1, 1024 ** 3)] },
       ],
     }
@@ -382,7 +378,6 @@ describe("DashboardOverview, Live", () => {
     expect(screen.getAllByText(/^stream.peakSpeed/).map(peak => peak.textContent)).toEqual(["stream.peakSpeed speed=4 KiB/s", "stream.peakSpeed speed=0 B/s"])
   })
 
-  // regression: #4192
   it("shows the error in place of the Live chart when a later read of the samples fails", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setInterval", "clearInterval", "Date"] })
     localStorage.setItem("qui-dashboard-chart-view", JSON.stringify("live"))
@@ -418,7 +413,6 @@ describe("DashboardOverview without history", () => {
     expect(readRaw("qui-dashboard-chart-view")).toBeNull()
   })
 
-  // regression: #4141
   it("opens on Live when no active instance recorded in the last 24 hours, also when a disabled one did", async () => {
     statuses = [recorded(1, 48), recorded(2, 48)]
     answer = id => id === 2 ? [hourRow("a.test", 2, GiB, 0)] : []
@@ -455,9 +449,9 @@ describe("DashboardOverview instances", () => {
       "red attention.offline name=instance 1",
       "yellow attention.firewalled name=instance 2",
     ])
+    expect(within(attention).getByText("attention.firewalled name=instance 2").closest("a")?.getAttribute("href")).toBe("/instances/2?modal=connection")
   })
 
-  // regression: #4328
   it("does not list a disk as almost full when qui only estimates its size", () => {
     renderOverview([
       stats(1, {}, {}, { free_space_on_disk: 4 * GiB }),
@@ -467,7 +461,6 @@ describe("DashboardOverview instances", () => {
     expect(screen.queryByRole("region", { name: "attention.title" })).toBeNull()
   })
 
-  // regression: #4328
   it("warns only about the measured disk when a large library sits next to a mostly empty estimated disk", () => {
     const library = { ...stats(0).stats!, uniqueSize: 9 * 1024 * GiB }
     renderOverview([
@@ -483,9 +476,9 @@ describe("DashboardOverview instances", () => {
     expect(within(storage).getByText("instance 1")).toBeTruthy()
     expect(within(storage).getByText("instance 2")).toBeTruthy()
     expect(within(storage).getByRole("button", { name: "fieldHelp.trigger" })).toBeTruthy()
+    expect(within(screen.getByTestId("attention-list")).getByRole("link").getAttribute("href")).toBe("/instances/2")
   })
 
-  // regression: #4305
   it("judges two instances on one disk by the size of the disk, not by their own torrents", () => {
     const disk = { freeBytes: 60 * GiB, totalBytes: 2000 * GiB }
     const big = { ...stats(0).stats!, uniqueSize: 1900 * GiB }
@@ -502,7 +495,6 @@ describe("DashboardOverview instances", () => {
     ])
   })
 
-  // regression: #4305
   it("waits for the free space of qBittorrent before it warns about a measured disk", () => {
     const disk = { freeBytes: 10 * GiB, totalBytes: 1000 * GiB }
     renderOverview([
@@ -514,7 +506,6 @@ describe("DashboardOverview instances", () => {
     expect(items.map(item => item.textContent)).toEqual([`attention.lowDisk name=instance 2 free=${formatBytes(10 * GiB)}`])
   })
 
-  // regression: #4305
   it("explains the Storage bars only while one of them is an estimate", () => {
     const disk = { freeBytes: 400 * GiB, totalBytes: 1000 * GiB }
     const measured = renderOverview([stats(1, { disk }), stats(2, { disk })])
@@ -525,7 +516,6 @@ describe("DashboardOverview instances", () => {
     expect(within(screen.getByRole("region", { name: "storage.title" })).getByRole("button", { name: "fieldHelp.trigger" })).toBeTruthy()
   })
 
-  // regression: #4179
   it("leaves out Needs attention when nothing needs an action", () => {
     renderOverview([stats(1), stats(2)])
 
@@ -533,7 +523,6 @@ describe("DashboardOverview instances", () => {
     expect(screen.queryByRole("region", { name: "attention.title" })).toBeNull()
   })
 
-  // regression: #4141
   it("shows a free space that qBittorrent cannot read as unknown, not as an amount", async () => {
     renderOverview([stats(1, {}, {}, { free_space_on_disk: -1 })])
 
@@ -543,22 +532,75 @@ describe("DashboardOverview instances", () => {
     expect(within(sheet).getByTestId("fact-free").textContent).toBe("details.unknowndetails.freeSpace")
   })
 
-  // regression: #4141
-  it("opens no bottom sheet for an instance that is still loading", () => {
-    renderOverview([stats(1, { stats: null, isLoading: true })])
+  it("shows placeholders, not zero speeds and counts, while every instance loads its first stats, and opens no bottom sheet for them", () => {
+    const loading = { stats: null, serverState: null, torrentCounts: undefined, isLoading: true }
+    renderOverview([stats(1, loading, { connected: false }), stats(2, loading, { connected: false })])
+
+    expect(screen.getByLabelText("stream.uploadSpeed").textContent).toBe("")
+    expect(screen.getByLabelText("stream.downloadSpeed").textContent).toBe("")
+    expect(screen.getByTestId("library-torrents").textContent).toBe("library.torrents")
+    expect(screen.getByTestId("library-instances").textContent).toBe("library.instances")
+    expect(within(screen.getByTestId("attention-list")).getByRole("listitem").getAttribute("aria-busy")).toBe("true")
+    expect(within(screen.getByRole("region", { name: "storage.title" })).getAllByRole("listitem")).toHaveLength(2)
 
     fireEvent.click(within(screen.getByRole("list", { name: "instances.title" })).getByText("instance 1"))
     expect(screen.queryByRole("dialog")).toBeNull()
   })
 
   it("opens the bottom sheet with the details on a tap on a phone", async () => {
+    stubPhone("upright")
     renderOverview([stats(1), stats(2)])
 
     fireEvent.click(within(screen.getByRole("list", { name: "instances.title" })).getByText("instance 2"))
     const sheet = await screen.findByRole("dialog")
+    expect(document.querySelector("[data-vaul-drawer]")).not.toBeNull()
     expect(within(sheet).getByTestId("fact-host").textContent).toContain("http://qbit-2.example.test:8080")
     expect(within(sheet).getByTestId("fact-addresses").textContent).toContain("203.0.113.7")
     expect(within(sheet).getByText("details.openTorrents").closest("a")?.getAttribute("href")).toBe("/instances/2")
+  })
+
+  it("opens a desktop dialog for narrow instance cards and clears selection after widening to the table", async () => {
+    desktop = true
+    const observers: Array<{ cb: ResizeObserverCallback; targets: Element[] }> = []
+    vi.stubGlobal("ResizeObserver", class {
+      private readonly entry: { cb: ResizeObserverCallback; targets: Element[] }
+      constructor(cb: ResizeObserverCallback) {
+        this.entry = { cb, targets: [] }
+        observers.push(this.entry)
+      }
+      observe(target: Element) {
+        this.entry.targets.push(target)
+      }
+      unobserve() {}
+      disconnect() {
+        this.entry.targets = []
+      }
+    })
+    const resizeAll = (width: number) => {
+      act(() => {
+        for (const { cb, targets } of observers) {
+          if (targets.length === 0) continue
+          cb(targets.map(target => ({ target, contentRect: { width } as DOMRectReadOnly }) as ResizeObserverEntry), {} as ResizeObserver)
+        }
+      })
+    }
+
+    renderOverview([stats(1), stats(2)])
+    resizeAll(400)
+
+    fireEvent.click(within(screen.getByRole("list", { name: "instances.title" })).getByText("instance 2"))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByTestId("fact-host").textContent).toContain("http://qbit-2.example.test:8080")
+    expect(document.querySelector("[data-slot=\"dialog-content\"]")).not.toBeNull()
+    expect(document.querySelector("[data-vaul-drawer]")).toBeNull()
+
+    resizeAll(600)
+    expect(screen.getByRole("table", { name: "instances.title" })).toBeTruthy()
+    expect(screen.queryByRole("dialog")).toBeNull()
+
+    resizeAll(400)
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(screen.getByRole("list", { name: "instances.title" })).toBeTruthy()
   })
 
   it("keeps each detail band open on desktop until a click on its row, and keeps the columns of the table", async () => {
@@ -641,7 +683,6 @@ describe("DashboardOverview instances", () => {
     expect(emptyDay).toBeUndefined()
   })
 
-  // regression: #4141
   it("lets Enter on an issue link in a desktop row open the link, not the detail band", async () => {
     desktop = true
     renderOverview([stats(1, { torrentCounts: { status: { unregistered: 4 }, categories: {}, tags: {}, trackers: {}, total: 10 } })])
@@ -679,7 +720,6 @@ describe("DashboardOverview instances", () => {
 
     fireEvent.click(within(table).getByRole("button", { name: "instances.altSpeedTurnOn" }))
     await vi.waitFor(() => expect(toggles).toEqual([1]))
-    // The answer of qBittorrent shows before the stream brings the new value.
     await vi.waitFor(() => expect(within(table).getAllByRole("button", { name: "instances.altSpeedTurnOff" })).toHaveLength(2))
     expect(openHosts(table)).toEqual([])
   })
@@ -696,7 +736,6 @@ describe("DashboardOverview instances", () => {
     expect(within(table).queryByRole("button", { name: "instances.altSpeedTurnOff" })).toBeNull()
   })
 
-  // regression: #4141
   it("tells the user when qBittorrent rejects the change of the alternative speed limits", async () => {
     toggleFails = true
     renderOverview([stats(1)])
@@ -708,7 +747,6 @@ describe("DashboardOverview instances", () => {
     expect(String(mocks.toastError.mock.calls[0][0])).toMatch(/^common:errors\.altSpeedToggle message=/)
   })
 
-  // regression: #4141
   it("leaves the cause out of the speed limit error in incognito mode", async () => {
     mocks.incognitoMode = [true, () => {}]
     toggleFails = true
@@ -745,20 +783,16 @@ describe("DashboardOverview instances", () => {
 })
 
 describe("DashboardOverview pointed layer", () => {
-  // The layers of the chart that show as pointed and as faded.
   function marks() {
     const layers = screen.getAllByTestId("chart-layer")
     const withMark = (mark: string) => layers.filter(layer => layer.hasAttribute(mark)).map(layer => layer.getAttribute("data-layer"))
     return { pointed: withMark("data-pointed"), faded: withMark("data-faded") }
   }
 
-  // The chart of two instances that each uploaded 1 GiB in the hour that started 2 hours ago, and the x of that hour.
   async function chartOfTwoLayers() {
     const chart = await screen.findByRole("img", { name: "stream.dayLabel" })
     await vi.waitFor(() => expect(screen.getAllByTestId("chart-layer")).toHaveLength(2))
-    // jsdom has no layout. The chart gets the size of its viewBox, so that a pointer position is a viewBox position.
     chart.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 200 }) as DOMRect
-    // The chart has 24 hours, and the last one is the hour of now.
     return { chart, x: ((24 - 1 - 2 + 0.5) / 24) * 600 }
   }
 
@@ -791,7 +825,6 @@ describe("DashboardOverview pointed layer", () => {
       return { ...marks(), rows: ["instance 1", "instance 2"].filter(name => rowOf(table, name).querySelector("[data-pointed]")) }
     }
 
-    // The zero line is at 120. The 2 GiB of upload reach up to 6, and the 1 GiB of download of instance 2 reaches down to 194.
     expect(pointAt(100)).toEqual({ pointed: ["0"], faded: ["1"], rows: ["instance 1"] })
     expect(pointAt(30)).toEqual({ pointed: ["1"], faded: ["0"], rows: ["instance 2"] })
     expect(pointAt(2)).toEqual({ pointed: [], faded: [], rows: [] })
@@ -807,7 +840,6 @@ describe("DashboardOverview pointed layer", () => {
     renderOverview([stats(1), stats(2)])
     const { chart, x } = await chartOfTwoLayers()
 
-    // With no download, the 2 GiB of upload reach from 200 up to 6.
     fireEvent.click(chart, { clientX: x, clientY: 150 })
     const lines = within(screen.getByRole("list", { name: "instances.title" })).getAllByRole("listitem")
     expect(lines.map(line => line.querySelector("[data-pointed]") !== null)).toEqual([true, false])

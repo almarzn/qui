@@ -58,54 +58,16 @@ func selectEligibleRootWork(
 			continue
 		}
 
-		for _, f := range root.Files {
-			if f == nil {
-				continue
-			}
-			discoveredPaths[f.Path] = struct{}{}
-		}
+		addScannedFilePaths(discoveredPaths, root.Files)
 
 		items := buildSearcheeWorkItems(d, root, parser)
-		pendingItems := make([]searcheeWorkItem, 0, len(items))
-		droppedItems := make([]workItemDropDecision, 0, len(items))
-		for _, item := range items {
-			if item.searchee == nil {
-				continue
-			}
-			if workItemIsStale(item, selection.cutoff, skipIndividualEpisodes) {
-				droppedItems = append(droppedItems, buildWorkItemDropDecision(item, "stale", selection.cutoff, trackedFiles))
-				continue
-			}
-			if !workItemHasPendingFiles(item, trackedFiles, enabledIndexerIDs) {
-				droppedItems = append(droppedItems, buildWorkItemDropDecision(item, "all_final", selection.cutoff, trackedFiles))
-				continue
-			}
-			// Checked after stale and all_final so the count reads as searches
-			// the option avoided this scan, not as a running total of episodes.
-			// Same rule as SkipIndividualEpisodes in crossseed/library_scan.go: an episode
-			// that cannot join a season pack search is dropped, never searched alone.
-			// Change both together.
-			if skipIndividualEpisodes && item.isEpisode {
-				selection.skippedEpisodes++
-				droppedItems = append(droppedItems, buildWorkItemDropDecision(item, "individual_episode", selection.cutoff, trackedFiles))
-				continue
-			}
-			pendingItems = append(pendingItems, item)
-			for _, f := range item.searchee.Files {
-				if f == nil {
-					continue
-				}
-				eligiblePaths[f.Path] = struct{}{}
-			}
-		}
+		pendingItems, droppedItems := selection.classifyWorkItems(items, trackedFiles, enabledIndexerIDs, skipIndividualEpisodes, eligiblePaths)
 
 		if len(pendingItems) == 0 {
 			logRootSelectionDrops(l, root, droppedItems, selection.cutoff)
 			continue
 		}
 
-		// Skipped episodes are the only signal the skip option leaves behind,
-		// so log them even when the root still has eligible work.
 		for _, item := range droppedItems {
 			if item.reason == "individual_episode" {
 				logDroppedWorkItem(l, root, item, selection.cutoff)
@@ -123,6 +85,47 @@ func selectEligibleRootWork(
 	selection.skippedFiles = max(selection.discoveredFiles-selection.eligibleFiles, 0)
 
 	return selection
+}
+
+func (s *scanWorkSelection) classifyWorkItems(
+	items []searcheeWorkItem,
+	trackedFiles *trackedFilesIndex,
+	enabledIndexerIDs map[int]struct{},
+	skipIndividualEpisodes bool,
+	eligiblePaths map[string]struct{},
+) ([]searcheeWorkItem, []workItemDropDecision) {
+	pendingItems := make([]searcheeWorkItem, 0, len(items))
+	droppedItems := make([]workItemDropDecision, 0, len(items))
+	for _, item := range items {
+		if item.searchee == nil {
+			continue
+		}
+		if workItemIsStale(item, s.cutoff, skipIndividualEpisodes) {
+			droppedItems = append(droppedItems, buildWorkItemDropDecision(item, "stale", s.cutoff, trackedFiles))
+			continue
+		}
+		if !workItemHasPendingFiles(item, trackedFiles, enabledIndexerIDs) {
+			droppedItems = append(droppedItems, buildWorkItemDropDecision(item, "all_final", s.cutoff, trackedFiles))
+			continue
+		}
+		if skipIndividualEpisodes && item.isEpisode {
+			s.skippedEpisodes++
+			droppedItems = append(droppedItems, buildWorkItemDropDecision(item, "individual_episode", s.cutoff, trackedFiles))
+			continue
+		}
+		pendingItems = append(pendingItems, item)
+		addScannedFilePaths(eligiblePaths, item.searchee.Files)
+	}
+	return pendingItems, droppedItems
+}
+
+func addScannedFilePaths(paths map[string]struct{}, files []*ScannedFile) {
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		paths[f.Path] = struct{}{}
+	}
 }
 
 type workItemDropDecision struct {
@@ -153,11 +156,6 @@ func workItemHasPendingFiles(item searcheeWorkItem, trackedFiles *trackedFilesIn
 	return false
 }
 
-// isFinalTrackedFile reports whether a tracked file needs no more search work.
-// A no_match row stays final only while every enabled indexer was part of the
-// search that stamped it. When a new indexer appears, the row is pending again.
-// Rows without a recorded search set (legacy rows, or an unknown enabled set)
-// keep the old behavior and stay final.
 func isFinalTrackedFile(tracked *models.DirScanFile, enabledIndexerIDs map[int]struct{}) bool {
 	if tracked == nil || !isFinalFileStatus(tracked.Status) {
 		return false
@@ -317,10 +315,6 @@ func workItemIsStale(item searcheeWorkItem, cutoff time.Time, skipIndividualEpis
 		return false
 	}
 
-	// A mixed-age season pack is normally stale: its old episodes were already
-	// searched, and a fresh episode gets its own episode search. With individual
-	// episodes skipped, the pack is the only search a fresh episode has, so the
-	// pack stays eligible as long as its newest episode is fresh.
 	if item.tvGroup != nil && len(contentFiles) > 1 && !skipIndividualEpisodes {
 		for _, f := range contentFiles {
 			if f == nil {

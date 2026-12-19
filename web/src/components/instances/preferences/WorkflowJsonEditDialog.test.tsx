@@ -11,6 +11,8 @@ import type { Automation } from "@/types"
 const mocks = vi.hoisted(() => ({
   translation: { t: (key: string) => key, i18n: { t: (key: string) => key } },
   updateAutomation: vi.fn(),
+  updateGlobalAutomation: vi.fn(),
+  listGlobalInstances: vi.fn(),
   toastSuccess: vi.fn(),
 }))
 
@@ -19,7 +21,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => mocks.translation,
 }))
 vi.mock("sonner", () => ({ toast: { success: mocks.toastSuccess } }))
-vi.mock("@/lib/api", () => ({ api: { updateAutomation: mocks.updateAutomation } }))
+vi.mock("@/lib/api", () => ({ api: mocks }))
 vi.mock("@/components/ui/json-editor", () => ({
   JsonEditor: ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
     <textarea value={value} onChange={(e) => onChange(e.target.value)} />
@@ -27,6 +29,7 @@ vi.mock("@/components/ui/json-editor", () => ({
 }))
 
 import { WorkflowJsonEditDialog } from "@/components/instances/preferences/WorkflowJsonEditDialog"
+import { GLOBAL_SCOPE, instanceScope } from "@/lib/workflow-scope"
 
 afterEach(() => {
   cleanup()
@@ -50,7 +53,7 @@ function renderDialog(onOpenChange = vi.fn()) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   render(
     <QueryClientProvider client={client}>
-      <WorkflowJsonEditDialog rule={rule} onOpenChange={onOpenChange} />
+      <WorkflowJsonEditDialog scope={instanceScope(rule.instanceId)} rule={rule} onOpenChange={onOpenChange} />
     </QueryClientProvider>
   )
   return { editor: screen.getByRole("textbox") as HTMLTextAreaElement, onOpenChange }
@@ -115,4 +118,36 @@ describe("WorkflowJsonEditDialog", () => {
     expect(onOpenChange).not.toHaveBeenCalled()
     expect(editor.value).toBe(text)
   })
+})
+
+it("keeps local Global references when editing and requires confirmation for a replacement pasted into a score", async () => {
+  const local = { key: "1", name: "Cinema" }
+  const saved = { ...rule, instanceSelection: { mode: "only" as const, instances: [local] } }
+  mocks.updateGlobalAutomation.mockResolvedValue(saved)
+  mocks.listGlobalInstances.mockResolvedValue([{ key: "2", name: "Library", instanceId: 2, isActive: true }])
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <WorkflowJsonEditDialog scope={GLOBAL_SCOPE} rule={saved} onOpenChange={vi.fn()} />
+    </QueryClientProvider>
+  )
+  const editor = screen.getByRole<HTMLTextAreaElement>("textbox")
+  const data = JSON.parse(editor.value)
+  expect(data.instanceSelection).toEqual(saved.instanceSelection)
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: "preferences.workflowsOverview.editJsonDialog.save" })
+  fireEvent.click(save)
+  await waitFor(() => expect(mocks.updateGlobalAutomation).toHaveBeenCalledWith(7, expect.objectContaining({ enabled: true, instanceSelection: saved.instanceSelection })))
+  expect(mocks.listGlobalInstances).not.toHaveBeenCalled()
+
+  const condition = { field: "INSTANCE", operator: "EQUAL", instances: [{ key: "1", name: "Library" }] }
+  const sortingConfig = { schemaVersion: "1", type: "score", direction: "DESC", scoreRules: [{ type: "conditional", conditional: { condition, score: 2 } }] }
+  fireEvent.change(editor, { target: { value: JSON.stringify({ ...data, sortingConfig }) } })
+  expect(save.disabled).toBe(true)
+  await waitFor(() => expect(screen.getByRole("checkbox").hasAttribute("disabled")).toBe(false))
+  fireEvent.click(screen.getByRole("checkbox"))
+  fireEvent.click(save)
+  await waitFor(() => expect(mocks.updateGlobalAutomation.mock.calls[1]?.[1]).toMatchObject({
+    enabled: false,
+    instanceSelection: saved.instanceSelection,
+    sortingConfig: { scoreRules: [{ conditional: { condition: { instances: [{ key: "2", name: "Library" }] } } }] },
+  }))
 })

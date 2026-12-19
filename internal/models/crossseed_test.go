@@ -121,9 +121,12 @@ func TestCrossSeedStore_RunLifecycle(t *testing.T) {
 		Mode:        models.CrossSeedRunModeManual,
 		Status:      models.CrossSeedRunStatusRunning,
 		StartedAt:   now,
+		DryRun:      true,
 	})
 	require.NoError(t, err)
 	require.NotZero(t, run.ID)
+	assert.True(t, run.DryRun)
+	assert.True(t, run.ResultsKept, "a new run keeps its results in the run history")
 
 	completed := now.Add(5 * time.Minute)
 	run.Status = models.CrossSeedRunStatusSuccess
@@ -131,169 +134,143 @@ func TestCrossSeedStore_RunLifecycle(t *testing.T) {
 	run.TotalFeedItems = 5
 	run.CandidatesFound = 3
 	run.CrossSeedsAdded = 2
-	run.Results = []models.CrossSeedRunResult{{
-		InstanceID:   1,
-		InstanceName: "Test",
-		Success:      true,
-		Status:       "added",
-		Message:      "Added torrent",
-	}}
 
 	updated, err := store.UpdateRun(ctx, run)
 	require.NoError(t, err)
 	assert.Equal(t, models.CrossSeedRunStatusSuccess, updated.Status)
-	assert.Len(t, updated.Results, 1)
+	assert.Equal(t, 2, updated.CrossSeedsAdded)
 
-	runs, err := store.ListRuns(ctx, 10, 0)
+	runs, err := store.ListRuns(ctx, models.CrossSeedRunFilterAll, 10, 0)
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Equal(t, updated.ID, runs[0].ID)
 }
 
-func TestCrossSeedStore_SearchRunResultSerializationUsesStatus(t *testing.T) {
-	db := setupCrossSeedTestDB(t)
-	key := make([]byte, 32)
-	for i := range key {
-		key[i] = byte(i)
-	}
-	store, err := models.NewCrossSeedStore(db, key)
-	require.NoError(t, err)
-	instanceStore, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
-	require.NoError(t, err)
-	ctx := context.Background()
-	instance, err := instanceStore.Create(ctx, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
-	require.NoError(t, err)
-
-	now := time.Now().UTC()
-	run, err := store.CreateSearchRun(ctx, &models.CrossSeedSearchRun{
-		InstanceID:      instance.ID,
-		Status:          models.CrossSeedSearchRunStatusRunning,
-		StartedAt:       now,
-		Filters:         models.CrossSeedSearchFilters{},
-		IndexerIDs:      []int{10},
-		IntervalSeconds: 60,
-		CooldownMinutes: 720,
-	})
-	require.NoError(t, err)
-
-	run.Status = models.CrossSeedSearchRunStatusSuccess
-	run.Processed = 1
-	run.TorrentsWithCrossSeeds = 1
-	run.CrossSeedsAdded = 1
-	run.Results = []models.CrossSeedSearchResult{{
-		TorrentHash:  "abc123",
-		TorrentName:  "Source.Release",
-		IndexerName:  "Indexer",
-		ReleaseTitle: "Target.Release",
-		Status:       models.CrossSeedSearchResultStatusAdded,
-		Message:      "added via Indexer",
-		ProcessedAt:  now,
-		// A routed add names the Cross-seed instance that received it.
-		CrossSeedInstanceID:   7,
-		CrossSeedInstanceName: "Seeds",
-	}}
-
-	require.NoError(t, store.UpdateSearchRun(ctx, run))
-	updated, err := store.GetSearchRun(ctx, run.ID)
-	require.NoError(t, err)
-	require.Len(t, updated.Results, 1)
-	assert.Equal(t, models.CrossSeedSearchResultStatusAdded, updated.Results[0].Status)
-	assert.Equal(t, 7, updated.Results[0].CrossSeedInstanceID)
-	assert.Equal(t, "Seeds", updated.Results[0].CrossSeedInstanceName)
-
-	data, err := json.Marshal(updated.Results[0])
-	require.NoError(t, err)
-	assert.Contains(t, string(data), `"status":"added"`)
-	assert.NotContains(t, string(data), `"added":`)
-
-	var resultsJSON string
-	err = db.QueryRowContext(ctx, "SELECT results_json FROM cross_seed_search_runs WHERE id = ?", run.ID).Scan(&resultsJSON)
-	require.NoError(t, err)
-	assert.Contains(t, resultsJSON, `"status":"added"`)
-	assert.NotContains(t, resultsJSON, `"added":`)
+func TestCrossSeedStore_RunFilterCountsAndTotalsSQLite(t *testing.T) {
+	checkRunFilterCountsAndTotals(t, testdb.NewMigratedSQLite(t, "run-filter-counts"))
 }
 
-func TestCrossSeedStore_SearchRunResultDecodeLegacyAdded(t *testing.T) {
-	db := setupCrossSeedTestDB(t)
-	key := make([]byte, 32)
-	for i := range key {
-		key[i] = byte(i)
+func TestCrossSeedStore_RunFilterCountsAndTotalsPostgresIntegration(t *testing.T) {
+	checkRunFilterCountsAndTotals(t, testdb.NewMigratedPostgres(t, "run_filter_counts"))
+}
+
+func checkRunFilterCountsAndTotals(t *testing.T, db *database.DB) {
+	t.Helper()
+	store, err := models.NewCrossSeedStore(db, make([]byte, 32))
+	require.NoError(t, err)
+	ctx := t.Context()
+
+	now := time.Now().UTC()
+	seed := []struct {
+		startedAt time.Time
+		status    models.CrossSeedRunStatus
+		added     int
+		failed    int
+	}{
+		{now.Add(-10 * 24 * time.Hour), models.CrossSeedRunStatusSuccess, 5, 0},
+		{now.Add(-3 * time.Hour), models.CrossSeedRunStatusSuccess, 0, 0},
+		{now.Add(-2 * time.Hour), models.CrossSeedRunStatusPartial, 2, 1},
+		{now.Add(-time.Hour), models.CrossSeedRunStatusFailed, 0, 0},
 	}
-	store, err := models.NewCrossSeedStore(db, key)
+	ids := make([]int64, 0, len(seed))
+	for _, row := range seed {
+		run, err := store.CreateRun(ctx, &models.CrossSeedRun{TriggeredBy: "scheduler", Mode: models.CrossSeedRunModeAuto, Status: models.CrossSeedRunStatusRunning, StartedAt: row.startedAt})
+		require.NoError(t, err)
+		run.Status, run.CrossSeedsAdded, run.CandidatesFailed = row.status, row.added, row.failed
+		_, err = store.UpdateRun(ctx, run)
+		require.NoError(t, err)
+		ids = append(ids, run.ID)
+	}
+
+	counts, err := store.CountRuns(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, models.CrossSeedRunFilterCounts{All: 4, Added: 2, Failed: 2}, counts)
+
+	listIDs := func(filter models.CrossSeedRunFilter) []int64 {
+		runs, err := store.ListRuns(ctx, filter, 10, 0)
+		require.NoError(t, err)
+		out := make([]int64, 0, len(runs))
+		for _, run := range runs {
+			out = append(out, run.ID)
+		}
+		return out
+	}
+	assert.Equal(t, []int64{ids[3], ids[2], ids[1], ids[0]}, listIDs(models.CrossSeedRunFilterAll), "newest first")
+	assert.Equal(t, []int64{ids[2], ids[0]}, listIDs(models.CrossSeedRunFilterAdded))
+	assert.Equal(t, []int64{ids[3], ids[2]}, listIDs(models.CrossSeedRunFilterFailed), "a run that failed as a whole counts as failed")
+
+	added, failed, err := store.RunTotalsSince(ctx, now.Add(-7*24*time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, 2, added, "the run from 10 days ago is outside the 7 days")
+	assert.Equal(t, 1, failed)
+}
+
+func TestCrossSeedStore_SearchRunFilterCountsAndTotalsSQLite(t *testing.T) {
+	checkSearchRunFilterCountsAndTotals(t, testdb.NewMigratedSQLite(t, "search-run-filter-counts"))
+}
+
+func TestCrossSeedStore_SearchRunFilterCountsAndTotalsPostgresIntegration(t *testing.T) {
+	checkSearchRunFilterCountsAndTotals(t, testdb.NewMigratedPostgres(t, "search_run_filter_counts"))
+}
+
+func checkSearchRunFilterCountsAndTotals(t *testing.T, db *database.DB) {
+	t.Helper()
+	store, err := models.NewCrossSeedStore(db, make([]byte, 32))
 	require.NoError(t, err)
 	instanceStore, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
 	require.NoError(t, err)
-	ctx := context.Background()
-	instance, err := instanceStore.Create(ctx, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
+	ctx := t.Context()
+	instance, err := instanceStore.Create(ctx, "Library", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
+	require.NoError(t, err)
+	other, err := instanceStore.Create(ctx, "Other", "http://localhost:8081", "user", "pass", nil, nil, false, nil)
 	require.NoError(t, err)
 
 	now := time.Now().UTC()
-	run, err := store.CreateSearchRun(ctx, &models.CrossSeedSearchRun{
-		InstanceID:      instance.ID,
-		Status:          models.CrossSeedSearchRunStatusRunning,
-		StartedAt:       now,
-		Filters:         models.CrossSeedSearchFilters{},
-		IndexerIDs:      []int{10},
-		IntervalSeconds: 60,
-		CooldownMinutes: 720,
-	})
-	require.NoError(t, err)
-
-	type LegacyResult struct {
-		TorrentHash  string    `json:"torrentHash"`
-		TorrentName  string    `json:"torrentName"`
-		IndexerName  string    `json:"indexerName"`
-		ReleaseTitle string    `json:"releaseTitle"`
-		Added        bool      `json:"added"`
-		Message      string    `json:"message"`
-		ProcessedAt  time.Time `json:"processedAt"`
+	seed := []struct {
+		instanceID int
+		startedAt  time.Time
+		status     models.CrossSeedSearchRunStatus
+		added      int
+		failed     int
+	}{
+		{instance.ID, now.Add(-10 * 24 * time.Hour), models.CrossSeedSearchRunStatusSuccess, 5, 0},
+		{instance.ID, now.Add(-3 * time.Hour), models.CrossSeedSearchRunStatusSuccess, 0, 0},
+		{instance.ID, now.Add(-2 * time.Hour), models.CrossSeedSearchRunStatusSuccess, 2, 1},
+		{instance.ID, now.Add(-time.Hour), models.CrossSeedSearchRunStatusFailed, 0, 0},
+		{other.ID, now.Add(-time.Hour), models.CrossSeedSearchRunStatusSuccess, 9, 9},
+	}
+	ids := make([]int64, 0, len(seed))
+	for _, row := range seed {
+		run, err := store.CreateSearchRun(ctx, &models.CrossSeedSearchRun{InstanceID: row.instanceID, Status: models.CrossSeedSearchRunStatusRunning, StartedAt: row.startedAt})
+		require.NoError(t, err)
+		require.True(t, run.ResultsKept, "a new run keeps its results in the run history")
+		run.Status, run.CrossSeedsAdded = row.status, row.added
+		require.NoError(t, store.UpdateSearchRun(ctx, run))
+		require.NoError(t, store.SaveSearchRunFailedResults(ctx, run.ID, row.failed))
+		ids = append(ids, run.ID)
 	}
 
-	legacyResults, err := json.Marshal([]LegacyResult{
-		{
-			TorrentHash:  "added-hash",
-			TorrentName:  "Added.Source",
-			IndexerName:  "Indexer",
-			ReleaseTitle: "Added.Target",
-			Added:        true,
-			Message:      "added via Indexer",
-			ProcessedAt:  now,
-		},
-		{
-			TorrentHash:  "skipped-hash",
-			TorrentName:  "Skipped.Source",
-			IndexerName:  "",
-			ReleaseTitle: "",
-			Added:        false,
-			Message:      "no matches returned",
-			ProcessedAt:  now,
-		},
-		{
-			TorrentHash:  "failed-hash",
-			TorrentName:  "Failed.Source",
-			IndexerName:  "Indexer",
-			ReleaseTitle: "Failed.Target",
-			Added:        false,
-			Message:      "cross-seed failed: bad torrent data",
-			ProcessedAt:  now,
-		},
-	})
+	counts, err := store.CountSearchRuns(ctx, instance.ID)
 	require.NoError(t, err)
+	assert.Equal(t, models.CrossSeedRunFilterCounts{All: 4, Added: 2, Failed: 2}, counts)
 
-	_, err = db.ExecContext(ctx, `
-		UPDATE cross_seed_search_runs
-		SET status = ?, completed_at = ?, processed = ?, torrents_with_cross_seeds = ?, torrents_skipped = ?, torrents_failed = ?, results_json = ?
-		WHERE id = ?
-	`, models.CrossSeedSearchRunStatusSuccess, now, 3, 1, 1, 1, string(legacyResults), run.ID)
-	require.NoError(t, err)
+	listIDs := func(filter models.CrossSeedRunFilter) []int64 {
+		runs, err := store.ListSearchRuns(ctx, instance.ID, filter, 10, 0)
+		require.NoError(t, err)
+		out := make([]int64, 0, len(runs))
+		for _, run := range runs {
+			out = append(out, run.ID)
+		}
+		return out
+	}
+	assert.Equal(t, []int64{ids[3], ids[2], ids[1], ids[0]}, listIDs(models.CrossSeedRunFilterAll), "newest first, one instance")
+	assert.Equal(t, []int64{ids[2], ids[0]}, listIDs(models.CrossSeedRunFilterAdded))
+	assert.Equal(t, []int64{ids[3], ids[2]}, listIDs(models.CrossSeedRunFilterFailed), "a run that failed as a whole counts as failed")
 
-	runs, err := store.ListSearchRuns(ctx, instance.ID, 10, 0)
+	added, failed, err := store.SearchRunTotalsSince(ctx, instance.ID, now.Add(-7*24*time.Hour))
 	require.NoError(t, err)
-	require.Len(t, runs, 1)
-	require.Len(t, runs[0].Results, 3)
-	assert.Equal(t, models.CrossSeedSearchResultStatusAdded, runs[0].Results[0].Status)
-	assert.Equal(t, models.CrossSeedSearchResultStatusSkipped, runs[0].Results[1].Status)
-	assert.Equal(t, models.CrossSeedSearchResultStatusFailed, runs[0].Results[2].Status)
+	assert.Equal(t, 2, added, "the run from 10 days ago and the other instance are outside the sum")
+	assert.Equal(t, 1, failed)
 }
 
 func TestCrossSeedStore_FeedItems(t *testing.T) {
@@ -337,11 +314,6 @@ func TestCrossSeedStore_FeedItems(t *testing.T) {
 	assert.Equal(t, int64(1), removed)
 }
 
-// Regression test for discussion #2375: MarkFeedItem used to rewrite
-// last_seen_at with a fresh, millisecond-precision timestamp on every poll,
-// which defeats Postgres HOT updates on an indexed column that changes on
-// every write. Truncating to day precision means same-day polls write an
-// identical value, so only the first poll of a new day touches the index.
 func TestCrossSeedStore_MarkFeedItemTruncatesLastSeenToDayPrecision(t *testing.T) {
 	db := setupCrossSeedTestDB(t)
 	key := make([]byte, 32)
@@ -374,8 +346,6 @@ func TestCrossSeedStore_MarkFeedItemTruncatesLastSeenToDayPrecision(t *testing.T
 	first := readLastSeen()
 	assert.True(t, first.Equal(base.Truncate(24*time.Hour)), "expected last_seen_at truncated to day precision, got %v", first)
 
-	// A second poll later the same UTC day must write the identical value so
-	// Postgres can treat the update as HOT-eligible.
 	require.NoError(t, store.MarkFeedItem(ctx, &models.CrossSeedFeedItem{
 		GUID:       guid,
 		IndexerID:  indexerID,
@@ -387,7 +357,6 @@ func TestCrossSeedStore_MarkFeedItemTruncatesLastSeenToDayPrecision(t *testing.T
 	second := readLastSeen()
 	assert.True(t, second.Equal(first), "expected same-day poll to leave last_seen_at unchanged, got %v vs %v", second, first)
 
-	// A poll on the next day must advance last_seen_at.
 	require.NoError(t, store.MarkFeedItem(ctx, &models.CrossSeedFeedItem{
 		GUID:       guid,
 		IndexerID:  indexerID,
@@ -417,7 +386,7 @@ func runTouchFeedItemTests(t *testing.T, newDB func(testing.TB, string) *databas
 	tests := []struct {
 		name         string
 		storedSeen   time.Time
-		legacy       bool // stored untruncated, as MarkFeedItem wrote it before #2456
+		legacy       bool
 		touchAt      time.Time
 		wantSeen     time.Time
 		wantRewrites bool
@@ -452,9 +421,6 @@ func runTouchFeedItemTests(t *testing.T, newDB func(testing.TB, string) *databas
 				require.NoError(t, err)
 			}
 
-			// Postgres writes a new row version, and a new xmin, even for an
-			// update that rewrites identical values. SQLite has no row version,
-			// so a trigger counts updates instead.
 			if !postgres {
 				for _, stmt := range []string{
 					"CREATE TABLE touch_writes (n INTEGER NOT NULL)",
@@ -483,7 +449,6 @@ func runTouchFeedItemTests(t *testing.T, newDB func(testing.TB, string) *databas
 			assert.True(t, seen.Equal(tt.wantSeen), "last_seen_at = %v, want %v", seen, tt.wantSeen)
 			assert.Equal(t, tt.wantRewrites, rowVersion() != versionBefore, "row rewritten")
 
-			// The same cutoff the automation run passes after the poll.
 			cutoff := tt.touchAt.UTC().Truncate(24 * time.Hour).Add(-30 * 24 * time.Hour)
 			removed, err := store.PruneFeedItems(ctx, cutoff)
 			require.NoError(t, err)
@@ -492,9 +457,6 @@ func runTouchFeedItemTests(t *testing.T, newDB func(testing.TB, string) *databas
 	}
 }
 
-// A rule stored before a rule could carry several categories decodes with none.
-// It must not reach the API, where a nil list marshals to null and breaks a
-// client that expects the array the schema promises.
 func TestCrossSeedStore_SettingsDropsLegacySingleCategoryRules(t *testing.T) {
 	db := setupCrossSeedTestDB(t)
 	key := make([]byte, 32)
@@ -511,7 +473,6 @@ func TestCrossSeedStore_SettingsDropsLegacySingleCategoryRules(t *testing.T) {
 	_, err = store.UpsertSettings(ctx, settings)
 	require.NoError(t, err)
 
-	// Rewrite the column in the shape the previous release wrote.
 	_, err = db.ExecContext(ctx,
 		`UPDATE cross_seed_settings SET category_mapping_rules = ?`,
 		`[{"category":"ebooks","contentType":"book"},{"categories":["films"],"contentType":"movie"}]`)

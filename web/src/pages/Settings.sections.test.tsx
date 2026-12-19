@@ -38,17 +38,20 @@ vi.mock("@/components/settings/NotificationsManager", () => ({ NotificationsMana
 vi.mock("@/components/settings/TimeLanguageSettings", () => ({ TimeLanguageSettings: () => <div data-testid="section-datetime" /> }))
 vi.mock("@/components/settings/SecuritySettings", () => ({ SecuritySettings: () => <div data-testid="section-security" /> }))
 vi.mock("@/components/display-profiles/DisplayProfilesSettings", () => ({ DisplayProfilesSettings: () => <div data-testid="section-display-profiles" /> }))
+vi.mock("@/components/settings/KeyboardShortcutsSettings", () => ({ KeyboardShortcutsSettings: () => <div data-testid="section-keyboard-shortcuts" /> }))
 vi.mock("@/components/settings/LogSettingsPanel", () => ({ LogSettingsPanel: () => <div data-testid="section-logs" /> }))
+vi.mock("@/components/settings/McpSettings", () => ({ McpSettings: () => <div data-testid="section-mcp" /> }))
 vi.mock("@/components/shares/ShareSettingsForm", () => ({ ShareSettingsForm: () => <div data-testid="section-shares" /> }))
+vi.mock("@/components/transfers/TransferDefaultsForm", () => ({ TransferDefaultsForm: () => <div data-testid="section-transfers" /> }))
 vi.mock("@/components/settings/StatisticsSettingsCard", () => ({ StatisticsSettingsCard: () => <div data-testid="section-statistics" /> }))
 vi.mock("@/components/settings/TrackerCustomizationsManager", () => ({ TrackerCustomizationsManager: () => <div data-testid="section-trackers" /> }))
 vi.mock("@/components/themes/ThemeSelector", () => ({ ThemeSelector: () => <div data-testid="section-themes" /> }))
 vi.mock("@/components/themes/LicenseManager.tsx", () => ({ LicenseManager: () => null }))
 
 import { SETTINGS_TABS, type SettingsTab } from "@/components/settings/tabs"
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { Settings } from "./Settings"
 
-// A section that Settings.tsx renders inline shows a translation key that only it renders.
 const INLINE_MARKERS: Partial<Record<SettingsTab, string>> = {
   api: "apiKeys.cardTitle",
 }
@@ -65,7 +68,9 @@ describe("Settings sections", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(
       <QueryClientProvider client={client}>
-        <Settings search={{ tab }} onSearchChange={() => {}} />
+        <TooltipProvider>
+          <Settings search={{ tab }} onSearchChange={() => {}} />
+        </TooltipProvider>
       </QueryClientProvider>
     )
 

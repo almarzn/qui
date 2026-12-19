@@ -5,7 +5,6 @@ package crossseed
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -61,7 +60,6 @@ func TestManualAssembleCheckAndApply(t *testing.T) {
 			var torrents []qbt.Torrent
 			for i := 1; i <= 4; i++ {
 				packFile := fmt.Sprintf("Cedar.Harbor.S02E%02d.1080p.WEB.x264-PINE.mkv", i)
-				// Title, source, and numbering differ from the uploaded pack.
 				localName := fmt.Sprintf("Maple.Coast - %02d - 720p HDTV x265-OAK", i)
 				fileName := localName + ".mkv"
 				data := bytes.Repeat([]byte{byte(i)}, i*64)
@@ -72,72 +70,65 @@ func TestManualAssembleCheckAndApply(t *testing.T) {
 				require.NoError(t, os.WriteFile(source, data, 0o600))
 				torrents = append(torrents, qbt.Torrent{Hash: hash, Name: localName, ContentPath: source, Progress: 1, Category: "excluded"})
 			}
-			torrentData := base64.StdEncoding.EncodeToString(buildMultiFileTorrent(t, packName, 64, contents))
+			packBytes := buildMultiFileTorrent(t, packName, 64, contents)
+			torrentData := base64.StdEncoding.EncodeToString(packBytes)
 			sm := &seasonPackSyncManager{fakeSyncManager: newFakeSyncManager(inst, torrents, files)}
 			runs := &stubSeasonPackRunStore{}
-			svc := &Service{
-				instanceStore: &fakeInstanceStore{instances: map[int]*models.Instance{1: inst}},
-				syncManager:   sm, releaseCache: NewReleaseCache(), stringNormalizer: stringutils.DefaultNormalizer,
-				seasonPackRunStore: runs,
-				// Manual assemble is a deliberate user action and overrides the blocklist.
-				blocklistStore: blocklistWithPack(t, torrentData),
-				automationSettingsLoader: func(context.Context) (*models.CrossSeedAutomationSettings, error) {
-					return &models.CrossSeedAutomationSettings{
-						SeasonPackCoverageThreshold: 1, SkipRecheck: true,
-						SeasonPackCategory: "automatic", SeasonPackTags: []string{"automatic"},
-						WebhookSourceCategories: []string{"other"},
-					}, nil
-				},
-			}
-			var hookRuns []string
-			svc.postInjectionHook = func(_ context.Context, _ int, hashes []string) {
-				hookRuns = append(hookRuns, strings.Join(hashes, ","))
-			}
-			svc.SetBackendPool(fsops.NewPool(svc.instanceStore, local.NewBackend()))
-			if mode == "reflink" {
-				// Exercise the same tree on hosts without reflink support.
-				svc.seasonPackLinkCreator = local.NewBackend().HardlinkTree
-			}
-			req := &ManualAssembleRequest{InstanceID: 1, TorrentData: torrentData, TargetHashes: []string{"e01", "e02", "e03"}, Category: "chosen", Tags: []string{"chosen"}}
-			preview, err := svc.CheckManualAssemble(t.Context(), req)
+			instanceStore := &fakeInstanceStore{instances: map[int]*models.Instance{1: inst}}
+			packMeta, err := ParseTorrentMetadataWithInfo(packBytes)
 			require.NoError(t, err)
-			require.True(t, preview.Ready, "%+v", preview)
-			require.Equal(t, 3, preview.MatchedEpisodes)
-			require.Equal(t, 4, preview.TotalEpisodes)
-			require.InDelta(t, 0.75, preview.Coverage, 0.00001)
-			require.Equal(t, int64(256), preview.MissingBytes)
-			require.Equal(t, filepath.Join(inst.HardlinkBaseDir, inst.Name), preview.Destination)
-			require.Equal(t, "automatic", preview.DefaultCategory)
-			_, err = os.Stat(inst.HardlinkBaseDir)
-			require.True(t, os.IsNotExist(err), "check must not create a tree")
-			require.Empty(t, runs.runs)
-			require.Empty(t, hookRuns, "check must not run the External Program")
-
-			unalignedReq := *req
-			unalignedReq.TorrentData = base64.StdEncoding.EncodeToString(buildMultiFileTorrent(t, packName, 1024, contents))
-			boundaryPreview, err := svc.CheckManualAssemble(t.Context(), &unalignedReq)
-			require.NoError(t, err)
-			if mode == "hardlink" {
-				require.False(t, boundaryPreview.Ready)
-				require.Equal(t, "unsafe_piece_boundary", boundaryPreview.Reason)
-				require.Contains(t, boundaryPreview.Message, "unsafe piece boundary with pending files")
-			} else {
-				require.True(t, boundaryPreview.Ready)
-			}
-
-			// The blocklist database runs outside the bubble; the apply and the
-			// settle worker run inside it.
+			programs := &programRecorder{}
+			blocklist := blocklistWithPack(t, torrentData)
 			synctest.Test(t, func(t *testing.T) {
-				// The resume gate is the linked byte fraction: 256 of 640 bytes, with
-				// the slack. No bytes left keeps the linked-file check, which
-				// TestSettle covers, out of this test.
-				script := startSettleScript(t, svc,
+				script, settler := startSettleScript(t, sm, runs,
 					&qbt.Torrent{State: qbt.TorrentStateCheckingDl},
 					&qbt.Torrent{State: qbt.TorrentStatePausedDl, Progress: 256.0 / 640.0 * seasonPackResumeSlack},
 				)
-				// A moved file must not discard the two remaining selected episodes.
+				adds := &adderFake{serviceSync: sm}
+				svc := testService(t, Parts{
+					Settler:       settler,
+					ProgramRunner: programs,
+					Settings: fixedSettings{settings: &models.CrossSeedAutomationSettings{
+						SeasonPackCoverageThreshold: 1, SkipRecheck: true,
+						SeasonPackCategory: "automatic", SeasonPackTags: []string{"automatic"},
+						WebhookSourceCategories: []string{"other"},
+						RunExternalProgramID:    new(testProgramID),
+					}},
+					Instances:      instanceStore,
+					Sync:           &listsTorrentAfterAttempt{serviceSync: adds, torrent: qbt.Torrent{Hash: packMeta.HashV1.String()}},
+					SeasonPackRuns: runs,
+					Blocklist:      blocklist,
+					BackendPool:    fsops.NewPool(instanceStore, &faultyLinkBackend{Backend: local.NewBackend(), reflink: true}),
+				})
+				svc.stringNormalizer = stringutils.DefaultNormalizer
+				req := &ManualAssembleRequest{InstanceID: 1, TorrentData: torrentData, TargetHashes: []string{"e01", "e02", "e03"}, Category: "chosen", Tags: []string{"chosen"}}
+				preview, err := svc.CheckManualAssemble(t.Context(), req)
+				require.NoError(t, err)
+				require.True(t, preview.Ready, "%+v", preview)
+				require.Equal(t, 3, preview.MatchedEpisodes)
+				require.Equal(t, 4, preview.TotalEpisodes)
+				require.InDelta(t, 0.75, preview.Coverage, 0.00001)
+				require.Equal(t, int64(256), preview.MissingBytes)
+				require.Equal(t, filepath.Join(inst.HardlinkBaseDir, inst.Name), preview.Destination)
+				require.Equal(t, "automatic", preview.DefaultCategory)
+				_, err = os.Stat(inst.HardlinkBaseDir)
+				require.True(t, os.IsNotExist(err), "check must not create a tree")
+				require.Empty(t, runs.runs)
+				require.Empty(t, programs.ran(), "check must not run the External Program")
+
+				unalignedReq := *req
+				unalignedReq.TorrentData = base64.StdEncoding.EncodeToString(buildMultiFileTorrent(t, packName, 1024, contents))
+				boundaryPreview, err := svc.CheckManualAssemble(t.Context(), &unalignedReq)
+				require.NoError(t, err)
+				if mode == "hardlink" {
+					require.False(t, boundaryPreview.Ready)
+					require.Equal(t, "unsafe_piece_boundary", boundaryPreview.Reason)
+					require.Contains(t, boundaryPreview.Message, "unsafe piece boundary with pending files")
+				} else {
+					require.True(t, boundaryPreview.Ready)
+				}
+
 				require.NoError(t, os.Remove(torrents[1].ContentPath))
-				adds := withLinkAdder(svc)
 				applied, err := svc.ApplyManualAssemble(t.Context(), req)
 				require.NoError(t, err)
 				require.True(t, applied.Applied, "%+v", applied)
@@ -145,7 +136,8 @@ func TestManualAssembleCheckAndApply(t *testing.T) {
 				require.Equal(t, "local_file_unavailable", applied.Targets[1].Reason)
 				require.Equal(t, "e02", applied.Targets[1].Hash)
 				require.Len(t, adds.added, 1)
-				require.Len(t, hookRuns, 1, "apply runs the External Program once")
+				synctest.Wait()
+				require.Equal(t, []string{programRun(testProgramID, 1, packMeta.HashV1.String())}, programs.ran(), "apply runs the External Program once for the pack")
 				require.NotContains(t, adds.added[0], "skip_checking")
 				require.Equal(t, "true", adds.added[0]["paused"])
 				require.Equal(t, "true", adds.added[0]["stopped"])
@@ -166,8 +158,6 @@ func TestManualAssembleCheckAndApply(t *testing.T) {
 	}
 }
 
-// A pack named only with a Season numeral reads the season that the numeral
-// names, so its seasonless files pair with the seasoned local episodes.
 func TestManualAssembleSeasonNumeralPack(t *testing.T) {
 	const packName = "[PINE] Cedar Harbor II [BD 1080p]"
 	root := t.TempDir()
@@ -185,11 +175,10 @@ func TestManualAssembleSeasonNumeralPack(t *testing.T) {
 		files[hash] = qbt.TorrentFiles{{Name: localName + ".mkv", Size: int64(len(data))}}
 		torrents = append(torrents, qbt.Torrent{Hash: hash, Name: localName, ContentPath: source, Progress: 1, Size: int64(len(data))})
 	}
-	svc := manualMatchTestService(inst, nil, nil)
+	parts := manualMatchParts(inst, Parts{Sync: &seasonPackSyncManager{fakeSyncManager: newFakeSyncManager(inst, torrents, files)}, Settings: defaultSettings(false, 1)})
+	parts.BackendPool = fsops.NewPool(parts.Instances, local.NewBackend())
+	svc := testService(t, parts)
 	svc.stringNormalizer = stringutils.DefaultNormalizer
-	svc.syncManager = &seasonPackSyncManager{fakeSyncManager: newFakeSyncManager(inst, torrents, files)}
-	svc.automationSettingsLoader = defaultSettings(false, 1)
-	svc.SetBackendPool(fsops.NewPool(svc.instanceStore, local.NewBackend()))
 
 	preview, err := svc.CheckManualAssemble(t.Context(), &ManualAssembleRequest{
 		InstanceID:   1,
@@ -202,6 +191,10 @@ func TestManualAssembleSeasonNumeralPack(t *testing.T) {
 }
 
 func TestManualAssembleSuggestionsAndValidation(t *testing.T) {
+	synctest.Test(t, testManualAssembleSuggestionsAndValidation)
+}
+
+func testManualAssembleSuggestionsAndValidation(t *testing.T) {
 	fix := alignedSeasonPackFixture(t)
 	root := t.TempDir()
 	inst := &models.Instance{ID: 1, Name: "local", HasLocalFilesystemAccess: true, UseHardlinks: true, HardlinkBaseDir: filepath.Join(root, "links")}
@@ -213,39 +206,32 @@ func TestManualAssembleSuggestionsAndValidation(t *testing.T) {
 	}
 	files := seasonPackEpisodeFiles(t, fix.torrentData, "e01", "e02", "e03", "e04")
 	sm := &seasonPackSyncManager{fakeSyncManager: newFakeSyncManager(inst, torrents, files)}
-	svc := manualMatchTestService(inst, nil, nil)
+	script, settler := startSettleScript(t, sm, nil,
+		&qbt.Torrent{State: qbt.TorrentStateCheckingDl},
+		&qbt.Torrent{State: qbt.TorrentStatePausedUp, Progress: seasonPackResumeSlack},
+	)
+	adds := &adderFake{serviceSync: sm}
+	parts := manualMatchParts(inst, Parts{Sync: adds, Settings: defaultSettings(false, 1), Settler: settler})
+	parts.BackendPool = fsops.NewPool(parts.Instances, local.NewBackend())
+	svc := testService(t, parts)
 	svc.stringNormalizer = stringutils.DefaultNormalizer
-	svc.syncManager = sm
-	svc.automationSettingsLoader = defaultSettings(false, 1)
-	svc.SetBackendPool(fsops.NewPool(svc.instanceStore, local.NewBackend()))
 	req := &ManualAssembleRequest{InstanceID: 1, TorrentData: fix.torrentData}
 	preview, err := svc.CheckManualAssemble(t.Context(), req)
 	require.NoError(t, err)
 	require.Len(t, preview.Targets, 4)
 	require.True(t, preview.Ready)
 
-	// The fixture caches run outside the bubble; the apply and the settle
-	// worker run inside it.
-	synctest.Test(t, func(t *testing.T) {
-		// A complete pack resumes at the full fraction with the slack.
-		script := startSettleScript(t, svc,
-			&qbt.Torrent{State: qbt.TorrentStateCheckingDl},
-			&qbt.Torrent{State: qbt.TorrentStatePausedUp, Progress: seasonPackResumeSlack},
-		)
-		req.TargetHashes = []string{"e01", "e02", "e03", "e04"}
-		adds := withLinkAdder(svc)
-		result, err := svc.ApplyManualAssemble(t.Context(), req)
-		require.NoError(t, err)
-		require.True(t, result.Applied)
-		require.Zero(t, result.MissingBytes)
-		require.NotContains(t, adds.added[0], "skip_checking")
-		require.Equal(t, "true", adds.added[0]["paused"])
-		require.Len(t, sm.bulkCalls, 1)
-		actions, _ := script.wait()
-		require.Equal(t, []string{"recheck", "resume"}, actionNames(actions))
-	})
+	req.TargetHashes = []string{"e01", "e02", "e03", "e04"}
+	result, err := svc.ApplyManualAssemble(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, result.Applied)
+	require.Zero(t, result.MissingBytes)
+	require.NotContains(t, adds.added[0], "skip_checking")
+	require.Equal(t, "true", adds.added[0]["paused"])
+	require.Len(t, sm.bulkCalls, 1)
+	actions, _ := script.wait()
+	require.Equal(t, []string{"recheck", "resume"}, actionNames(actions))
 
-	// regression: #3626
 	torrents[2].State = qbt.TorrentStateMoving
 	req.TargetHashes = []string{"e01", "e03"}
 	preview, err = svc.CheckManualAssemble(t.Context(), req)
@@ -253,7 +239,6 @@ func TestManualAssembleSuggestionsAndValidation(t *testing.T) {
 	require.Equal(t, "not_settled", preview.Targets[1].Reason)
 	torrents[2].State = qbt.TorrentStateStalledUp
 
-	// regression: #3707
 	torrents[2].State = qbt.TorrentStateMissingFiles
 	preview, err = svc.CheckManualAssemble(t.Context(), req)
 	require.NoError(t, err)
@@ -273,7 +258,7 @@ func TestManualAssembleSuggestionsAndValidation(t *testing.T) {
 	require.Equal(t, 1, preview.MatchedEpisodes)
 	require.Equal(t, "size_mismatch", preview.Targets[1].Reason)
 	require.Equal(t, "target_not_found", preview.Targets[2].Reason)
-	_, err = svc.ApplyManualAssemble(t.Context(), &ManualAssembleRequest{InstanceID: 1, TorrentData: fix.torrentData, TargetHashes: []string{"e01", " E01 "}})
+	_, err = svc.ApplyManualAssemble(t.Context(), &ManualAssembleRequest{InstanceID: 1, TorrentData: fix.torrentData, TargetHashes: []string{"abcdefabcdefabcdefabcdefabcdefabcdefabcd", " ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD "}})
 	require.ErrorIs(t, err, ErrInvalidRequest)
 
 	data, err := base64.StdEncoding.DecodeString(fix.torrentData)
@@ -287,6 +272,12 @@ func TestManualAssembleSuggestionsAndValidation(t *testing.T) {
 	preview, err = svc.CheckManualAssemble(t.Context(), req)
 	require.NoError(t, err)
 	require.Equal(t, []ManualAssembleTarget{{Hash: "full", Name: fix.packName}}, preview.Targets)
+
+	req.TargetHashes = []string{"e01", "full"}
+	preview, err = svc.CheckManualAssemble(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, "no_episode_identity", preview.Targets[1].Reason)
+	req.TargetHashes = nil
 
 	withSidecar := make(map[string][]byte, len(fix.packFiles)+1)
 	for _, file := range fix.packFiles {

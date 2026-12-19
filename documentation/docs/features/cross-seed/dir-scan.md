@@ -13,7 +13,7 @@ Configure it in **Cross-Seed > Directories**.
 
 ## Requirements
 
-- At least one qBittorrent instance with filesystem access. Enable **Local filesystem access** in Instance Settings, or set up SSH access for a [remote instance](../ssh-access.md).
+- At least one qBittorrent instance with filesystem access. Enable **Local file access** in Instance Settings, or set up SSH access for a [remote instance](../ssh-access.md).
 - With local filesystem access, qui must have direct read access to files on the same host or through shared mounts with the target qBittorrent instance. For a remote instance, see [Remote instances](#remote-instances).
 - Configure at least one enabled Torznab indexer in **Settings > Indexers** (from Prowlarr, Jackett, or a native tracker endpoint).
 - Optional: Configure Sonarr/Radarr in **Settings > Integrations** for external ID lookups (IMDb, TMDb, TVDb, TVMaze).
@@ -38,7 +38,9 @@ Each immediate child (folder or file) becomes one searchee. Files within `Movie.
 
 ### Correct path choices
 
-On Windows, Dir Scan rejects paths that differ only in case, including on case-sensitive volumes and before a directory exists. Windows webhook routing cannot distinguish those spellings. On Unix-like hosts, distinct directories on a case-sensitive filesystem remain configurable. If an older configuration contains duplicate entries, remove the extra entry so webhooks can select one scan configuration.
+A directory path must be unique for each target instance. Two instances can use the same path, for example two seedboxes that both keep media at `/home/user/media`. A webhook then needs `instanceId` to pick one. See [Same path on two instances](#same-path-on-two-instances).
+
+When qui runs on Windows, Dir Scan rejects two paths of one local instance that differ only in case, including on case-sensitive volumes and before a directory exists. Windows webhook routing cannot distinguish those spellings. A path on a remote instance keeps its case. On Unix-like hosts, distinct directories on a case-sensitive filesystem remain configurable. If an older configuration contains duplicate entries, remove the extra entry so webhooks can select one scan configuration.
 
 | Content type | Recommended path | Why |
 |-------------|------------------|-----|
@@ -61,9 +63,9 @@ Create one Dir Scan entry per category folder. Do not point at a parent folder t
 
 If qui and qBittorrent run in separate containers or use different mount points, you must configure path mapping.
 
-### "Local filesystem access" explained
+### "Local file access" explained
 
-When you enable **Local filesystem access** on a qBittorrent instance, it instructs qui:
+When you enable **Local file access** on a qBittorrent instance, it instructs qui:
 
 1. qui can read files directly from the filesystem (same paths or mapped paths).
 2. qui must use file-based matching (inode checks, size checks) instead of the qBittorrent API alone.
@@ -75,7 +77,7 @@ qui requires direct read access to the files, either on the same host or through
 Dir Scan also works when the target is a remote instance. qui then reads the directory over SSH.
 
 - The **Directory Path** is a path on the remote machine, and it must be absolute.
-- You cannot add the same directory path two times, also for two different instances.
+- You can add a directory path one time for each instance. Two instances can use the same path. See [Same path on two instances](#same-path-on-two-instances).
 - Hardlink mode and regular adds work. Reflink mode needs local filesystem access.
 - On a remote instance where qui only has SFTP, Dir Scan cannot detect files that already seed. Dir Scan searches each such file one time. Files that an earlier scan marked as already seeding keep that status until you click **Reset Scan Progress**.
 - qBittorrent can run in a container where a save path differs from the path that the SSH user sees. Dir Scan then cannot detect the already-seeding files of the torrents in that save path.
@@ -226,14 +228,14 @@ On Windows, recognized cloud-placeholder files and Windows Overlay Filter (WOF) 
 
 ## Settings (Global)
 
-Open **Dir Scan > Settings**:
+Open **Dir Scan > Scanner settings**:
 
 | Setting | Description |
 |---------|-------------|
 | Match Mode | `Strict` matches by filename + exact file size. `Flexible` ignores filenames for primary matching, but matched files must still have the same exact file size. |
-| Size Tolerance (%) | Allows small differences in total torrent size when qui filters candidates before file matching. |
+| Size Tolerance (%) (under **Advanced**) | Allows small differences in total torrent size when qui filters candidates before file matching. |
 | Minimum Piece Ratio (%) | Sets the minimum percentage of torrent data that must exist on disk for partial matches. |
-| Max searchees per run | Limits how many eligible searchees each run processes. Set `0` for unlimited. Useful for progress across restarts. |
+| Max searchees per run (under **Advanced**) | Limits how many eligible searchees each run processes. Set `0` for unlimited. Useful for progress across restarts. |
 | Only process items changed within the last (days) | Excludes stale work items before search. Uses video/audio mtimes only for manual and scheduled scans. Webhook scans ignore this cutoff. Set `0` to disable. |
 | Allow partial matches | Adds torrents even if they have extra or missing files compared to disk. |
 | Download missing files | Downloads files missing from disk for partial matches. Hardlink and reflink modes require this setting for season packs and partial releases. Enabled by default. |
@@ -284,8 +286,8 @@ Each scan directory has its own configuration:
 | Setting | Description |
 |---------|-------------|
 | Directory Path | The path qui scans (immediate children become searchees). |
-| qBittorrent Path Prefix | Path mapping for container configurations. See [Docker and Path Mapping](#docker-and-path-mapping). |
-| Target qBittorrent Instance | Where qui adds matched torrents. Must have Local filesystem access enabled, or be a [remote instance](../ssh-access.md). |
+| qBittorrent Path Prefix (under **Advanced**) | Path mapping for container configurations. See [Docker and Path Mapping](#docker-and-path-mapping). |
+| Target qBittorrent Instance | Where qui adds matched torrents. Must have Local file access enabled, or be a [remote instance](../ssh-access.md). |
 | Category override | Overrides the global Default Category for this directory. |
 | Additional tags | Added on top of the global Dir Scan tags. |
 | Scan Interval (minutes) | How often qui rescans (minimum 60 minutes, default 1440 = 24 hours). |
@@ -341,7 +343,7 @@ Both buttons sit on the directory details card, next to the run history.
 - **Retry Unmatched** resets only "no match" files to pending. Matched and already-seeding files keep their state. Use this button after you add an indexer to search old "no match" files again.
 - **Reset Scan Progress** deletes all tracked file state for the directory. The next scan reprocesses all files, including previous matches. Use this button only for a complete reset.
 
-Neither button starts a scan. Trigger a scan with **Scan Now**, or wait for the next scheduled run.
+Neither button starts a scan. Trigger a scan with **Scan now**, or wait for the next scheduled run.
 
 ### Search cache
 
@@ -352,7 +354,7 @@ To clear the cached results of one indexer, open **Settings > Indexers**, edit t
 ### Scheduled vs manual scans
 
 - **Scheduled scans** run at the configured interval (minimum 60 minutes).
-- **Manual scans** start from the UI at any time with the **Scan Now** button.
+- **Manual scans** start from the UI at any time with the **Scan now** button.
 
 You can cancel both types from the UI while they run.
 
@@ -397,6 +399,20 @@ qui uses longest-prefix matching against the configured Dir Scan **Directory Pat
 
 In split-mount configurations, the *arr app must send the same library path that qui sees on disk. If Sonarr or Radarr uses a different mount path than qui, the webhook does not find a matching directory.
 
+#### Same path on two instances
+
+Add `instanceId` to the webhook URL to match only the directories of one instance:
+
+```
+POST /api/dir-scan/webhook/scan?apikey=YOUR_API_KEY&instanceId=2
+```
+
+- It works for the Sonarr, Radarr, Lidarr, and Readarr payloads and for the plain `{"path": ...}` body.
+- Without `instanceId`, a webhook returns `409` when its best match is the same directory path on two instances. The message lists the instance IDs.
+- A longer directory path still wins. If one instance has `/data/media` and another has `/data/media/tv`, a webhook for `/data/media/tv/Show Name` without `instanceId` scans the second one.
+- With `instanceId`, the **Test** button in the *arr app returns `404` when that instance has no enabled Dir Scan directory.
+- The instance ID is the number in the address of the instance page, for example `2` in `/instances/2`.
+
 #### Response codes
 
 | Status Code | Meaning |
@@ -404,9 +420,9 @@ In split-mount configurations, the *arr app must send the same library path that
 | `200` | Webhook accepted but skipped by directory filters. Example: `{"skipped": true, "reason": "download client not allowed"}` |
 | `202` | Scan accepted. If no webhook scan runs for that directory, qui starts the run immediately. This is also true when a full scan runs. If a webhook scan already runs for that directory, qui keeps one queued follow-up run and merges the paths of later webhooks into it. Example: `{"runId": 42, "directoryId": 3, "directoryPath": "/data/media/tv", "scanRoot": "/data/media/tv/Show Name"}` |
 | `204` | Test webhook accepted. No scan started |
-| `400` | Invalid JSON payload, or no supported path field in the request body |
-| `404` | No enabled directory matches the path in the payload |
-| `409` | Request conflicts with directory state, such as multiple matching directories |
+| `400` | Invalid JSON payload, no supported path field in the request body, or an `instanceId` that is not a positive number |
+| `404` | No enabled directory matches the path in the payload. With `instanceId`, no enabled directory of that instance matches |
+| `409` | Request conflicts with directory state, such as multiple matching directories. If the directories belong to different instances, add `instanceId` |
 | `500` | Internal server error. qui failed to start the scan because of an internal failure |
 
 If a second webhook arrives while a webhook scan of the same directory runs, qui returns `202` again. It does not reject the request, and the client does not have to try again. qui updates one queued follow-up webhook scan for that directory. If necessary, it changes the queued `scanRoot` to the nearest common parent folder of the two paths. A webhook never merges into a queued full scan.
@@ -416,15 +432,15 @@ If a second webhook arrives while a webhook scan of the same directory runs, qui
 A webhook scan is a scan that an import in Sonarr, Radarr, Lidarr, or Readarr starts. A webhook scan does not wait for a full scan of the same directory or of a different directory. Its first search starts within about 60 seconds. If a webhook item waits, it searches before the next item of the full scan. If no webhook item waits, the full scan continues.
 
 - Each scan in progress has its own status line on the directory card. The status line of a webhook scan starts with "Webhook scan".
-- **Scan** shows when the directory has no full scan in progress or queued. **Pause** shows when a scan is in progress. The card can show the two buttons at the same time.
-- **Pause** stops all scans of the directory, in progress and queued.
+- **Scan now** shows when the directory has no full scan in progress or queued. **Cancel scan** shows when a scan is in progress. The card can show the two buttons at the same time.
+- **Cancel scan** asks first, then stops all scans of the directory, in progress and queued.
 - Before the full scan searches an item, it reads the status of the item again. If the webhook scan already finished the item, the full scan skips it.
 
 Webhook-triggered scans also ignore the global age cutoff. This avoids false skips when Sonarr/Radarr imports files that keep old filesystem mtimes.
 
 #### Allowed download clients
 
-Use **Allowed Download Clients** on a Dir Scan directory when you want only specific Sonarr/Radarr clients to trigger scans for that path.
+Use **Allowed Download Clients** (under **Advanced** in the directory dialog) on a Dir Scan directory when you want only specific Sonarr/Radarr clients to trigger scans for that path.
 
 - Leave it empty to allow all webhook clients.
 - Add exact client names as shown in Sonarr or Radarr, such as `SABnzbd`, `NZBGet`, or `qBittorrent`.
@@ -499,9 +515,9 @@ The safer configuration is usually:
 
 ## Troubleshooting
 
-### Recent Scan Runs
+### Recent scan runs
 
-The **Recent Scan Runs** panel on the Dir Scan page shows:
+Click **Show runs** on a directory card to open its **Recent scan runs** panel. The panel shows:
 
 - Start time, status, file count, match count, added count, and duration
 - An error icon next to the status of a failed run
@@ -514,7 +530,7 @@ Expand a run to see each added or failed torrent and its failure reason.
 
 - Make sure that at least one indexer is enabled and not rate-limited.
 - Make sure that the scan path contains valid media files.
-- Make sure that the target instance has **Local filesystem access** enabled, or that its [SSH access](../ssh-access.md) is set up and the connection test passes.
+- Make sure that the target instance has **Local file access** enabled, or that its [SSH access](../ssh-access.md) is set up and the connection test passes.
 
 **Permissions errors:**
 

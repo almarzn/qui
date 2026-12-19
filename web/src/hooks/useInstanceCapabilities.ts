@@ -12,8 +12,6 @@ type UseInstanceCapabilitiesOptions = {
   enabled?: boolean
 }
 
-// The capabilities query of one instance. Every reader shares this key, so
-// mounting another reader sends no new request.
 export function instanceCapabilitiesQuery(instanceId: number) {
   return {
     queryKey: ["instance-capabilities", instanceId],
@@ -45,31 +43,48 @@ export type CapabilityFlag = {
   [K in keyof InstanceCapabilities]-?: InstanceCapabilities[K] extends boolean | undefined ? K : never
 }[keyof InstanceCapabilities]
 
-// useInstancesSupport answers no until each instance has answered. Undefined
-// instanceIds means every active instance. A torrent row mounts it, so it sends
-// a request only for an instance with no capabilities loaded, and it never
-// loads the instance list.
-export function useInstancesSupport(
+const EMPTY_INSTANCE_IDS: readonly number[] = []
+
+export function useInstancesCapabilities(
   instanceIds: readonly number[] | undefined,
-  capability: CapabilityFlag
-): boolean {
+  options: UseInstanceCapabilitiesOptions = {}
+): {
+  capabilitiesByInstance: Readonly<Record<number, InstanceCapabilities | undefined>>
+  activeInstanceIds: readonly number[]
+} {
+  const shouldEnable = options.enabled ?? true
   const { data: activeInstanceIds } = useQuery({
     queryKey: ["instances"],
     queryFn: () => api.getInstances(),
     enabled: false,
     select: (instances: InstanceResponse[]) => instances.filter(instance => instance.isActive).map(instance => instance.id),
   })
-  const ids = instanceIds ?? activeInstanceIds ?? []
+  const resolvedActiveIds = activeInstanceIds ?? EMPTY_INSTANCE_IDS
+  const ids = instanceIds ?? resolvedActiveIds
 
-  return useQueries({
-    queries: ids.map(id => ({ ...instanceCapabilitiesQuery(id), refetchOnMount: false })),
-    combine: results => results.length > 0 && results.every(result => result.data?.[capability] === true),
+  const capabilitiesByInstance = useQueries({
+    queries: ids.map(id => ({ ...instanceCapabilitiesQuery(id), enabled: shouldEnable, refetchOnMount: false })),
+    combine: (results): Record<number, InstanceCapabilities | undefined> => {
+      const capabilities: Record<number, InstanceCapabilities | undefined> = {}
+      ids.forEach((id, index) => {
+        capabilities[id] = results[index]?.data
+      })
+      return capabilities
+    },
   })
+
+  return { capabilitiesByInstance, activeInstanceIds: resolvedActiveIds }
 }
 
-// refreshChangedCapabilities asks an instance for its capabilities again when
-// the torrent list reports a Web API version other than the loaded one, as
-// after a qBittorrent upgrade or downgrade.
+export function useInstancesSupport(
+  instanceIds: readonly number[] | undefined,
+  capability: CapabilityFlag
+): boolean {
+  const { capabilitiesByInstance, activeInstanceIds } = useInstancesCapabilities(instanceIds)
+  const ids = instanceIds ?? activeInstanceIds
+  return ids.length > 0 && ids.every(id => capabilitiesByInstance[id]?.[capability] === true)
+}
+
 export function refreshChangedCapabilities(
   queryClient: QueryClient,
   source: Pick<TorrentResponse, "webAPIVersions">
@@ -78,7 +93,6 @@ export function refreshChangedCapabilities(
     const queryKey = ["instance-capabilities", Number(instanceId)]
     const loaded = queryClient.getQueryData<InstanceCapabilities>(queryKey)
     if (loaded && (loaded.webAPIVersion ?? "") !== version) {
-      // Each stream frame carries the version: keep a running request.
       void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false })
     }
   }

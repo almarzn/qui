@@ -14,16 +14,14 @@ import (
 	"github.com/autobrr/go-torrent/bencode"
 	"github.com/stretchr/testify/require"
 
-	"github.com/autobrr/qui/pkg/stringutils"
-
 	"github.com/autobrr/qui/internal/models"
 	internalqb "github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/services/crossseed/runresult"
 	"github.com/autobrr/qui/internal/services/jackett"
+	"github.com/autobrr/qui/internal/services/runhistory"
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
-// hashFilteringSyncManager honors the Hashes filter in GetTorrentRefs so
-// per-candidate lookups see only the requested torrent.
 type hashFilteringSyncManager struct {
 	gazelleSkipHashSyncManager
 }
@@ -37,7 +35,7 @@ func (g *hashFilteringSyncManager) GetTorrentRefs(_ context.Context, _ int, opts
 	out := make([]qbt.Torrent, 0, len(opts.Hashes))
 	for _, torrent := range g.torrents {
 		for _, h := range opts.Hashes {
-			if strings.EqualFold(torrent.Hash, h) {
+			if h.Is(torrent.Hash) {
 				out = append(out, torrent)
 			}
 		}
@@ -45,15 +43,8 @@ func (g *hashFilteringSyncManager) GetTorrentRefs(_ context.Context, _ int, opts
 	return testTorrentRefs(out), nil
 }
 
-// newSearchRunLoopFixture builds a Service with a running search-run state
-// backed by a migrated SQLite store, ready for searchRunLoop. Gazelle match
-// lookups are stubbed to find nothing, and the run does not wait between
-// candidates.
-func newSearchRunLoopFixture(t *testing.T, dbName string, syncManager *hashFilteringSyncManager) (*Service, *searchRunState) {
+func newSearchRunLoopFixture(t *testing.T, dbName string, syncManager serviceSync) (*Service, *searchRunState) {
 	t.Helper()
-	prevInterval := minSearchIntervalSecondsGazelleOnly
-	minSearchIntervalSecondsGazelleOnly = 0
-	t.Cleanup(func() { minSearchIntervalSecondsGazelleOnly = prevInterval })
 	ctx := context.Background()
 	db := testdb.NewMigratedSQLite(t, dbName)
 
@@ -81,22 +72,22 @@ func newSearchRunLoopFixture(t *testing.T, dbName string, syncManager *hashFilte
 		IndexerIDs:      []int{},
 		IntervalSeconds: 60,
 		CooldownMinutes: 0,
-		Results:         []models.CrossSeedSearchResult{},
 	})
 	require.NoError(t, err)
 	state := &searchRunState{
-		run:  run,
-		opts: SearchRunOptions{InstanceID: instance.ID, DisableTorznab: true},
+		history: &collectedResults{},
+		run:     run,
+		opts:    SearchRunOptions{InstanceID: instance.ID},
 	}
 	state.gazelleClients = clients
 
-	svc := &Service{
-		instanceStore:    instanceStore,
-		automationStore:  store,
-		syncManager:      syncManager,
-		releaseCache:     NewReleaseCache(),
-		stringNormalizer: stringutils.NewDefaultNormalizer(),
-	}
+	svc := testService(t, Parts{
+		Instances:      instanceStore,
+		CrossSeedStore: store,
+		RunHistory:     testRunHistory(t),
+		Settings:       store,
+		Sync:           syncManager,
+	})
 	svc.searchMu.Lock()
 	svc.searchState = state
 	svc.searchMu.Unlock()
@@ -120,12 +111,6 @@ func runSearchLoopToCompletion(t *testing.T, svc *Service, state *searchRunState
 	}
 }
 
-// Regression: one failed candidate must not mark a completed search run as
-// failed. Discord report: a cross-seed search across multiple indexers is
-// reported as failed when a single tracker/candidate search errors, even
-// though every other candidate was processed normally. Candidate failures are
-// already recorded per-item (TorrentsFailed + result entries); the run-level
-// status should only fail when the run itself aborts.
 func TestSearchRunLoop_OneFailedCandidateDoesNotFailWholeRun(t *testing.T) {
 	sourceHash := "223759985c562a644428312c8cd3585d04686847"
 	sourceHashNorm := strings.ToLower(sourceHash)
@@ -139,8 +124,6 @@ func TestSearchRunLoop_OneFailedCandidateDoesNotFailWholeRun(t *testing.T) {
 	sourceFiles := qbt.TorrentFiles{
 		{Name: "During - LMK (2024 WF)/01 - Durante - Track.flac", Size: 123},
 	}
-	// This candidate's files are missing from the sync manager, so its
-	// per-torrent search fails ("torrent files not found").
 	brokenTorrent := qbt.Torrent{
 		Hash:     "aaaa59985c562a644428312c8cd3585d04686847",
 		Name:     "Broken - Candidate (2024 WF)",
@@ -193,13 +176,13 @@ func TestSearchRunLoop_OneFailedCandidateDoesNotFailWholeRun(t *testing.T) {
 	errorMessage := state.run.ErrorMessage
 	processed := state.run.Processed
 	failed := state.run.TorrentsFailed
-	results := append([]models.CrossSeedSearchResult(nil), state.run.Results...)
 	svc.searchMu.Unlock()
+	results := searchResultsOf(state)
 
 	require.Equal(t, 2, processed, "both candidates should be processed")
 	require.Equal(t, 1, failed, "the broken candidate should be counted as failed")
 
-	var brokenResult *models.CrossSeedSearchResult
+	var brokenResult *runhistory.Result
 	for i := range results {
 		if strings.EqualFold(results[i].TorrentHash, brokenTorrent.Hash) {
 			brokenResult = &results[i]
@@ -207,7 +190,7 @@ func TestSearchRunLoop_OneFailedCandidateDoesNotFailWholeRun(t *testing.T) {
 		}
 	}
 	require.NotNil(t, brokenResult, "per-item failure should be recorded")
-	require.Equal(t, models.CrossSeedSearchResultStatusFailed, brokenResult.Status)
+	require.Equal(t, runresult.ClassFailed, brokenResult.Reason.Class())
 
 	errText := ""
 	if errorMessage != nil {
@@ -218,12 +201,7 @@ func TestSearchRunLoop_OneFailedCandidateDoesNotFailWholeRun(t *testing.T) {
 	require.Nil(t, errorMessage)
 }
 
-// Regression (PR #2156 review): a run where EVERY candidate fails must still
-// finalize as failed; only runs with at least one non-failed candidate count
-// as success.
 func TestSearchRunLoop_AllCandidatesFailedMarksRunFailed(t *testing.T) {
-	// Its files are missing from the sync manager, so the only candidate's
-	// per-torrent search fails.
 	brokenTorrent := qbt.Torrent{
 		Hash:     "aaaa59985c562a644428312c8cd3585d04686847",
 		Name:     "Broken - Candidate (2024 WF)",
@@ -253,12 +231,9 @@ func TestSearchRunLoop_AllCandidatesFailedMarksRunFailed(t *testing.T) {
 	require.Contains(t, *errorMessage, "all 1 searched candidates failed")
 }
 
-// The per-candidate write must not grow with the run: counters land on every
-// persist, the results blob only every searchResultsFlushEvery entries and on
-// finalize (#2572).
-func TestPersistSearchRun_FlushesResultsEveryN(t *testing.T) {
+func TestPersistSearchRun_WritesTheCountersOfEachCandidate(t *testing.T) {
 	ctx := t.Context()
-	db := testdb.NewMigratedSQLite(t, "search-run-flush")
+	db := testdb.NewMigratedSQLite(t, "search-run-progress")
 	store, err := models.NewCrossSeedStore(db, make([]byte, 32))
 	require.NoError(t, err)
 	instanceStore, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
@@ -272,39 +247,26 @@ func TestPersistSearchRun_FlushesResultsEveryN(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	svc := &Service{automationStore: store}
-	state := &searchRunState{run: run}
+	svc := testService(t, Parts{
+		CrossSeedStore: store,
+		RunHistory:     testRunHistory(t),
+		Settings:       store,
+	})
+	history := &collectedResults{}
+	state := &searchRunState{history: history, run: run}
 	svc.searchState = state
 
-	storedRun := func() *models.CrossSeedSearchRun {
-		stored, err := store.GetSearchRun(ctx, run.ID)
-		require.NoError(t, err)
-		return stored
-	}
-	skipped := models.CrossSeedSearchResult{TorrentHash: "hash", Status: models.CrossSeedSearchResultStatusSkipped, ProcessedAt: time.Now().UTC()}
-
-	for range searchResultsFlushEvery - 1 {
+	for range 3 {
 		state.run.Processed++
-		svc.appendSearchResult(state, skipped)
-		svc.persistSearchRun(state)
+		svc.appendSearchResult(t.Context(), state, candidateResult(&qbt.Torrent{Hash: "5f1c0e7a9b3d2468ace0135792468ace01357924", Name: "Show.S01E01.1080p.WEB-DL-GRP"}, runresult.NoMatch, "", time.Now().UTC()))
+		svc.persistSearchRun(t.Context(), state)
 	}
-	stored := storedRun()
-	require.Equal(t, searchResultsFlushEvery-1, stored.Processed, "counters persist on every candidate")
-	require.Empty(t, stored.Results, "results blob stays untouched below the flush threshold")
-
-	svc.appendSearchResult(state, skipped)
-	svc.persistSearchRun(state)
-	require.Len(t, storedRun().Results, searchResultsFlushEvery, "results blob flushed at the threshold")
-
-	svc.appendSearchResult(state, skipped)
-	svc.persistSearchRun(state)
-	require.Len(t, storedRun().Results, searchResultsFlushEvery, "next candidate goes back to a counters-only write")
-
-	svc.finalizeSearchRun(state, false)
-	require.Len(t, storedRun().Results, searchResultsFlushEvery+1, "finalize writes the full row")
+	stored, err := store.GetSearchRun(ctx, run.ID)
+	require.NoError(t, err)
+	require.Equal(t, 3, stored.Processed, "counters persist on every candidate")
+	require.Len(t, history.all(), 3, "each result goes to the run history")
 }
 
-// listFailingIndexerStore fails the indexer listing of the content filter.
 type listFailingIndexerStore struct {
 	failingEnabledIndexerStore
 }
@@ -313,9 +275,6 @@ func (s *listFailingIndexerStore) List(context.Context) ([]*models.TorznabIndexe
 	return nil, errors.New("prowlarr down")
 }
 
-// A failed indexer listing removes every Torznab indexer from the scope. qui
-// did not ask those indexers, so the Library Scan must not start their
-// cooldown.
 func TestProcessSearchCandidate_IndexerListingFailureStampsNoIndexer(t *testing.T) {
 	ctx, env := newSearchHistoryTestEnv(t, "crossseed-listing-failure-history", 2)
 	instanceStore, err := models.NewInstanceStore(env.db, []byte("01234567890123456789012345678901"))
@@ -331,20 +290,21 @@ func TestProcessSearchCandidate_IndexerListingFailureStampsNoIndexer(t *testing.
 		Size:     123,
 		Tracker:  "https://flacsfor.me/announce",
 	}
-	svc := &Service{
-		instanceStore:   instanceStore,
-		automationStore: env.store,
-		jackettService:  jackett.NewService(&listFailingIndexerStore{}),
-		syncManager: &hashFilteringSyncManager{
+	svc := testService(t, Parts{
+		Instances:      instanceStore,
+		CrossSeedStore: env.store,
+		RunHistory:     testRunHistory(t),
+		Settings:       env.store,
+		Torznab:        jackett.NewService(&listFailingIndexerStore{}),
+		Sync: &hashFilteringSyncManager{
 			torrents: []qbt.Torrent{torrent},
 			filesByHash: map[string]qbt.TorrentFiles{
 				torznabGazelleSourceHash: {{Name: "During - LMK (2024 WF)/01 - Track.flac", Size: 123}},
 			},
 		},
-		releaseCache:     NewReleaseCache(),
-		stringNormalizer: stringutils.NewDefaultNormalizer(),
-	}
+	})
 	state := &searchRunState{
+		history:                   &collectedResults{},
 		run:                       &models.CrossSeedSearchRun{},
 		opts:                      SearchRunOptions{InstanceID: env.instanceID},
 		resolvedTorznabIndexerIDs: env.indexerIDs,

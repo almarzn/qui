@@ -1,15 +1,19 @@
 // Copyright (c) 2025-2026, s0up and the autobrr contributors.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Package transfer keeps the records of Transfers and of the helper torrents
-// that qui adds for Transfers and Shares, and answers which torrents qui must
-// leave alone.
 package transfer
 
 import (
+	"encoding/json/v2"
+	"errors"
+	"slices"
+	"strings"
 	"time"
 
+	qbt "github.com/autobrr/go-qbittorrent"
+
 	"github.com/autobrr/qui/internal/fsops"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
 type Kind string
@@ -19,11 +23,9 @@ const (
 	KindExport   Kind = "export"
 )
 
-// State is the state of a Transfer or of an Export run.
 type State string
 
 const (
-	// StateWaiting: the Transfer waits for its turn.
 	StateWaiting   State = "waiting"
 	StateCopying   State = "copying"
 	StateChecking  State = "checking"
@@ -33,25 +35,15 @@ const (
 	StateCancelled State = "cancelled"
 )
 
-// Way is how a Transfer moves the files, such as SFTP or a Transfer torrent.
 type Way string
 
 const (
-	// WaySFTP: qui copies the bytes over SFTP, through qui, from or to a side
-	// on qui's own disk or between two SFTP sides.
-	WaySFTP Way = "sftp"
-	// WayLocal: both sides are on qui's own disk. qui copies the files, or
-	// links them when both are on one filesystem.
-	WayLocal Way = "local"
-	// WayNone: the target sees the files of the source, and no byte moves.
-	WayNone Way = "none"
-	// WayBitTorrent: the two qBittorrents pass the files by a Transfer
-	// torrent, and no byte goes through qui.
+	WaySFTP       Way = "sftp"
+	WayLocal      Way = "local"
+	WayNone       Way = "none"
 	WayBitTorrent Way = "bittorrent"
 )
 
-// ForcedWays maps the way that a user picks to Options.ForcedWay. With
-// "auto" or no value, qui picks the way.
 var ForcedWays = map[string]Way{"": "", "auto": "", "copy": WaySFTP, "bittorrent": WayBitTorrent}
 
 type StartedBy string
@@ -61,7 +53,6 @@ const (
 	StartedByUser StartedBy = "user"
 )
 
-// FlushState says whether the target confirms that written bytes are on disk.
 type FlushState string
 
 const (
@@ -77,17 +68,17 @@ const (
 	FailurePermanent FailureClass = "permanent"
 )
 
-// After is what happens to the torrents on the Transfer source after the
-// Transfer.
 type After string
 
 const (
 	AfterRemoveWithFiles After = "removeWithFiles"
 	AfterKeepFiles       After = "keepFiles"
 	AfterKeepSeeding     After = "keepSeeding"
+	AfterKeepStopped     After = "keepStopped"
 )
 
-// Record is one Transfer, or one Export to Instance run.
+var Afters = []After{AfterRemoveWithFiles, AfterKeepFiles, AfterKeepSeeding, AfterKeepStopped}
+
 type Record struct {
 	ID               int64
 	Kind             Kind
@@ -105,94 +96,210 @@ type Record struct {
 	Members          []Member
 	FlushState       FlushState
 	ReservedBytes    int64
-	// Size is the size of the torrent of the request at the start.
-	Size int64
-	// RetryAt is zero when no retry waits.
-	RetryAt       time.Time
-	FailureClass  FailureClass
-	FailureReason string
-	CreatedAt     time.Time
-	// FinishedAt is zero while the Transfer holds its torrents and folders.
-	FinishedAt time.Time
+	Size             int64
+	RetryAt          time.Time
+	FailureClass     FailureClass
+	FailureReason    string
+	CreatedAt        time.Time
+	FinishedAt       time.Time
 }
 
-// Options are the choices of the user for the whole Transfer.
 type Options struct {
-	After        After `json:"after"`
-	LeaveStopped bool  `json:"leaveStopped"`
-	// ForcedWay is empty when qui picks the way. WaySFTP forces a copy
-	// through qui, on qui's own disk or over SFTP, and WayBitTorrent a
-	// Transfer torrent between the clients.
-	ForcedWay Way `json:"forcedWay"`
-	// Paused and SkipChecking are the fields of Export to Instance.
-	Paused       bool  `json:"paused"`
-	SkipChecking *bool `json:"skipChecking"`
+	After          After    `json:"after"`
+	LeaveStopped   bool     `json:"leaveStopped"`
+	ForcedWay      Way      `json:"forcedWay"`
+	Paused         bool     `json:"paused"`
+	SkipChecking   *bool    `json:"skipChecking"`
+	Choices        *Choices `json:"choices,omitzero"`
+	LeftEntry      bool     `json:"leftEntry,omitzero"`
+	LeavesLinked   []string `json:"leavesLinked,omitzero"`
+	FolderOfOldest bool     `json:"folderOfOldest,omitzero"`
 }
 
-// Step is one step of a Transfer, recorded before qui takes it.
+type Choices struct {
+	Placement       PlacementRequest `json:"placement"`
+	LeaveCrossSeeds bool             `json:"leaveCrossSeeds,omitzero"`
+	Allowed         Allowed          `json:"allowed,omitzero"`
+}
+
+type Allowed struct {
+	set *infohash.Set
+}
+
+func Only(hashes ...infohash.Hash) Allowed { return Allowed{set: infohash.NewSet(hashes...)} }
+
+func (a Allowed) IsZero() bool { return a.set == nil }
+
+func (a Allowed) takes(hash infohash.Hash) bool { return a.set == nil || a.set.Has(hash) }
+
+func (a Allowed) MarshalJSON() ([]byte, error) {
+	return json.Marshal(a.set.Strings())
+}
+
+func (a *Allowed) UnmarshalJSON(data []byte) error {
+	var hashes []string
+	if err := json.Unmarshal(data, &hashes); err != nil {
+		return err
+	}
+	*a = Only(infohash.ParseAll(hashes)...)
+	return nil
+}
+
+func (c *Choices) allowedFor(picked infohash.Hash) Allowed {
+	switch {
+	case !c.LeaveCrossSeeds:
+		return Allowed{}
+	case c.Allowed.IsZero():
+		return Only(picked)
+	}
+	return c.Allowed
+}
+
+type PlacementRequest struct {
+	SavePath       Part
+	Category       Part
+	Tags           []string
+	TagsFromSource bool
+}
+
+type Part struct {
+	fromSource bool
+	value      string
+}
+
+func FromSource() Part { return Part{fromSource: true} }
+
+func Given(value string) Part { return Part{value: value} }
+
+var (
+	ErrCategoryTwice = errors.New("categoryFromSource and category cannot both be set")
+	ErrSavePathTwice = errors.New("savePathFromSource and savePath cannot both be set")
+)
+
+func ParseCategory(category string, fromSource bool) (Part, error) {
+	return parsePart(category, fromSource, ErrCategoryTwice)
+}
+
+func ParseSavePath(savePath string, fromSource bool) (Part, error) {
+	return parsePart(savePath, fromSource, ErrSavePathTwice)
+}
+
+func parsePart(value string, fromSource bool, twice error) (Part, error) {
+	switch {
+	case fromSource && value != "":
+		return Part{}, twice
+	case fromSource:
+		return FromSource(), nil
+	}
+	return Given(value), nil
+}
+
+func (p Part) IsFromSource() bool { return p.fromSource }
+
+func (p Part) Value() string { return p.value }
+
+func (p Part) on(source string) string {
+	if p.fromSource {
+		return source
+	}
+	return p.value
+}
+
+func leavesFolder(category string) bool {
+	return slices.ContainsFunc(strings.FieldsFunc(category, func(r rune) bool { return r == '/' || r == '\\' }), func(part string) bool {
+		return strings.Trim(part, ". ") == ""
+	})
+}
+
+type requestJSON struct {
+	SavePath           string   `json:"savePath,omitempty"`
+	SavePathFromSource bool     `json:"savePathFromSource,omitzero"`
+	Category           string   `json:"category,omitempty"`
+	CategoryFromSource bool     `json:"categoryFromSource,omitzero"`
+	Tags               []string `json:"tags,omitempty"`
+	TagsFromSource     bool     `json:"tagsFromSource,omitzero"`
+}
+
+func (p PlacementRequest) MarshalJSON() ([]byte, error) {
+	return json.Marshal(requestJSON{SavePath: p.SavePath.value, SavePathFromSource: p.SavePath.fromSource, Category: p.Category.value,
+		CategoryFromSource: p.Category.fromSource, Tags: p.Tags, TagsFromSource: p.TagsFromSource})
+}
+
+func (p *PlacementRequest) UnmarshalJSON(data []byte) error {
+	var stored requestJSON
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return err
+	}
+	savePath, err := ParseSavePath(stored.SavePath, stored.SavePathFromSource)
+	if err != nil {
+		return err
+	}
+	category, err := ParseCategory(stored.Category, stored.CategoryFromSource)
+	if err != nil {
+		return err
+	}
+	*p = PlacementRequest{SavePath: savePath, Category: category, Tags: stored.Tags, TagsFromSource: stored.TagsFromSource}
+	return nil
+}
+
+func (p PlacementRequest) categoryAndTagsOf(torrent *qbt.Torrent) (category string, tags []string) {
+	category = p.Category.on(torrent.Category)
+	if !p.TagsFromSource {
+		return category, p.Tags
+	}
+	for tag := range strings.SplitSeq(torrent.Tags, ",") {
+		if tag = strings.TrimSpace(tag); tag != "" && !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
+		}
+	}
+	for _, tag := range p.Tags {
+		if !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
+		}
+	}
+	return category, tags
+}
+
 type Step struct {
 	Name   string    `json:"name"`
 	At     time.Time `json:"at"`
 	Detail string    `json:"detail"`
 }
 
-// LogLine is one line of the log that the Details panel shows.
 type LogLine struct {
 	At      time.Time `json:"at"`
 	Message string    `json:"message"`
-	// Hint is set on a line that gives advice that the page can show next to
-	// the Transfer.
-	Hint *Hint `json:"hint,omitzero"`
+	Hint    *Hint     `json:"hint,omitzero"`
 }
 
-// HintKind names the advice of a Hint.
 type HintKind string
 
-// HintTCPAndUTP: the client uses qBittorrent's default "TCP and μTP". In
-// qui's tests, "TCP only" passed a Transfer torrent about three times
-// faster. qui never changes the setting.
 const HintTCPAndUTP HintKind = "tcpAndUtp"
 
-// Hint is advice about one instance of a Transfer.
 type Hint struct {
 	Kind       HintKind `json:"kind"`
 	InstanceID int      `json:"instanceId"`
 }
 
-// Member is one torrent of a Transfer, by its infohash on the Transfer source.
 type Member struct {
-	Hash           string
-	Name           string
-	SourceSavePath string
-	// TargetInstanceID is the Transfer target, or the Cross-seed instance of
-	// the target.
+	Hash             infohash.Hash
+	Name             string
+	SourceSavePath   string
 	TargetInstanceID int
 	Placement        Placement
-	// ProvenPieces has one bit for each Proven piece, piece 0 in the high bit
-	// of the first byte. It is the only resume record.
-	ProvenPieces []byte
+	ProvenPieces     []byte
 }
 
-// Placement is where a member lands on its target instance.
 type Placement struct {
-	SavePath      string
-	Category      string
-	Tags          []string
-	ContentLayout string
-	// SavePathOfTarget is true when the request named no save path, so that
-	// SavePath is the folder that the target has for the category. Start
-	// sets it, and a Retry then names no save path either.
+	SavePath         string
+	Category         string
+	Tags             []string
+	ContentLayout    string
 	SavePathOfTarget bool
-	// AutoTMM is true when the target manages the save path of the member:
-	// the request named no save path, and Automatic Torrent Management is
-	// the default mode of the target. Start sets it.
-	AutoTMM bool
-	// Endpoint is where qui reached the Cross-seed instance at the start, for
-	// a member that lands there, and zero for a member on the target.
-	Endpoint fsops.Endpoint
+	AutoTMM          bool
+	Endpoint         fsops.Endpoint
 }
 
-// OwnerKind names the table of the owner of a helper torrent.
 type OwnerKind string
 
 const (
@@ -200,22 +307,16 @@ const (
 	OwnerShare    OwnerKind = "share"
 )
 
-// The tags that qui gives a helper torrent when it adds it. qBittorrent's
-// own "run on add" and "run on finished" programs see helper torrents, and
-// a script skips one by its tag. qui itself trusts only the registry.
 const (
 	TransferHelperTag = "qui-transfer"
 	ShareHelperTag    = "qui-share"
 )
 
-// Helper is a helper torrent: a Transfer torrent or a Share torrent.
 type Helper struct {
 	InstanceID int
-	Hash       string
-	// Random is the stored random value that the helper builder put in the
-	// info dictionary.
-	Random    []byte
-	Owner     OwnerKind
-	OwnerID   int64
-	CreatedAt time.Time
+	Hash       infohash.Hash
+	Random     []byte
+	Owner      OwnerKind
+	OwnerID    int64
+	CreatedAt  time.Time
 }

@@ -12,28 +12,29 @@ import { toast } from "sonner"
 import { AutodiscoveryDialog } from "@/components/indexers/AutodiscoveryDialog"
 import { IndexerActivityPanel } from "@/components/indexers/IndexerActivityPanel"
 import { IndexerDialog, type IndexerSaveRequest } from "@/components/indexers/IndexerDialog"
+import { INDEXERS_KEY } from "@/components/indexers/indexer-queries"
 import { IndexerToolbar } from "@/components/indexers/IndexerToolbar"
-import { activeFilterCount, DEFAULT_SORT, NO_FILTERS, viewIndexers } from "@/components/indexers/indexer-view"
+import { activeFilterCount, clearFilters, countIndexers, DEFAULT_SORT, useIndexerFilters, viewIndexers } from "@/components/indexers/indexer-view"
 import { SearchHistoryPanel } from "@/components/indexers/SearchHistoryPanel"
 import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
 import { ResourceList, type ResourceRow } from "@/components/kit/ResourceList"
 import { Section } from "@/components/kit/Section"
 import { usePendingIds } from "@/components/kit/use-pending-ids"
+import { useRowToggle } from "@/components/kit/use-row-toggle"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { TruncatedText } from "@/components/ui/truncated-text"
 import { api } from "@/lib/api"
+import { formatRelativeTime } from "@/lib/dateTimeUtils"
+import { patchCache } from "@/lib/optimistic"
 import type { TorznabIndexer } from "@/types"
 
-// Shared with the cross-seed pages, so a change here also reaches them.
-const INDEXERS_KEY = ["torznab", "indexers"]
 const TOGGLE_KEY = ["torznab-indexers", "toggle"]
 const TEST_KEY = ["torznab-indexers", "test"]
 const SYNC_KEY = ["torznab-indexers", "sync"]
 
 const errorMessage = (error: unknown, fallback: string) => error instanceof Error && error.message ? error.message : fallback
 
-/** The Indexers tab: the Torznab indexers, the scheduler activity, and the search history. */
 export function IndexersPage() {
   const indexersQuery = useQuery({
     queryKey: INDEXERS_KEY,
@@ -54,11 +55,10 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
   const { t } = useTranslation("settings")
   const queryClient = useQueryClient()
   const indexers = query.data ?? []
-  const [filters, setFilters] = useState(NO_FILTERS)
+  const filters = useIndexerFilters()
   const [sort, setSort] = useState(DEFAULT_SORT)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editing, setEditing] = useState<TorznabIndexer | null>(null)
-  // A new key on each open gives the form fresh state.
   const [editorSession, setEditorSession] = useState(0)
   const [discoverOpen, setDiscoverOpen] = useState(false)
   const [deleteAllOpen, setDeleteAllOpen] = useState(false)
@@ -71,7 +71,10 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
 
   const saveMutation = useMutation({
     mutationFn: ({ id, data }: IndexerSaveRequest) => id === null ? api.createTorznabIndexer(data) : api.updateTorznabIndexer(id, data),
-    onSuccess: ({ warnings }, { id }) => {
+    onSuccess: ({ warnings, ...saved }, { id }) => {
+      queryClient.setQueryData<TorznabIndexer[]>(INDEXERS_KEY, (old) => old && (id === null
+        ? [...old.filter((indexer) => indexer.id !== saved.id), saved]
+        : old.map((indexer) => indexer.id === saved.id ? saved : indexer)))
       if (warnings?.length) {
         toast.warning(t(id === null ? "indexers.dialog.toast.createdWithWarnings" : "indexers.dialog.toast.updatedWithWarnings", { warnings: warnings.join(", ") }))
       } else {
@@ -82,24 +85,17 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
     },
   })
 
-  // The switch of an indexer takes no input while its save runs, so two saves of one indexer never overlap.
-  const toggleMutation = useMutation({
+  const toggle = useRowToggle({
+    listKey: INDEXERS_KEY,
     mutationKey: TOGGLE_KEY,
-    mutationFn: ({ id, enabled }: { id: number; enabled: boolean }) => api.updateTorznabIndexer(id, { enabled }),
-    onMutate: async ({ id, enabled }) => {
-      await queryClient.cancelQueries({ queryKey: INDEXERS_KEY })
-      patchInCache(id, (indexer) => ({ ...indexer, enabled }))
-    },
+    checked: (indexer: TorznabIndexer) => indexer.enabled,
+    patch: (indexer, enabled) => ({ ...indexer, enabled }),
+    mutationFn: (indexer, enabled) => api.updateTorznabIndexer(indexer.id, { enabled }),
+    failedText: t("indexers.dialog.toast.failedEdit"),
     onSuccess: ({ warnings }) => {
       if (warnings?.length) toast.warning(t("indexers.dialog.toast.updatedWithWarnings", { warnings: warnings.join(", ") }))
     },
-    onError: (error, { id, enabled }) => {
-      patchInCache(id, (indexer) => ({ ...indexer, enabled: !enabled }))
-      toast.error(errorMessage(error, t("indexers.dialog.toast.failedEdit")))
-    },
-    onSettled: invalidate,
   })
-  const toggling = usePendingIds(TOGGLE_KEY)
 
   const setTestResult = (id: number, status: "ok" | "error", error?: string) =>
     patchInCache(id, (indexer) => ({ ...indexer, last_test_status: status, last_test_error: error, last_test_at: new Date().toISOString() }))
@@ -124,8 +120,14 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
       return
     }
     const toastId = toast.loading(t("indexers.toast.testing", { count: shown.length }))
+    let done = 0
+    const settle = (name: string, ok: boolean) => {
+      done++
+      toast.loading(t("indexers.toast.testingProgress", { done, count: shown.length }), { id: toastId })
+      return { name, ok }
+    }
     const results = await Promise.all(shown.map((indexer) =>
-      testMutation.mutateAsync(indexer.id).then(() => ({ name: indexer.name, ok: true }), () => ({ name: indexer.name, ok: false }))
+      testMutation.mutateAsync(indexer.id).then(() => settle(indexer.name, true), () => settle(indexer.name, false))
     ))
     const failed = results.filter((result) => !result.ok).map((result) => result.name)
     if (failed.length === 0) {
@@ -140,7 +142,6 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
     mutationKey: SYNC_KEY,
     mutationFn: (id: number) => api.syncTorznabCaps(id),
     onSuccess: ({ id, capabilities, categories }) => {
-      // The answer carries the whole row, and a switch save can land after the server read it.
       patchInCache(id, (indexer) => ({ ...indexer, capabilities, categories }))
       toast.success(t("indexers.toast.capsSynced"))
     },
@@ -150,17 +151,21 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
 
   const deleteMutation = useMutation({
     mutationFn: (id: number) => api.deleteTorznabIndexer(id),
-    onSuccess: () => {
-      void invalidate()
-      toast.success(t("indexers.toast.deletedSuccess"))
+    onMutate: (id) => patchCache<TorznabIndexer[]>(queryClient, INDEXERS_KEY, (old) => old.filter((indexer) => indexer.id !== id)),
+    onError: (error, _id, rollback) => {
+      rollback?.()
+      toast.error(errorMessage(error, t("indexers.toast.deleteFailed")))
     },
-    onError: () => toast.error(t("indexers.toast.deleteFailed")),
+    onSettled: invalidate,
   })
 
   const deleteAll = async () => {
     const all = indexers
     const results = await Promise.all(all.map((indexer) => api.deleteTorznabIndexer(indexer.id).then(() => true, () => false)))
     const failed = all.filter((_indexer, index) => !results[index]).map((indexer) => indexer.name)
+    const deleted = new Set(all.filter((_indexer, index) => results[index]).map((indexer) => indexer.id))
+    await queryClient.cancelQueries({ queryKey: INDEXERS_KEY })
+    queryClient.setQueryData<TorznabIndexer[]>(INDEXERS_KEY, (old) => old?.filter((indexer) => !deleted.has(indexer.id)))
     if (failed.length === 0) {
       toast.success(t("indexers.toast.deleteAllSuccess", { count: all.length }))
     } else {
@@ -178,8 +183,9 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
 
   const status = (indexer: TorznabIndexer): ResourceRow["status"] => {
     if (testing.has(indexer.id)) return { tone: "off", label: t("indexers.list.testing") }
-    if (indexer.last_test_status === "ok") return { tone: "ok", label: t("indexers.table.working") }
-    if (indexer.last_test_status === "error") return { tone: "error", label: t("indexers.table.failed") }
+    const tested = (label: string) => indexer.last_test_at ? t("indexers.list.testedAgo", { status: label, age: formatRelativeTime(indexer.last_test_at) }) : label
+    if (indexer.last_test_status === "ok") return { tone: "ok", label: tested(t("indexers.table.working")) }
+    if (indexer.last_test_status === "error") return { tone: "error", label: tested(t("indexers.table.failed")) }
     return { tone: "off", label: t("indexers.table.untested") }
   }
 
@@ -222,9 +228,10 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
           <IndexerToolbar
             summary={summary}
             filters={filters}
-            onFiltersChange={setFilters}
+            counts={countIndexers(indexers, filters)}
             sort={sort}
             onSortChange={setSort}
+            testLabel={filtered ? t("indexers.table.testShown", { count: shown.length }) : t("indexers.table.testAllCount", { count: indexers.length })}
             onTestAll={() => void testAll()}
             testing={testing.size > 0}
             onDeleteAll={() => setDeleteAllOpen(true)}
@@ -245,11 +252,7 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
                 ? t("indexers.list.capabilities", { count: indexer.capabilities.length })
                 : t("indexers.table.noCapabilities"),
             ],
-            enabled: {
-              checked: indexer.enabled,
-              onCheckedChange: (enabled) => toggleMutation.mutate({ id: indexer.id, enabled }),
-              disabled: toggling.has(indexer.id),
-            },
+            enabled: toggle.enabled(indexer),
             onOpen: () => openEditor(indexer),
             actions: [
               { label: t("indexers.table.tooltipTest"), icon: TestTube, pending: testing.has(indexer.id), onSelect: () => void test(indexer) },
@@ -258,7 +261,7 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
                 label: t("indexers.table.tooltipDelete"),
                 icon: Trash2,
                 destructive: true,
-                onSelect: () => deleteMutation.mutateAsync(indexer.id),
+                onSelect: () => deleteMutation.mutate(indexer.id),
                 confirm: {
                   title: t("indexers.deleteIndexer"),
                   description: t("indexers.deleteIndexerDescription", { name: indexer.name }),
@@ -274,8 +277,12 @@ function IndexersSection({ query }: { query: UseQueryResult<TorznabIndexer[]> })
             ? { title: t("indexers.table.noMatch") }
             : { title: t("indexers.list.emptyTitle"), description: t("indexers.list.emptyDescription"), onAdd: () => setDiscoverOpen(true) }}
         />
+        {filtered && shown.length === 0 && (
+          <Button variant="outline" size="sm" disabled={!filters.status.settled} onClick={() => clearFilters(filters)}>
+            {t("indexers.table.clearFilters")}
+          </Button>
+        )}
       </Section>
-      {/* Outside the section, so a failed refetch of the list never takes an open form away. */}
       <IndexerDialog
         key={editorSession}
         open={editorOpen}

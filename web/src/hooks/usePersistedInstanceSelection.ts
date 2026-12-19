@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { useClientSetting } from "@/lib/client-settings"
+import { readClientSetting, useClientSetting } from "@/lib/client-settings"
 
 const parseInstanceId = (raw: string): number | undefined => {
   const parsed = JSON.parse(raw)
@@ -11,22 +11,25 @@ const parseInstanceId = (raw: string): number | undefined => {
   return parsed
 }
 
-// "" is the cleared sentinel; settings never remove their key.
 const serializeInstanceId = (value: number | undefined): string =>
   typeof value === "number" ? JSON.stringify(value) : ""
 
-export function usePersistedInstanceSelection(storageNamespace: string) {
-  return useClientSetting<number | undefined>(`qui-selected-instance-${storageNamespace}`, {
-    defaultValue: undefined,
-    parse: parseInstanceId,
-    serialize: serializeInstanceId,
-  })
+const instanceSelectionKey = (storageNamespace: string) => `qui-selected-instance-${storageNamespace}`
+
+const INSTANCE_SELECTION: { defaultValue: number | undefined; parse: (raw: string) => number | undefined; serialize: (value: number | undefined) => string } = {
+  defaultValue: undefined,
+  parse: parseInstanceId,
+  serialize: serializeInstanceId,
 }
 
-/**
- * The selection an instance picker should hold given the current instance
- * list. Keeps the saved selection while the list is still loading (undefined).
- */
+export function usePersistedInstanceSelection(storageNamespace: string) {
+  return useClientSetting<number | undefined>(instanceSelectionKey(storageNamespace), INSTANCE_SELECTION)
+}
+
+export function readPersistedInstanceSelection(storageNamespace: string): number | undefined {
+  return readClientSetting<number | undefined>(instanceSelectionKey(storageNamespace), INSTANCE_SELECTION)
+}
+
 export function resolveInstanceSelection(
   instances: Array<{ id: number; connected: boolean }> | undefined,
   selected: number | undefined

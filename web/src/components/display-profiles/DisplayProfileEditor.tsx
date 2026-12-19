@@ -8,14 +8,26 @@ import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from "rea
 import { flushSync } from "react-dom"
 import { useTranslation } from "react-i18next"
 
-import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
+import { toastWithUndo } from "@/components/kit/toast-with-undo"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { TruncatedText } from "@/components/ui/truncated-text"
 import { VIEW_MODE_SETTINGS } from "@/hooks/usePersistedCompactViewState"
 import { useInstances } from "@/hooks/useInstances"
-import { FILTER_SIDEBAR_COLLAPSED_KEY, parseJsonBoolean, useDisplayProfileSetting } from "@/lib/client-settings"
+import {
+  FILTER_SIDEBAR_COLLAPSED_KEY,
+  FILTER_SIDEBAR_RAIL_KEY,
+  FILTER_SIDEBAR_WIDTH_KEY,
+  parseJsonBoolean,
+  useDisplayProfileSetting
+} from "@/lib/client-settings"
 import { DISPLAY_PROFILE_NAME_MAX_LENGTH, type DisplayProfile } from "@/lib/display-profiles"
+import {
+  defaultFilterSidebarWidth,
+  parseFilterSidebarWidth,
+  resolveFilterSidebarMode,
+  type FilterSidebarMode
+} from "@/lib/filter-sidebar"
 import { cn } from "@/lib/utils"
 
 import { findDisplayProfileIcon } from "./display-profile-icons"
@@ -34,31 +46,53 @@ const DENSITY_LABEL_KEYS = {
   stacked: "displayProfiles.settings.densities.stacked",
 } as const satisfies Record<DisplayProfileDensity, string>
 
-/** The row density and the filter sidebar of the desktop torrent table in one profile. */
-function useTableView(profileId: string): { density: DisplayProfileDensity; filterSidebarOpen: boolean } {
+const FILTER_SIDEBAR_LABEL_KEYS = {
+  full: "displayProfiles.settings.filterSidebarFull",
+  compact: "displayProfiles.settings.filterSidebarCompact",
+  rail: "displayProfiles.settings.filterSidebarRail",
+  hidden: "displayProfiles.settings.filterSidebarHidden",
+} as const satisfies Record<FilterSidebarMode, string>
+
+function useTableView(profileId: string): { density: DisplayProfileDensity; filterSidebarMode: FilterSidebarMode } {
   const desktop = VIEW_MODE_SETTINGS.desktop
   const viewMode = useDisplayProfileSetting(profileId, desktop.storageKey, { defaultValue: desktop.defaultMode, parse: desktop.parse })
   const collapsed = useDisplayProfileSetting(profileId, FILTER_SIDEBAR_COLLAPSED_KEY, { defaultValue: false, parse: parseJsonBoolean })
-  return { density: DENSITY_OF_VIEW_MODE[viewMode] ?? "table", filterSidebarOpen: !collapsed }
+  const rail = useDisplayProfileSetting(profileId, FILTER_SIDEBAR_RAIL_KEY, { defaultValue: false, parse: parseJsonBoolean })
+  const width = useDisplayProfileSetting(profileId, FILTER_SIDEBAR_WIDTH_KEY, { defaultValue: null, parse: parseFilterSidebarWidth })
+  return {
+    density: DENSITY_OF_VIEW_MODE[viewMode] ?? "table",
+    filterSidebarMode: resolveFilterSidebarMode({
+      collapsed,
+      rail,
+      width,
+      defaultWidth: defaultFilterSidebarWidth(viewMode),
+    }),
+  }
 }
 
 interface DisplayProfileEditorProps {
   profile: DisplayProfile
 }
 
-/** One profile in Settings, in the style of the "In use" block of Themes. */
 export function DisplayProfileEditor({ profile }: DisplayProfileEditorProps) {
   const { t } = useTranslation("torrents")
   const { profiles, active, settled, pick, setIcon, setColor, delete: deleteProfile } = useNamedDisplayProfiles()
-  const [confirmDelete, setConfirmDelete] = useState(false)
   const { instances } = useInstances()
   const view = useTableView(profile.id)
   const titleId = useId()
   const isActive = profile.id === active.id
   const iconLabelKey = findDisplayProfileIcon(profile.icon)?.labelKey
+  const remove = () => {
+    const restore = deleteProfile(profile.id)
+    toastWithUndo(
+      t("displayProfiles.settings.deleted", { name: profile.name }),
+      restore,
+      t("displayProfiles.settings.deleteDescription", { defaultName: profiles[0].name })
+    )
+  }
   const lookLine = t("displayProfiles.settings.look", {
     density: t(DENSITY_LABEL_KEYS[view.density]),
-    filterSidebar: view.filterSidebarOpen ? t("displayProfiles.settings.filterSidebarOpen") : t("displayProfiles.settings.filterSidebarClosed"),
+    filterSidebar: t(FILTER_SIDEBAR_LABEL_KEYS[view.filterSidebarMode]),
   })
 
   return (
@@ -77,7 +111,7 @@ export function DisplayProfileEditor({ profile }: DisplayProfileEditorProps) {
                 type="button"
                 disabled={!settled}
                 aria-label={t("displayProfiles.iconPicker.trigger", { icon: iconLabelKey ? t(iconLabelKey) : t("displayProfiles.iconPicker.letter") })}
-                className="shrink-0 rounded-lg outline-none ring-1 ring-border hover:ring-foreground/40 focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50"
+                className="shrink-0 rounded-lg outline-none ring-1 ring-border hover:ring-foreground/40 focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50"
               >
                 <DisplayProfileTile profile={profile} size="lg" />
               </button>
@@ -85,7 +119,6 @@ export function DisplayProfileEditor({ profile }: DisplayProfileEditorProps) {
             <NameField profile={profile} titleId={titleId} lookLine={lookLine} />
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {/* Both labels take the same place, so the button keeps its width when the pick changes. */}
             <Button
               size="sm"
               variant="outline"
@@ -104,7 +137,7 @@ export function DisplayProfileEditor({ profile }: DisplayProfileEditorProps) {
               </span>
             </Button>
             {!profile.isDefault && (
-              <Button size="sm" variant="ghost" className="text-muted-foreground hover:text-destructive" disabled={!settled} onClick={() => setConfirmDelete(true)}>
+              <Button size="sm" variant="ghost" className="text-muted-foreground hover:text-destructive" disabled={!settled} onClick={remove}>
                 {t("displayProfiles.settings.delete")}
               </Button>
             )}
@@ -115,14 +148,6 @@ export function DisplayProfileEditor({ profile }: DisplayProfileEditorProps) {
         <div className="px-4 py-3"><SameColumnsSwitch profileId={profile.id} instances={instances ?? []} /></div>
         <div className="px-4 py-3"><OwnSortAndFiltersSetting profile={profile} /></div>
       </div>
-      <ConfirmDialog
-        open={confirmDelete}
-        onOpenChange={setConfirmDelete}
-        title={t("displayProfiles.settings.deleteTitle", { name: profile.name })}
-        description={t("displayProfiles.settings.deleteDescription", { defaultName: profiles[0].name })}
-        confirmLabel={t("displayProfiles.settings.deleteConfirm")}
-        onConfirm={() => deleteProfile(profile.id)}
-      />
     </section>
   )
 }
@@ -133,7 +158,6 @@ interface NameFieldProps {
   lookLine: string
 }
 
-/** The name of the profile with inline rename, and below it the look line, or the count and the errors while it renames. */
 function NameField({ profile, titleId, lookLine }: NameFieldProps) {
   const { t } = useTranslation("torrents")
   const { settled, rename } = useNamedDisplayProfiles()
@@ -147,7 +171,6 @@ function NameField({ profile, titleId, lookLine }: NameFieldProps) {
   const shownError = renaming ? check.shownError : null
 
   const finish = () => {
-    // The pencil comes back in place of the field, so focus can go back to it.
     flushSync(() => {
       setDraft(null)
       setSubmitted(false)
@@ -159,7 +182,6 @@ function NameField({ profile, titleId, lookLine }: NameFieldProps) {
     event.preventDefault()
     setSubmitted(true)
     if (draft === null || check.error) return
-    // An unchanged name stays unsaved, so Default keeps following the language of the app.
     if (draft.trim() !== profile.name) rename(profile.id, draft)
     finish()
   }

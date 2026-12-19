@@ -2,7 +2,6 @@
   "title": "Estadístiques",
   "recordingSince": "Enregistrant des del {{date}}",
   "notRecording": "qui encara no ha enregistrat cap transferència.",
-  "partial": "Període parcial",
   "periods": {
     "24h": "24 hores",
     "7d": "7 dies",
@@ -21,7 +20,6 @@
   "instances": {
     "all": "Totes les instàncies",
     "count_one": "{{count}} instància",
-    "count_many": "{{count}} instàncies",
     "count_other": "{{count}} instàncies",
     "removed": "eliminada"
   },
@@ -49,10 +47,8 @@
     "upload": "Pujada",
     "download": "Baixada",
     "other": "Altres",
-    "otherCount": "Altres ({{groups}})",
     "total": "Total",
     "gap": "Inclou un buit d’enregistrament de {{duration}}",
-    "gapLabel": "buit {{duration}}",
     "foldedDay": "(dia sencer, UTC)",
     "weekOf": "Setmana del {{date}}",
     "empty": "No hi ha transferència en aquest període."
@@ -72,10 +68,6 @@
     "weekendsDetail": "de la pujada es va moure un dissabte o un diumenge",
     "months": "Pujada per mes, per tracker"
   },
-  "groups": {
-    "public": "Públic",
-    "noTracker": "Sense tracker"
-  },
   "errors": {
     "load": "No s’han pogut carregar les estadístiques: {{message}}"
   },
@@ -91,7 +83,7 @@
     "title": "Torrents suprimits",
     "description": "Qui va suprimir cada torrent i els valors finals que tenia. La supressió més recent és la primera.",
     "filters": {
-      "all": "Tots",
+      "label": "Suprimit per",
       "automation": "Automatitzacions",
       "user": "Tu",
       "other": "Altres"

@@ -4,33 +4,26 @@
 package crossseed
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/autobrr/qui/internal/services/jackett"
 	"github.com/autobrr/qui/pkg/redact"
 )
 
-// Statuses for SearchIndexerOutcome.Status.
 const (
-	// searchIndexerStatusSearched means the indexer answered every pass of the search.
-	searchIndexerStatusSearched = "searched"
-	// searchIndexerStatusNotCovered means the indexer missed at least one pass
-	// (rate limited or a retry pass failed) and stays eligible for the next run.
+	searchIndexerStatusSearched   = "searched"
 	searchIndexerStatusNotCovered = "not_covered"
-	// searchIndexerStatusError means the indexer reported an error during a search pass.
-	searchIndexerStatusError = "error"
-	// searchIndexerStatusExcluded means content filtering excluded the indexer.
-	searchIndexerStatusExcluded = "excluded"
+	searchIndexerStatusError      = "error"
+	searchIndexerStatusExcluded   = "excluded"
 )
 
-// maxTraceRejectedPerReason caps the rejected-candidate detail per reason;
-// RejectionCounts still reports the full totals.
 const maxTraceRejectedPerReason = 5
 
-// SearchRejectedCandidate is one Torznab result the search classifier rejected.
 type SearchRejectedCandidate struct {
 	Indexer   string `json:"indexer"`
 	IndexerID int    `json:"indexerId"`
@@ -39,19 +32,14 @@ type SearchRejectedCandidate struct {
 	Reason    string `json:"reason"`
 }
 
-// SearchIndexerOutcome reports how one indexer fared during the Torznab passes.
 type SearchIndexerOutcome struct {
-	IndexerID int    `json:"indexerId"`
-	Status    string `json:"status"`
-	Detail    string `json:"detail,omitempty"`
-	// Candidates is the number of raw results this indexer contributed before filtering.
-	Candidates int `json:"candidates"`
+	IndexerID  int                  `json:"indexerId"`
+	Status     string               `json:"status"`
+	Detail     string               `json:"detail,omitempty"`
+	Wait       *jackett.IndexerWait `json:"wait,omitempty"`
+	Candidates int                  `json:"candidates"`
 }
 
-// SearchDecisionTrace explains why a search accepted or rejected candidates.
-// It travels with the response for the manual search dialog and is never persisted.
-// Every count covers the Torznab passes only. Gazelle results reach the response
-// without passing through this funnel.
 type SearchDecisionTrace struct {
 	SourceSize          int64                     `json:"sourceSize"`
 	TolerancePercent    float64                   `json:"tolerancePercent"`
@@ -66,9 +54,6 @@ type SearchDecisionTrace struct {
 	Indexers            []SearchIndexerOutcome    `json:"indexers,omitempty"`
 }
 
-// searchTraceRejections samples rejected candidates for the trace. Counts live
-// in the caller's releaseFilterReasons map (plus the size-filter counter);
-// runningCount is that count after the current rejection.
 type searchTraceRejections struct {
 	candidates []SearchRejectedCandidate
 }
@@ -86,14 +71,16 @@ func (r *searchTraceRejections) add(res jackett.SearchResult, reason string, run
 	})
 }
 
-// searchIndexerErrors captures per-indexer failures from the jackett
-// per-indexer completion callback, which fires from scheduler goroutines.
-type searchIndexerErrors struct {
-	mu   sync.Mutex
-	errs map[int]string
+type searchIndexerError struct {
+	detail string
+	wait   *jackett.IndexerWait
 }
 
-// record keeps the first error per indexer, redacted for API exposure.
+type searchIndexerErrors struct {
+	mu   sync.Mutex
+	errs map[int]searchIndexerError
+}
+
 func (e *searchIndexerErrors) record(_ uint64, indexerID int, err error) {
 	if err == nil || indexerID <= 0 {
 		return
@@ -101,22 +88,20 @@ func (e *searchIndexerErrors) record(_ uint64, indexerID int, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.errs == nil {
-		e.errs = make(map[int]string)
+		e.errs = make(map[int]searchIndexerError)
 	}
 	if _, ok := e.errs[indexerID]; !ok {
-		e.errs[indexerID] = redact.String(err.Error())
+		e.errs[indexerID] = searchIndexerError{detail: redact.String(err.Error()), wait: jackett.WaitOf(err)}
 	}
 }
 
-func (e *searchIndexerErrors) snapshot() map[int]string {
+func (e *searchIndexerErrors) snapshot() map[int]searchIndexerError {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return maps.Clone(e.errs)
 }
 
-// buildSearchIndexerOutcomes derives one outcome row per indexer involved in
-// the search: the requested set plus content-excluded indexers.
-func buildSearchIndexerOutcomes(requested, covered []int, errs map[int]string, excluded map[int]string, candidates map[int]int) []SearchIndexerOutcome {
+func buildSearchIndexerOutcomes(requested, covered []int, errs map[int]searchIndexerError, excluded map[int]string, candidates map[int]int) []SearchIndexerOutcome {
 	if len(requested) == 0 && len(excluded) == 0 {
 		return nil
 	}
@@ -130,9 +115,10 @@ func buildSearchIndexerOutcomes(requested, covered []int, errs map[int]string, e
 		case excluded[id] != "":
 			out.Status = searchIndexerStatusExcluded
 			out.Detail = excluded[id]
-		case errs[id] != "":
+		case errs[id].detail != "":
 			out.Status = searchIndexerStatusError
-			out.Detail = errs[id]
+			out.Detail = errs[id].detail
+			out.Wait = errs[id].wait
 		case slices.Contains(covered, id):
 			out.Status = searchIndexerStatusSearched
 		default:
@@ -154,4 +140,63 @@ func buildSearchIndexerOutcomes(requested, covered []int, errs map[int]string, e
 
 	sort.Slice(outcomes, func(i, j int) bool { return outcomes[i].IndexerID < outcomes[j].IndexerID })
 	return outcomes
+}
+
+func (scope searchScope) noSiteDetail() string {
+	if scope.skipReason == noGazelleKeySkipReason {
+		return scope.skipReason
+	}
+	var reasons []string
+	if scope.skipReason != noEligibleIndexersSkipReason {
+		reasons = append(reasons, scope.skipReason)
+	}
+	for _, lookup := range scope.gazelle {
+		if lookup.Status != GazelleNotAsked || lookup.Reason == GazelleReasonNotSelected && !scope.facts.gazelleOnly {
+			continue
+		}
+		reason := gazelleReasonText(lookup)
+		if lookup.Reason == GazelleReasonSourceSite {
+			reason = "source site"
+		}
+		reasons = append(reasons, lookup.ShortName+" ("+reason+")")
+	}
+	if len(reasons) == 0 {
+		return scope.skipReason
+	}
+	return strings.Join(reasons, " · ")
+}
+
+func (resp *TorrentSearchResponse) noMatchDetail() string {
+	var reasons []string
+	for _, lookup := range resp.GazelleLookups {
+		if lookup.Status == GazelleNoMatch && lookup.Detail != "" {
+			reasons = append(reasons, lookup.ShortName+" ("+lookup.Detail+")")
+		}
+	}
+	if trace := resp.DecisionTrace; trace != nil {
+		reasons = append(reasons, trace.noMatchDetail(resp.Partial))
+	}
+	return strings.Join(reasons, " · ")
+}
+
+func (trace *SearchDecisionTrace) noMatchDetail(partial bool) string {
+	var reasons []string
+	for _, reason := range slices.Sorted(maps.Keys(trace.RejectionCounts)) {
+		reasons = append(reasons, fmt.Sprintf("%s ×%d", reason, trace.RejectionCounts[reason]))
+	}
+	if trace.LateContentFiltered > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d excluded by content filters", trace.LateContentFiltered))
+	}
+	if trace.DuplicateFiltered > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d already in qBittorrent", trace.DuplicateFiltered))
+	}
+	if len(reasons) == 0 {
+		reasons = append(reasons, "no results")
+	}
+	if partial || slices.ContainsFunc(trace.Indexers, func(i SearchIndexerOutcome) bool {
+		return i.Status == searchIndexerStatusError || i.Status == searchIndexerStatusNotCovered
+	}) {
+		reasons = append(reasons, "incomplete search")
+	}
+	return "Torznab (" + strings.Join(reasons, ", ") + ")"
 }

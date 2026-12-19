@@ -6,9 +6,10 @@ This section lists every key of a rule as JSON, the condition fields and their o
 
 | Key | Type | Values | Description |
 | --- | --- | --- | --- |
+| `instanceSelection` | object |  | Global rules only. New rules include all instances by default. Omit this key on update to keep the current selection. See `instanceSelection`. |
 | `name` | string |  | Rule name. Required. |
 | `trackerPattern` | string |  | Tracker domains that the rule applies to, separated by commas. `*` matches all trackers. `tracker.example.com` matches one domain, `*.example.com` its subdomains, and `.example.com` the domain and its subdomains. A leading `!` excludes a domain. |
-| `enabled` | boolean |  | Whether the rule runs. Import always sets it to `false`. Edit as JSON keeps the current value. |
+| `enabled` | boolean |  | Whether the rule runs. Import always sets it to `false`. Edit as JSON keeps the current value unless you add new instance references. |
 | `dryRun` | boolean |  | When `true`, the rule logs what it would do and changes nothing. Default `false`. |
 | `notify` | boolean |  | When `true`, qui sends a notification when the rule acts. Default `true`. |
 | `sortOrder` | integer |  | Position of the rule in the list. Import puts the rule at the end. Edit as JSON keeps the current value. |
@@ -16,6 +17,21 @@ This section lists every key of a rule as JSON, the condition fields and their o
 | `conditions` | object |  | The actions of the rule, each with its condition. All running actions must have the same condition, or qui refuses to save the rule. An action runs when its `enabled` is `true`, and `autoManagement` runs whenever it is present. Required. See `conditions`. |
 | `freeSpaceSource` | object |  | Where the `FREE_SPACE` condition field reads free space. Default: the free space that qBittorrent reports. See `freeSpaceSource`. |
 | `sortingConfig` | object |  | The order in which the rule processes torrents. Default: oldest first. See `sortingConfig`. |
+
+### `instanceSelection`
+
+| Key | Type | Values | Description |
+| --- | --- | --- | --- |
+| `mode` | string |  | `all` includes new instances. `only` includes just the listed instances. `except` excludes the listed instances and includes new ones. |
+| `instances` | array of object |  | Required for `only` and `except`. Use each key once. An empty `only` list selects nothing. See `instanceSelection.instances[]`. |
+
+### `instanceSelection.instances[]`
+
+| Key | Type | Values | Description |
+| --- | --- | --- | --- |
+| `key` | string |  | Stable instance key from `GET /api/automations/global/instances`. Required. |
+| `name` | string |  | Instance name for display and import suggestions. |
+| `missing` | boolean |  | True when the referenced instance no longer exists. |
 
 ### `conditions`
 
@@ -112,6 +128,7 @@ This section lists every key of a rule as JSON, the condition fields and their o
 | `groupId` | string | `cross_seed_content_path`, `cross_seed_content_save_path`, `release_item`, `tracker_release_item`, `hardlink_signature` | Only with mode `delete`. Delete each matching torrent together with the other torrents in its group. A built-in group ID or the id of a group in `conditions.grouping`. |
 | `atomic` | string | `all` | With `groupId`: `all` deletes the group only when every torrent in it matches. |
 | `condition` | condition |  | Required when `enabled` is `true`. The action deletes only torrents that match this condition. See Condition object. |
+| `unregisteredWaitSeconds` | integer |  | The Unregistered wait in seconds: how long qui must have seen a torrent as unregistered before the action deletes it for the unregistered verdict. Default: 172800 (2 days). `0` deletes on the first match. At most 31536000 (365 days). Applies when `condition` or the score of the rule reads `IS_UNREGISTERED`, or `STATE` with the value `unregistered`. |
 
 ### `conditions.tags[]`
 
@@ -142,7 +159,7 @@ This section lists every key of a rule as JSON, the condition fields and their o
 | Key | Type | Values | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean |  | Whether the action runs. |
-| `path` | string |  | The new save path. |
+| `path` | string |  | The new save path. Supports Go templates. |
 | `blockIfCrossSeed` | boolean |  | Skip a torrent when one of its cross-seeds does not match `condition`. Not used when `groupId` is set. |
 | `groupId` | string | `cross_seed_content_path`, `cross_seed_content_save_path`, `release_item`, `tracker_release_item`, `hardlink_signature` | Move each matching torrent together with the other torrents in its group. A built-in group ID or the id of a group in `conditions.grouping`. |
 | `atomic` | string | `all` | With `groupId`: `all` moves the group only when every torrent in it matches. |
@@ -183,10 +200,14 @@ This section lists every key of a rule as JSON, the condition fields and their o
 | --- | --- | --- | --- |
 | `enabled` | boolean |  | Whether the action runs. |
 | `targetInstanceId` | integer |  | The ID of the target instance in this qui. The ID is in the URL of the instance page, `/instances/ID`. |
-| `savePath` | string |  | The save path on the target instance. Supports Go templates, with the variables of `exportToInstance.savePath`. |
-| `category` | string |  | The category on the target instance. |
-| `tags` | array of string |  | The tags on the target instance. |
-| `after` | string | `removeWithFiles`, `keepFiles`, `keepSeeding` | What happens on the source instance after the Transfer: `removeWithFiles` removes the torrent and its files, `keepFiles` removes the torrent and keeps the files, and `keepSeeding` keeps the torrent seeding. Default `removeWithFiles`. |
+| `savePath` | string |  | The save path on the target instance. Supports Go templates, with the variables of `exportToInstance.savePath`. Leave it empty when `savePathFromSource` is true. |
+| `savePathFromSource` | boolean |  | Give each torrent the save path that it has on the source instance, also each cross-seed that moves with it, so that two instances that read one folder need no copy. The torrents stay on manual management. |
+| `category` | string |  | The category on the target instance. Leave it out when `categoryFromSource` is true. |
+| `categoryFromSource` | boolean |  | Give each torrent the category that it has on the source instance, also each cross-seed that moves with it. A torrent without a category lands without one. The target instance creates a category that it lacks. |
+| `tags` | array of string |  | The tags on the target instance. With `tagsFromSource`, qui adds them to the tags of the source. |
+| `tagsFromSource` | boolean |  | Give each torrent the tags that it has on the source instance, also each cross-seed that moves with it. |
+| `leaveCrossSeeds` | boolean |  | Leave the cross-seeds of a torrent on the source instance, with their files. Of the torrents that read the same files, only those that the rule matched in the same run move with it. Default `false`: each cross-seed moves with the torrent, except a cross-seed that reads the files through hardlinks when the way is BitTorrent or qui reaches the files of the source over SSH. |
+| `after` | string | `removeWithFiles`, `keepFiles`, `keepSeeding`, `keepStopped` | What happens on the source instance after the Transfer: `removeWithFiles` removes the torrent and its files, `keepFiles` removes the torrent and keeps the files, `keepSeeding` keeps the torrent seeding, and `keepStopped` stops the torrent before the target starts it and keeps it with its files. Default `removeWithFiles`. |
 | `leaveStopped` | boolean |  | Leave the torrent stopped on the target instance. |
 | `way` | string | `auto`, `copy`, `bittorrent` | How the files reach the target instance: `copy` copies them through qui, `bittorrent` lets the two qBittorrent instances pass them, and `auto` lets qui choose. Default `auto`. |
 | `condition` | condition |  | Optional. When set, the action applies only to torrents that also match this condition. All running actions of a rule must have the same condition, or all must have none. See Condition object. |
@@ -237,15 +258,24 @@ A condition is a test or an `AND` or `OR` group of conditions. The `value` of a 
 
 | Key | Type | Values | Description |
 | --- | --- | --- | --- |
+| `instances` | array of object |  | Global rules only. For field `INSTANCE`, use `EQUAL` or `NOT_EQUAL` and one or more distinct references instead of `value`. A missing reference blocks the rule, including in a conditional score. See `instances[]`. |
 | `field` | condition field |  | The condition field to test. Leave it out on an `AND` or `OR` group. See Condition field names. |
 | `operator` | operator |  | An operator that the field allows, or `AND` or `OR` for a group. See Operator names. |
 | `groupId` | string | `cross_seed_content_path`, `cross_seed_content_save_path`, `release_item`, `tracker_release_item`, `hardlink_signature` | For `GROUP_SIZE` and `IS_GROUPED`: the group to use. A built-in group ID or the id of a group in `conditions.grouping`. Default: `conditions.grouping.defaultGroupId`. |
-| `value` | string |  | The value to compare, always as a JSON string, also for numbers and yes/no values. Not used with `BETWEEN`. |
+| `value` | string |  | The value to compare, always as a JSON string, also for numbers and yes/no values. Not used with `BETWEEN` or `INSTANCE`. |
 | `minValue` | number |  | For `BETWEEN`: the lower end of the range, as a JSON number. |
 | `maxValue` | number |  | For `BETWEEN`: the upper end of the range, as a JSON number. On `SYSTEM_HOUR`, `SYSTEM_MINUTE`, `SYSTEM_DAY_OF_WEEK` and `SYSTEM_MONTH`, a `minValue` above `maxValue` wraps past the end of the field. |
 | `regex` | boolean |  | When `true`, `value` is a regular expression. Applies to string fields. `MATCHES` always uses a regular expression. |
 | `negate` | boolean |  | When `true`, the condition matches when the test is false. |
 | `conditions` | array of condition |  | For an `AND` or `OR` group: the child conditions. See Condition object. |
+
+### `instances[]`
+
+| Key | Type | Values | Description |
+| --- | --- | --- | --- |
+| `key` | string |  | Stable instance key from `GET /api/automations/global/instances`. Required. |
+| `name` | string |  | Instance name for display and import suggestions. |
+| `missing` | boolean |  | True when the referenced instance no longer exists. |
 
 ### Operator names
 

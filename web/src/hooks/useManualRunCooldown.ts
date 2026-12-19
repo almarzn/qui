@@ -6,7 +6,6 @@
 import { useEffect, useMemo, useState } from "react"
 
 export const MIN_RSS_INTERVAL_MINUTES = 30
-export const DEFAULT_RSS_INTERVAL_MINUTES = 120
 
 function formatDurationShort(ms: number): string {
   const totalSeconds = Math.ceil(Math.max(ms, 0) / 1000)
@@ -22,7 +21,6 @@ function formatDurationShort(ms: number): string {
   return parts.join(" ")
 }
 
-/** Manual RSS runs wait one run interval after the last run. Ticks once a second while the wait is on. */
 export function useManualRunCooldown(runIntervalMinutes: number, lastRunStartedAt?: string) {
   const enforcedRunIntervalMinutes = Math.max(runIntervalMinutes, MIN_RSS_INTERVAL_MINUTES)
   const [now, setNow] = useState(() => Date.now())

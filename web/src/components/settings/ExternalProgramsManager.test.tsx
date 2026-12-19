@@ -5,6 +5,7 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { toast } from "sonner"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { ExternalProgram, ExternalProgramPayload } from "@/types"
@@ -12,6 +13,7 @@ import type { ExternalProgram, ExternalProgramPayload } from "@/types"
 const mocks = vi.hoisted(() => ({
   listExternalPrograms: vi.fn(),
   updateExternalProgram: vi.fn(),
+  deleteExternalProgram: vi.fn(),
 }))
 
 vi.mock("react-i18next", async (importOriginal) => ({
@@ -20,14 +22,24 @@ vi.mock("react-i18next", async (importOriginal) => ({
 }))
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 vi.mock("@/lib/api", () => ({
-  APIError: class extends Error {},
+  APIError: class extends Error {
+    status: number
+    data: unknown
+    constructor(message: string, status: number, data: unknown) {
+      super(message)
+      this.status = status
+      this.data = data
+    }
+  },
   api: {
     listExternalPrograms: mocks.listExternalPrograms,
     updateExternalProgram: mocks.updateExternalProgram,
+    deleteExternalProgram: mocks.deleteExternalProgram,
   },
 }))
 
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { APIError } from "@/lib/api"
 import { ExternalProgramsManager } from "./ExternalProgramsManager"
 
 const PROGRAM: ExternalProgram = {
@@ -43,12 +55,6 @@ const PROGRAM: ExternalProgram = {
 }
 
 function renderManager() {
-  // Radix measures the switch through ResizeObserver, which jsdom lacks.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <TooltipProvider>
@@ -58,7 +64,6 @@ function renderManager() {
   )
 }
 
-/** Opens the editor of the program, changes its name, and saves. */
 async function renameProgram(name: string) {
   fireEvent.click(await screen.findByRole("button", { name: "kit.edit" }))
   const dialog = await screen.findByRole("dialog")
@@ -75,7 +80,6 @@ afterEach(() => {
 })
 
 describe("ExternalProgramsManager", () => {
-  // regression: #4233
   it("keeps a saved edit when the switch is pressed before the list refetch answers", async () => {
     mocks.listExternalPrograms.mockResolvedValueOnce([PROGRAM]).mockReturnValue(new Promise(() => {}))
     mocks.updateExternalProgram.mockImplementation((id: number, payload: ExternalProgramPayload) => Promise.resolve({ ...PROGRAM, ...payload, id }))
@@ -89,7 +93,6 @@ describe("ExternalProgramsManager", () => {
     expect(sentPayloads()[1]).toMatchObject({ name: "New name", enabled: false })
   })
 
-  // regression: #4233
   it("sends an edit only after the switch save of the same program ends", async () => {
     mocks.listExternalPrograms.mockResolvedValue([PROGRAM])
     let finishSwitch: (program: ExternalProgram) => void = () => {}
@@ -110,5 +113,67 @@ describe("ExternalProgramsManager", () => {
 
     await waitFor(() => expect(mocks.updateExternalProgram).toHaveBeenCalledTimes(2))
     expect(sentPayloads()[1]).toMatchObject({ name: "New name", enabled: false })
+  })
+})
+
+describe("ExternalProgramsManager delete", () => {
+  it("drops the program at once and brings it back when the server refuses", async () => {
+    mocks.listExternalPrograms.mockResolvedValueOnce([PROGRAM]).mockReturnValue(new Promise(() => {}))
+    let refuse: (error: Error) => void = () => {}
+    mocks.deleteExternalProgram.mockReturnValue(new Promise((_resolve, reject) => { refuse = reject }))
+    renderManager()
+
+    fireEvent.click(await screen.findByRole("button", { name: "externalPrograms.delete" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "externalPrograms.deleteConfirm" }))
+
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    await waitFor(() => expect(screen.queryByText("Old name")).toBeNull())
+    await waitFor(() => expect(mocks.deleteExternalProgram).toHaveBeenCalledWith(1, false))
+    refuse(new Error("refused"))
+    expect(await screen.findByText("Old name")).toBeTruthy()
+  })
+
+  it("lists the automations that use the program when the server refuses, and deletes on Delete anyway", async () => {
+    mocks.listExternalPrograms.mockResolvedValueOnce([PROGRAM]).mockReturnValue(new Promise(() => {}))
+    mocks.deleteExternalProgram
+      .mockRejectedValueOnce(new APIError("in use", 409, { automations: [{ id: 7, instanceId: 1, name: "Run on complete" }] }))
+      .mockResolvedValueOnce(undefined)
+    renderManager()
+
+    fireEvent.click(await screen.findByRole("button", { name: "externalPrograms.delete" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "externalPrograms.deleteConfirm" }))
+
+    const conflict = await screen.findByRole("alertdialog")
+    expect(await within(conflict).findByText("Run on complete")).toBeTruthy()
+    expect(within(conflict).getByText("externalPrograms.deleteConflictIntro")).toBeTruthy()
+    expect(screen.getByText("Old name")).toBeTruthy()
+
+    fireEvent.click(within(conflict).getByRole("button", { name: "externalPrograms.deleteAnyway" }))
+    await waitFor(() => expect(mocks.deleteExternalProgram).toHaveBeenLastCalledWith(1, true))
+    await waitFor(() => expect(screen.queryByText("Old name")).toBeNull())
+  })
+
+  it("keeps the open delete confirmation of another program when an earlier delete is refused for its automations", async () => {
+    const other: ExternalProgram = { ...PROGRAM, id: 2, name: "Other name" }
+    mocks.listExternalPrograms.mockResolvedValueOnce([PROGRAM, other]).mockReturnValue(new Promise(() => {}))
+    let refuse: (error: Error) => void = () => {}
+    mocks.deleteExternalProgram.mockReturnValueOnce(new Promise((_resolve, reject) => { refuse = reject })).mockResolvedValueOnce(undefined)
+    renderManager()
+
+    const row = async (name: string) => (await screen.findByText(name)).closest("li") ?? document.body
+    fireEvent.click(within(await row("Old name")).getByRole("button", { name: "externalPrograms.delete" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "externalPrograms.deleteConfirm" }))
+    await waitFor(() => expect(screen.queryByText("Old name")).toBeNull())
+
+    fireEvent.click(within(await row("Other name")).getByRole("button", { name: "externalPrograms.delete" }))
+    await screen.findByRole("alertdialog")
+    refuse(new APIError("in use", 409, { automations: [{ id: 7, name: "Run on complete" }] }))
+    expect(await screen.findByText("Old name")).toBeTruthy()
+
+    const confirm = screen.getByRole("alertdialog")
+    expect(within(confirm).queryByText("Run on complete")).toBeNull()
+    expect(vi.mocked(toast.error)).toHaveBeenCalledWith("externalPrograms.toasts.deleteFailed")
+    fireEvent.click(within(confirm).getByRole("button", { name: "externalPrograms.deleteConfirm" }))
+    await waitFor(() => expect(mocks.deleteExternalProgram).toHaveBeenLastCalledWith(2, false))
   })
 })

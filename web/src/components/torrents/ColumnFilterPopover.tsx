@@ -21,7 +21,7 @@ import type { ColumnType, DurationUnit, FilterOperation, SizeUnit, SpeedUnit } f
 import { type ColumnFilter, getDefaultOperation, getOperations, getSizeUnitOptions, getSpeedUnitOptions } from "@/lib/column-filter-utils"
 import { cn } from "@/lib/utils"
 import { CaseSensitive, Check, Filter, X } from "lucide-react"
-import { type KeyboardEvent, useEffect, useRef, useState } from "react"
+import { type KeyboardEvent, useCallback, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
 interface ColumnFilterPopoverProps {
@@ -58,8 +58,6 @@ function getScrollableParent(element: HTMLElement | null): HTMLElement | null {
 
 const DURATION_UNITS: DurationUnit[] = ["seconds", "minutes", "hours", "days"]
 
-// Grouped torrent states matching FilterSidebar categories
-// These are expanded to individual qBittorrent states in columnFilterToExpr
 const TORRENT_STATES = [
   "downloading",
   "uploading",
@@ -328,6 +326,7 @@ function ValueInput({
               size="icon"
               className={`${caseSensitive ? "text-primary hover:text-primary/80" : "text-muted-foreground"}`}
               onClick={() => onCaseSensitiveChange(!caseSensitive)}
+              aria-label={caseSensitive ? t("columnFilter.matchCase") : t("columnFilter.ignoreCase")}
             >
               <CaseSensitive className="size-4" />
             </Button>
@@ -360,7 +359,6 @@ export function ColumnFilterPopover({
 }: ColumnFilterPopoverProps) {
   const { t } = useTranslation("torrents")
   const triggerRef = useRef<HTMLButtonElement | null>(null)
-  const lastScrollPosition = useRef({ left: 0, top: 0 })
 
   const [open, setOpen] = useState(false)
   const [operation, setOperation] = useState<FilterOperation>(
@@ -467,32 +465,20 @@ export function ColumnFilterPopover({
     setOpen(false)
   }
 
-  useEffect(() => {
-    if (!open) {
-      return
-    }
-
-    const triggerEl = triggerRef.current
-    const scrollParent = getScrollableParent(triggerEl)
-
+  const closeOnSideScroll = useCallback((content: HTMLDivElement | null) => {
+    const scrollParent = content ? getScrollableParent(triggerRef.current) : null
     if (!scrollParent) {
       return
     }
 
-    lastScrollPosition.current = {
-      left: scrollParent.scrollLeft,
-      top: scrollParent.scrollTop,
-    }
-
+    let lastLeft = scrollParent.scrollLeft
     const handleScroll = () => {
       const left = scrollParent.scrollLeft
-      const top = scrollParent.scrollTop
-      const hasHorizontalScroll = Math.abs(left - lastScrollPosition.current.left) > 0
-
-      lastScrollPosition.current = { left, top }
+      const hasHorizontalScroll = left !== lastLeft
+      lastLeft = left
 
       if (hasHorizontalScroll) {
-        setOpen((prev) => (prev ? false : prev))
+        setOpen(false)
       }
     }
 
@@ -501,28 +487,36 @@ export function ColumnFilterPopover({
     return () => {
       scrollParent.removeEventListener("scroll", handleScroll)
     }
-  }, [open])
+  }, [])
 
   const hasActiveFilter = currentFilter !== undefined && currentFilter !== null
 
+  const filterLabel = t("columnFilter.filterColumn", { column: columnName })
+
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          variant="ghost"
-          size="icon"
-          ref={triggerRef}
-          className={`h-6 w-6 p-0 transition-opacity ${hasActiveFilter || open ? "opacity-100 text-primary" : "opacity-10 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 active:opacity-100 text-muted-foreground"
-          }`}
-          onClick={(e) => {
-            e.stopPropagation()
-            setOpen(true)
-          }}
-        >
-          <Filter className={`h-3.5 w-3.5 ${hasActiveFilter ? "fill-current" : ""}`} />
-        </Button>
-      </PopoverTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <PopoverTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              ref={triggerRef}
+              aria-label={filterLabel}
+              className={`h-6 w-6 p-0 transition-opacity ${hasActiveFilter || open ? "opacity-100 text-primary" : "opacity-10 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 active:opacity-100 text-muted-foreground"}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                setOpen(true)
+              }}
+            >
+              <Filter className={`h-3.5 w-3.5 ${hasActiveFilter ? "fill-current" : ""}`} />
+            </Button>
+          </PopoverTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{filterLabel}</TooltipContent>
+      </Tooltip>
       <PopoverContent
+        ref={closeOnSideScroll}
         className="w-80"
         align="center"
         onClick={(e) => e.stopPropagation()}
@@ -613,9 +607,14 @@ export function ColumnFilterPopover({
               {t("columnFilter.applyFilter")}
             </Button>
             {hasActiveFilter && (
-              <Button onClick={handleClear} variant="outline" size="icon">
-                <X className="h-4 w-4" />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button onClick={handleClear} variant="outline" size="icon" aria-label={t("columnFilter.clearFilters")}>
+                    <X className="h-4 w-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{t("columnFilter.clearFilters")}</TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>

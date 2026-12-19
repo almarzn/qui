@@ -1,15 +1,15 @@
 {
   "page": {
-    "title": "Transfers",
-    "description": "Follow what qui moves between instances and what you share with other people."
+    "title": "Transfers"
   },
   "tabs": {
     "transfers": "Transfers",
-    "shares": "Shares"
+    "shares": "Shares",
+    "running_one": "{{count}} running",
+    "running_other": "{{count}} running"
   },
   "chips": {
     "label": "Show",
-    "all": "All",
     "active": "Active",
     "waiting": "Waiting",
     "finished": "Finished",
@@ -33,11 +33,12 @@
     "byDeletedRule": "By a rule that is gone",
     "retryAt": "Retry {{time}}",
     "timeLeft": "{{time}} left",
-    "unknownInstance": "Instance {{id}}"
+    "unknownInstance": "Instance {{id}}",
+    "bytes": "{{done}} of {{total}}"
   },
   "ways": {
     "sftp": "Copy over SFTP",
-    "local": "Copy on qui's disk",
+    "local": "Link or copy on qui's disk",
     "none": "No copy",
     "bittorrent": "BitTorrent",
     "fallback": "Unknown way"
@@ -50,7 +51,8 @@
     "done": "Done",
     "failed": "Failed",
     "cancelled": "Cancelled",
-    "fallback": "Unknown state"
+    "fallback": "Unknown state",
+    "cancelling": "Cancelling…"
   },
   "hints": {
     "tcpAndUtp": "{{instance}} uses qBittorrent's default \"TCP and μTP\". In qui's tests, \"TCP only\" was about three times faster. Change it in the BitTorrent settings of {{instance}}."
@@ -62,7 +64,6 @@
     "remove": "Remove",
     "retried": "The Transfer runs again.",
     "cancelled": "qui cancels the Transfer and takes back what it did.",
-    "removed": "The row is removed.",
     "failed": "Failed: {{message}}"
   },
   "cancelDialog": {
@@ -73,11 +74,18 @@
   },
   "list": {
     "description": "Torrents that qui moves to another instance, and the runs of Export to Instance rules.",
-    "empty": "No Transfer here yet.",
     "pages": "Pages of the list",
     "range": "{{from}}–{{to}} of {{total}}",
     "previous": "Previous",
-    "next": "Next"
+    "next": "Next",
+    "nothing": {
+      "all": "No Transfer yet",
+      "active": "Nothing is moving",
+      "waiting": "Nothing is waiting",
+      "finished": "Nothing finished yet",
+      "failed": "Nothing failed"
+    },
+    "nothingHint": "Start one with Transfer to instance… in the menu of a torrent, or with an Export to instance rule."
   },
   "bulk": {
     "label": "Selected rows",
@@ -161,40 +169,54 @@
   "form": {
     "target": "Target instance",
     "targetPlaceholder": "Select an instance",
+    "noTarget": "No instance",
     "noTargets": "Add another instance to transfer torrents to it.",
     "savePath": "Save path",
     "savePathHelp": "The folder on the target. qui keeps the folders of the torrent and its cross-seeds below it. Empty uses the save path of the category on the target, or the default save path of the target when no category is set. With an empty save path, the torrent also gets Automatic Torrent Management when that is the default mode of the target.",
     "savePathPlaceholder": "Default save path of the target",
     "savePathPlaceholderCategory": "Save path of the category",
+    "savePathFromSource": "Keep the save path of the source",
+    "savePathFromSourceHelp": "Each torrent keeps its folder. If both instances see that folder at the same path, no file is copied. A cross-seed that goes to the Cross-seed instance of the target gets the folder from your cross-seed settings.",
     "category": "Category",
     "noCategory": "No category",
+    "sameAsSource": "Same as on the source",
     "tags": "Tags",
     "tagsPlaceholder": "tag1, tag2",
+    "extraTags": "Extra tags",
+    "tagsFromSource": "Keep the tags of the source",
     "after": "After the Transfer",
     "afterHelp": "What qui does with the torrent on the source once the target seeds it.",
     "afterOptions": {
       "removeWithFiles": "Remove the torrent and its files from the source",
       "keepFiles": "Remove the torrent from the source and keep its files",
-      "keepSeeding": "Keep seeding on the source"
+      "keepSeeding": "Keep seeding on the source",
+      "keepStopped": "Stop the torrent on the source and keep it"
     },
     "leaveStopped": "Leave the torrent stopped on the target",
+    "moveCrossSeeds": "Move its cross-seeds too",
+    "moveCrossSeedsHelp": "When off, its cross-seeds stay on the source with their files, unless you transfer them too.",
     "way": "Way",
     "wayHelp": "Auto copies through qui when qui reaches the files of a side on its own disk, and else passes the files by a Transfer torrent between the two qBittorrents.",
     "wayOptions": {
       "auto": "Auto",
       "copy": "Copy through qui",
       "bittorrent": "Transfer torrent"
-    }
+    },
+    "moreOptions": "More options",
+    "moreOptionsHint": "Save path, category, tags, cross-seeds, way, target start",
+    "changedCount_one": "{{count}} changed",
+    "changedCount_other": "{{count}} changed"
   },
   "dialog": {
     "title": "Transfer to another instance",
-    "verified": "qui checks every piece on the target before it changes the source.",
+    "verified": "qui changes the torrent and its files on the source only after the target holds every piece.",
     "warningsMore": "Show the full warnings",
     "warningsLess": "Show one line of each warning",
     "start": "Start Transfer",
     "starting": "Starting…",
     "started": "The Transfer of {{name}} waits for its turn.",
-    "cancel": "Close"
+    "cancel": "Close",
+    "showTransfers": "Show Transfers"
   },
   "summary": {
     "title": "Summary",
@@ -207,13 +229,71 @@
     "free": "Free on the target",
     "unknown": "Unknown",
     "freeUnknown": "Free space unknown: before qBittorrent 5.3, qBittorrent reports it only at its default save path.",
+    "newCategories_one": "New category on {{instance}}: {{categories}}",
+    "newCategories_other": "New categories on {{instance}}: {{categories}}",
+    "pathOnBoth": "On the source and the target:",
+    "pathOnSource": "On the source:",
+    "pathOnTarget": "On the target:",
     "notEnoughSpace": "The target has less free space than the Transfer needs.",
     "noFileAccess": "qui cannot see the files on {{instance}}, so a file with other content at the same path can be replaced.",
-    "crossSeedsStay_one": "{{count}} cross-seed stays on {{source}}. It reads these files through hardlinks, and qui cannot make hardlinks on {{target}} without file access. To move it too, give qui file access to {{target}}, on qui's own disk or over SSH, or cross-seed again on {{target}}.",
-    "crossSeedsStay_other": "{{count}} cross-seeds stay on {{source}}. They read these files through hardlinks, and qui cannot make hardlinks on {{target}} without file access. To move them too, give qui file access to {{target}}, on qui's own disk or over SSH, or cross-seed again on {{target}}.",
-    "crossSeedsStayForced_one": "{{count}} cross-seed stays on {{source}}. It reads these files through hardlinks, and a Transfer torrent cannot make hardlinks. To move it too, select the way \"Auto\" or \"Copy through qui\".",
-    "crossSeedsStayForced_other": "{{count}} cross-seeds stay on {{source}}. They read these files through hardlinks, and a Transfer torrent cannot make hardlinks. To move them too, select the way \"Auto\" or \"Copy through qui\".",
+    "crossSeedsStay_one": "{{count}} cross-seed stays on {{source}}. It keeps its own files through hardlinks, and qui cannot make hardlinks on {{target}} without file access. To move it too, give qui file access to {{target}}, on qui's own disk or over SSH, or cross-seed again on {{target}}.",
+    "crossSeedsStay_other": "{{count}} cross-seeds stay on {{source}}. They keep their own files through hardlinks, and qui cannot make hardlinks on {{target}} without file access. To move them too, give qui file access to {{target}}, on qui's own disk or over SSH, or cross-seed again on {{target}}.",
+    "crossSeedsStayForced_one": "{{count}} cross-seed stays on {{source}}. It keeps its own files through hardlinks, and a Transfer torrent cannot make hardlinks. To move it too, select the way \"Auto\" or \"Copy through qui\".",
+    "crossSeedsStayForced_other": "{{count}} cross-seeds stay on {{source}}. They keep their own files through hardlinks, and a Transfer torrent cannot make hardlinks. To move them too, select the way \"Auto\" or \"Copy through qui\".",
+    "crossSeedsLeft_one": "{{count}} cross-seed stays on {{source}}, because \"Move its cross-seeds too\" is off.",
+    "crossSeedsLeft_other": "{{count}} cross-seeds stay on {{source}}, because \"Move its cross-seeds too\" is off.",
+    "crossSeedsLeftLinked_one": "{{count}} cross-seed stays on {{source}}, because \"Move its cross-seeds too\" is off. It keeps its own files through hardlinks.",
+    "crossSeedsLeftLinked_other": "{{count}} cross-seeds stay on {{source}}, because \"Move its cross-seeds too\" is off. They keep their own files through hardlinks.",
+    "crossSeedsLeftAtPath_one": "{{count}} cross-seed stays on {{source}}, because \"Move its cross-seeds too\" is off. It shares files at the same path, so the files stay on {{source}}, and qui does not remove them when the cross-seed leaves. A cross-seed on hardlinks or reflinks avoids this.",
+    "crossSeedsLeftAtPath_other": "{{count}} cross-seeds stay on {{source}}, because \"Move its cross-seeds too\" is off. They share files at the same path, so the files stay on {{source}}, and qui does not remove them when the cross-seeds leave. Cross-seeds on hardlinks or reflinks avoid this.",
+    "linkedFiles_one": "{{count}} file is already on {{target}} from an earlier Transfer. qui links it there, or copies it if the link fails.",
+    "linkedFiles_other": "{{count}} files are already on {{target}} from an earlier Transfer. qui links them there, or copies a file whose link fails.",
     "crossSeed": "Cross-seed",
     "crossSeedInstance": "On {{instance}}"
+  },
+  "currentSteps": {
+    "prepare": "Preparing both sides",
+    "copyHardlink": "Copying a hardlink",
+    "check": "Checking on the target",
+    "checkFiles": "Checking the files on the target",
+    "checkPartials": "Checking the partial files on the target",
+    "place": "Placing the files",
+    "after": "Handling the source",
+    "removePlaced": "Removing the placed files",
+    "fallBackToSftp": "Copying over SFTP instead"
+  },
+  "batch": {
+    "from": "From {{instance}}",
+    "plan": "qui starts one Transfer for each torrent, or for each group of torrents that share files. A message shows the progress.",
+    "newCategories": "{{instance}} creates each category that it lacks.",
+    "planning": "Planned {{planned, number}} of {{total, number}}",
+    "route": "From {{source}} to {{target}}",
+    "stop": "Stop",
+    "done_one": "{{count, number}} torrent started",
+    "done_other": "{{count, number}} torrents started",
+    "transfers_one": "In {{count, number}} Transfer",
+    "transfers_other": "In {{count, number}} Transfers",
+    "skipped_one": "{{count, number}} skipped: {{reason}}",
+    "skipped_other": "{{count, number}} skipped: {{reason}}",
+    "stopped_one": "Stopped before {{count, number}} torrent",
+    "stopped_other": "Stopped before {{count, number}} torrents",
+    "lost": "qui restarted while it planned the Transfers",
+    "lostHint": "Tick the torrents again to start their Transfers.",
+    "reasons": {
+      "held": "Another Transfer holds the torrent.",
+      "moving": "qBittorrent is moving the torrent.",
+      "incomplete": "The torrent is not complete.",
+      "other": "Other reasons. The qui log names each torrent."
+    },
+    "uniqueSize": "Unique size",
+    "freeAt": "Free space at {{folder}}. Some torrents may land in other folders. At its turn, each Transfer checks the free space at the top folder that its torrents share, when qui can read it. A disk mounted below that folder is not checked.",
+    "linkedTorrents_one": "An earlier Transfer put the files of {{count}} torrent on {{target}}, so qui links to the files that are still there where it can, and copies the rest.",
+    "linkedTorrents_other": "An earlier Transfer put the files of {{count}} torrents on {{target}}, so qui links to the files that are still there where it can, and copies the rest."
+  },
+  "settings": {
+    "title": "Transfers",
+    "description": "A new Transfer and a new Transfer to Instance action start with these values. A saved workflow keeps its own values.",
+    "save": "Save",
+    "saved": "Transfer defaults saved"
   }
 }

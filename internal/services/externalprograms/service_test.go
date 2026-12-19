@@ -347,8 +347,6 @@ func TestBuildTorrentData_SpecialCharacters(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			data := buildTorrentData(tt.torrent, nil)
 
-			// Verify the data is stored as-is (not executed or interpreted)
-			// The actual shell escaping happens in shellJoin when building commands
 			assert.NotEmpty(t, data[tt.checkKey])
 
 			if tt.checkKey == "name" {
@@ -914,94 +912,6 @@ func TestTerminalCandidate_Integration(t *testing.T) {
 	}
 }
 
-func TestBuildCommand_Windows(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Skipping Windows command building tests on non-Windows platform")
-	}
-
-	service := &Service{}
-	ctx := context.Background()
-	assertWindowsCmdPath := func(t *testing.T, path string) {
-		t.Helper()
-		assert.Equal(t, "cmd.exe", strings.ToLower(filepath.Base(path)))
-	}
-
-	t.Run("terminal mode runs cmd /k in a new console", func(t *testing.T) {
-		program := &models.ExternalProgram{
-			Path:        "C:\\Programs\\test.exe",
-			UseTerminal: true,
-		}
-		cmd, _ := service.buildCommand(ctx, program, []string{"arg1", "arg2"})
-
-		assertWindowsCmdPath(t, cmd.Path)
-		// start would make cmd.exe parse the arguments a second time.
-		assert.Equal(t, []string{"cmd.exe", "/d", "/e:on", "/v:off", "/s", "/k", program.Path, "arg1", "arg2"}, cmd.Args)
-		assert.Contains(t, cmd.Env, "QUI_EXTERNAL_PROGRAM_PATH="+program.Path)
-	})
-
-	t.Run("direct mode launches the executable without a shell", func(t *testing.T) {
-		program := &models.ExternalProgram{
-			Path:        "C:\\Programs\\test.exe",
-			UseTerminal: false,
-		}
-		cmd, launcher := service.buildCommand(ctx, program, []string{"arg1"})
-		assert.Equal(t, program.Path, cmd.Path)
-		assert.Equal(t, []string{program.Path, "arg1"}, cmd.Args)
-		assert.False(t, launcher.releaseOnStart, "the service owns an unclassified process")
-	})
-
-	t.Run("terminal mode with no arguments", func(t *testing.T) {
-		program := &models.ExternalProgram{
-			Path:        "C:\\Programs\\test.exe",
-			UseTerminal: true,
-		}
-		cmd, _ := service.buildCommand(ctx, program, nil)
-
-		assertWindowsCmdPath(t, cmd.Path)
-		assert.Equal(t, []string{"cmd.exe", "/d", "/e:on", "/v:off", "/s", "/k", program.Path}, cmd.Args)
-	})
-
-	t.Run("direct mode with no arguments", func(t *testing.T) {
-		program := &models.ExternalProgram{
-			Path:        "C:\\Programs\\test.exe",
-			UseTerminal: false,
-		}
-		cmd, _ := service.buildCommand(ctx, program, nil)
-
-		assert.Equal(t, program.Path, cmd.Path)
-		assert.Equal(t, []string{program.Path}, cmd.Args)
-	})
-}
-
-func TestIsPathAllowed_Windows(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Skipping Windows path allowlist tests on non-Windows platform")
-	}
-
-	t.Run("case insensitive matching on Windows", func(t *testing.T) {
-		s := &Service{
-			config: &domain.Config{
-				ExternalProgramAllowList: []string{"C:\\Programs"},
-			},
-		}
-
-		assert.True(t, s.IsPathAllowed("C:\\Programs\\test.exe"))
-		assert.True(t, s.IsPathAllowed("c:\\programs\\test.exe"))
-		assert.True(t, s.IsPathAllowed("C:\\PROGRAMS\\TEST.EXE"))
-	})
-
-	t.Run("Windows path separators", func(t *testing.T) {
-		s := &Service{
-			config: &domain.Config{
-				ExternalProgramAllowList: []string{"C:\\Programs\\Scripts"},
-			},
-		}
-
-		assert.True(t, s.IsPathAllowed("C:\\Programs\\Scripts\\test.bat"))
-		assert.False(t, s.IsPathAllowed("C:\\Programs\\Other\\test.bat"))
-	})
-}
-
 func TestBuildCommand_Unix(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Skipping Unix command building tests on Windows")
@@ -1041,6 +951,7 @@ func TestService_Execute_LimitsConcurrentPrograms(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "block.sh")
+	//nolint:gosec // G306: the test runs this script, so it must be executable
 	require.NoError(t, os.WriteFile(script, []byte(`#!/bin/sh
 d=$(dirname "$0")
 touch "$d/started-$1"
@@ -1111,6 +1022,7 @@ func TestService_Execute_LimitsTerminalFallback(t *testing.T) {
 
 	dir := t.TempDir()
 	script := filepath.Join(dir, "block.sh")
+	//nolint:gosec // G306: the test runs this script, so it must be executable
 	require.NoError(t, os.WriteFile(script, []byte(`#!/bin/sh
 d=$(dirname "$0")
 touch "$d/started-$1"

@@ -5,16 +5,17 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { ReactNode } from "react"
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react"
 import { HttpResponse, http } from "msw"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ShareDialog } from "@/components/shares/ShareDialog"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import "@/i18n"
-import { getLinuxIsoName } from "@/lib/incognito"
+import { useIncognito } from "@/lib/incognito"
 import type { Share, ShareSettings, StartSharesRequest } from "@/lib/shares-api"
 import { server } from "@/test/msw/server"
+import { stubPhone } from "@/test/stubPhone"
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ to, search, children, ...props }: { to: string; search?: Record<string, string>; children: ReactNode }) => (
@@ -31,11 +32,11 @@ vi.mock("@/lib/utils", async (importOriginal) => ({
 }))
 
 const incognito = vi.hoisted(() => ({ on: false }))
-vi.mock("@/lib/incognito", async importOriginal => {
-  const off: [boolean, (value: boolean) => void] = [false, () => {}]
-  const on: [boolean, (value: boolean) => void] = [true, () => {}]
-  return { ...await importOriginal<typeof import("@/lib/incognito")>(), useIncognitoMode: () => incognito.on ? on : off }
-})
+vi.mock("@/lib/incognito/mode", () => ({ useIncognitoMode: () => [incognito.on, () => {}] }))
+
+function fakeName(hash: string): string {
+  return renderHook(() => useIncognito()).result.current.torrentName({ hash, name: "" })
+}
 
 const ownTracker: ShareSettings = {
   port: 6969,
@@ -117,13 +118,13 @@ describe("ShareDialog", () => {
 
     fireEvent.change(days, { target: { value: "2" } })
     fireEvent.click(screen.getByRole("switch", { name: "Only the first downloader" }))
-    fireEvent.click(screen.getByRole("button", { name: "Create" }))
+    fireEvent.click(screen.getByRole("button", { name: "Create Share" }))
 
     const download = await screen.findByRole("link", { name: ".torrent" })
     expect(started).toEqual([{ instanceId: 3, hashes: ["aaaa1111"], days: 2, endAtFirstDownload: true, firstDownloaderOnly: false }])
     expect(download.getAttribute("href")).toBe("/api/shares/41/torrent")
     expect(download.hasAttribute("download")).toBe(true)
-    expect(screen.queryByRole("button", { name: "Create" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Create Share" })).toBeNull()
 
     fireEvent.click(screen.getByRole("button", { name: "Copy message" }))
 
@@ -138,7 +139,7 @@ describe("ShareDialog", () => {
   it("leaves out the first-download end from the message when the Share does not end there", async () => {
     renderDialog()
     fireEvent.click(await screen.findByRole("switch", { name: "End at the first complete download" }))
-    fireEvent.click(screen.getByRole("button", { name: "Create" }))
+    fireEvent.click(screen.getByRole("button", { name: "Create Share" }))
     fireEvent.click(await screen.findByRole("button", { name: "Copy message" }))
 
     await waitFor(() => expect(clipboard.copied).toHaveLength(1))
@@ -156,7 +157,7 @@ describe("ShareDialog", () => {
     expect(dialog.textContent).toContain("Outside tracker udp://tracker.example.org:1337/announce")
     expect(dialog.textContent).toContain("Not available with an outside tracker")
 
-    fireEvent.click(screen.getByRole("button", { name: "Create" }))
+    fireEvent.click(screen.getByRole("button", { name: "Create Share" }))
     await waitFor(() => expect(started).toHaveLength(1))
     expect(started[0].firstDownloaderOnly).toBe(false)
   })
@@ -177,24 +178,50 @@ describe("ShareDialog", () => {
     renderDialog()
 
     expect(await screen.findByText("No tracker is set, so no Share can start.")).not.toBeNull()
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Create Share" }).disabled).toBe(true)
   })
 
-  // regression: #4242
   it("shows the error of a request that qui cannot read, and stays on the form", async () => {
     server.use(http.post("*/api/shares", () => HttpResponse.json({ error: "Invalid request body" }, { status: 400 })))
     renderDialog()
-    fireEvent.click(await screen.findByRole("button", { name: "Create" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Create Share" }))
 
     expect((await screen.findByRole("alert")).textContent).toContain("Invalid request body")
-    expect(screen.getByRole("button", { name: "Create" })).not.toBeNull()
+    expect(screen.getByRole("button", { name: "Create Share" })).not.toBeNull()
   })
 
-  // regression: #4242
+  it("clears the previous error while a retry is in flight", async () => {
+    let attempt = 0
+    let finishRetry = () => {}
+    const retryGate = new Promise<void>((resolve) => { finishRetry = resolve })
+    server.use(
+      http.post("*/api/shares", async ({ request }) => {
+        attempt += 1
+        if (attempt === 1) {
+          return HttpResponse.json({ error: "Invalid request body" }, { status: 400 })
+        }
+        const body = (await request.json()) as StartSharesRequest
+        await retryGate
+        return HttpResponse.json({ shares: [startedShare(body)], refused: [] }, { status: 201 })
+      })
+    )
+    renderDialog()
+    const create = await screen.findByRole("button", { name: "Create Share" })
+    fireEvent.click(create)
+    expect((await screen.findByRole("alert")).textContent).toContain("Invalid request body")
+
+    fireEvent.click(create)
+    await waitFor(() => expect(create.getAttribute("aria-busy")).toBe("true"))
+    expect(screen.queryByRole("alert")).toBeNull()
+
+    finishRetry()
+    await screen.findByRole("link", { name: ".torrent" })
+  })
+
   it("asks for a whole number of days, and creates the Share only with one", async () => {
     renderDialog()
     const days = await screen.findByLabelText("Days until a Share ends")
-    const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create" })
+    const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create Share" })
     for (const text of ["abc", "0"]) {
       fireEvent.change(days, { target: { value: text } })
       expect(create.disabled).toBe(true)
@@ -222,7 +249,7 @@ describe("ShareDialog", () => {
       })
     )
     renderDialog([torrent, other])
-    fireEvent.click(await screen.findByRole("button", { name: "Create" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Create 2 Shares" }))
 
     await screen.findByRole("link", { name: ".torrent" })
     expect(started[0].hashes).toEqual(["aaaa1111", "bbbb2222"])
@@ -230,7 +257,6 @@ describe("ShareDialog", () => {
     expect(within(refused).getByText(/Example\.Show\.S01\.1080p\.WEB-DL-GRP/).textContent).toContain("Torrents with skipped files are unsupported")
   })
 
-  // regression: #4242
   it("shows made-up names, hides the tracker address, and hides the reasons of a refusal in incognito mode", async () => {
     incognito.on = true
     const other = { hash: "bbbb2222", name: "Example.Show.S01.1080p.WEB-DL-GRP" }
@@ -245,35 +271,47 @@ describe("ShareDialog", () => {
     )
     renderDialog([torrent, other])
     const dialog = await screen.findByRole("dialog")
-    await within(dialog).findByRole("button", { name: "Create" })
+    await within(dialog).findByRole("button", { name: "Create 2 Shares" })
     expect(dialog.textContent).not.toContain("share.example.com")
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create 2 Shares" }))
 
     await screen.findByRole("link", { name: ".torrent" })
     const text = dialog.textContent ?? ""
-    expect(text).toContain(getLinuxIsoName("aaaa1111"))
-    expect(text).toContain(`${getLinuxIsoName("bbbb2222")}: Hidden in incognito mode`)
+    expect(text).toContain(fakeName("aaaa1111"))
+    expect(text).toContain(`${fakeName("bbbb2222")}: Hidden in incognito mode`)
     expect(text).not.toContain("Example.Movie")
     expect(text).not.toContain("Example.Show")
   })
 
-  // regression: #4242
   it("names one torrent with a made-up name in incognito mode", async () => {
     incognito.on = true
     renderDialog()
     const dialog = await screen.findByRole("dialog")
-    expect(dialog.textContent).toContain(`Give the files of ${getLinuxIsoName("aaaa1111")} to someone`)
+    expect(dialog.textContent).toContain(`Give the files of ${fakeName("aaaa1111")} to someone`)
     expect(dialog.textContent).not.toContain("Example.Movie")
   })
 
-  // regression: #4242
   it("copies the message with the real name in incognito mode, because the friend gets the real .torrent", async () => {
     incognito.on = true
     renderDialog()
-    fireEvent.click(await screen.findByRole("button", { name: "Create" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Create Share" }))
     fireEvent.click(await screen.findByRole("button", { name: "Copy message" }))
 
     await waitFor(() => expect(clipboard.copied).toHaveLength(1))
     expect(clipboard.copied[0]).toContain("Example.Movie.2024.1080p.WEB-DL-GRP")
+  })
+
+  it.each([
+    ["upright", "sheet-content"],
+    ["tablet", "dialog-content"],
+  ] as const)("on a %s screen, renders a %s panel without focusing the days input", async (screenKind, slot) => {
+    stubPhone(screenKind)
+    renderDialog()
+    const dialog = await screen.findByRole("dialog")
+    const days = await screen.findByLabelText("Days until a Share ends")
+
+    expect(dialog.getAttribute("data-slot")).toBe(slot)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(days)
   })
 })

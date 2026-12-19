@@ -7,5 +7,8 @@ import { SpaceManagementPage } from "@/features/space-management"
 import { createFileRoute } from "@tanstack/react-router"
 
 export const Route = createFileRoute("/_authenticated/space-management")({
+  staticData: {
+    title: { titleKey: "spaceManagement:nav", titleNs: "common" },
+  },
   component: SpaceManagementPage,
 })

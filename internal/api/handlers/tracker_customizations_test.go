@@ -15,7 +15,6 @@ import (
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
-// An export from before the tick boxes went away still carries includedInStats.
 func TestTrackerCustomizationCreateIgnoresIncludedInStats(t *testing.T) {
 	t.Parallel()
 
@@ -32,4 +31,17 @@ func TestTrackerCustomizationCreateIgnoresIncludedInStats(t *testing.T) {
 	handler.List(list, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/tracker-customizations", nil))
 	require.Equal(t, http.StatusOK, list.Code)
 	require.Contains(t, list.Body.String(), `"domains":["a.example.invalid","b.example.invalid"]`)
+}
+
+func TestTrackerCustomizationListWithNoRowsAnswersAnEmptyArray(t *testing.T) {
+	t.Parallel()
+
+	db := testdb.NewMigratedSQLite(t, "tracker-customizations-empty-list")
+	handler := NewTrackerCustomizationHandler(models.NewTrackerCustomizationStore(db), nil)
+
+	rec := httptest.NewRecorder()
+	handler.List(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/tracker-customizations", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.JSONEq(t, `[]`, rec.Body.String())
 }

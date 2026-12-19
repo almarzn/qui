@@ -34,6 +34,8 @@ Select the period at the top of the page:
 
 A day starts at midnight in the timezone of your browser.
 
+On a chart with one bar for each hour, the labels below the bars show the hour, and each day has a band with its name. A line marks midnight when the chart shows two days, and on a phone a chart of more than two days shows only the names of the days.
+
 On a phone, the periods are in a list at the top of the page. To set a custom range, tap the calendar button next to the list.
 
 The page shows each full date in the date format that you select in **Settings → Time & language**. Examples are the days of a custom range, "Recording since", and the best day. If you select the relative format, the page shows these dates in the ISO format. The time of each delete in **Deleted torrents** stays relative to now. The short labels below the bars of a chart do not change. On a phone, the label of a custom range also keeps its short form.
@@ -86,7 +88,7 @@ The best day, the best month, and the weekend share count the whole period, also
 
 ## Table
 
-The table below the chart shows the numbers of the period for each tracker, each category, or each value of a release attribute. Use the **Group by** switch above the table to select **Tracker**, **Category**, **Release group**, **Resolution**, **Source**, or **Content type**. On a phone, **Group by** is a list.
+The table below the chart shows the numbers of the period for each tracker, each category, or each value of a release attribute. Use the switch above the table to select **Tracker**, **Category**, **Release group**, **Resolution**, **Source**, or **Content type**. On a phone, the switch is the list **Group by**.
 
 qui starts to load a grouping when you hold the pointer on its button, or when you open the list on a phone. Thus, the rows are often ready when you select the grouping. While the rows of the new grouping load, the table shows the rows of the last grouping, dimmed.
 
@@ -217,7 +219,7 @@ The cause is one of these:
 - **Client Proxy key**, with the name of the API key: a tool deleted the torrent through the [Client Proxy](./reverse-proxy.md), for example Sonarr.
 - **Outside qui**: the torrent left qBittorrent without qui. For example, you deleted it in the qBittorrent WebUI, or a tool deleted it through a direct connection to qBittorrent.
 
-The buttons above the table select **All**, **Automations**, **You**, or **Other**. Other is a backup restore, a Client Proxy key, and outside qui. Each button shows the number of deletes of that kind in the period.
+The buttons above the table select **All**, **Automations**, **You**, or **Other**. Other is a backup restore, a Client Proxy key, and outside qui. Each button shows the number of deletes of that kind in the period. The table opens on the last button that you picked, in each browser and on each device.
 
 After the first list loads, qui also loads the first rows of the other buttons, so a switch shows its rows at once. While the rows of a button load, the table keeps the last rows, dimmed. If a switch makes the list shorter, the table keeps its height until that space is below the screen. Thus, the buttons stay where you clicked them.
 

@@ -3,10 +3,14 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { ListFilter } from "@/components/kit/ListFilter"
+import { TablePlaceholder } from "@/components/kit/Placeholder"
+import { SectionError } from "@/components/kit/Section"
+import { LIST_FILTER_ALL, useListFilter, type ListFilterPick } from "@/components/kit/use-list-filter"
 import { PAGE_ROWS, Pager } from "@/components/statistics/Pager"
+import { TableCardHeader } from "@/components/statistics/TableCard"
 import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { TorrentName } from "@/components/ui/torrent-name"
 import { TrackerIconImage } from "@/components/ui/tracker-icon"
 import { TruncatedText } from "@/components/ui/truncated-text"
@@ -15,27 +19,35 @@ import { useIsPhone } from "@/hooks/useMediaQuery"
 import { useTrackerGroupIcon } from "@/hooks/useTrackerGroupName"
 import { api } from "@/lib/api"
 import { HISTORY_WRITE_MS } from "@/lib/statistics"
-import { getLinuxIsoName, useIncognitoMode } from "@/lib/incognito"
+import { useIncognito } from "@/lib/incognito"
 import { cn, formatBytes, formatDuration } from "@/lib/utils"
 import type { TransferHistoryCauseFilter, TransferHistoryCauseKind, TransferHistoryDeleteEvent, TransferHistoryDeletesAnswer, TransferHistoryInstance } from "@/types"
 import { useQueries, useQueryClient, type UseQueryResult } from "@tanstack/react-query"
 import { ArchiveRestore, ChevronDown, ChevronRight, KeyRound, Loader2, Unplug, User, Zap } from "lucide-react"
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { useTranslation } from "react-i18next"
 
 export const DELETES_PAGE = 50
 
-// The number of rows that a phone shows at first, and adds for each Show more.
 const PHONE_ROWS = 5
 const PHONE_MORE = 10
 
-const FILTERS = [
-  { cause: "", labelKey: "deletes.filters.all" },
-  { cause: "automation", labelKey: "deletes.filters.automation" },
-  { cause: "user", labelKey: "deletes.filters.user" },
-  { cause: "other", labelKey: "deletes.filters.other" },
-] as const satisfies readonly { cause: TransferHistoryCauseFilter; labelKey: string }[]
+const CAUSE_FILTERS = ["automation", "user", "other"] as const satisfies readonly TransferHistoryCauseFilter[]
+
+type CauseFilter = typeof CAUSE_FILTERS[number]
+
+const CAUSE_FILTER_LABEL_KEYS = {
+  automation: "deletes.filters.automation",
+  user: "deletes.filters.user",
+  other: "deletes.filters.other",
+} as const satisfies Record<CauseFilter, string>
+
+const SERVER_CAUSES: readonly TransferHistoryCauseFilter[] = ["", ...CAUSE_FILTERS]
+
+function serverCause(pick: ListFilterPick<CauseFilter>): TransferHistoryCauseFilter {
+  return pick === LIST_FILTER_ALL ? "" : pick
+}
 
 const CAUSES = {
   automation: { icon: Zap, labelKey: "deletes.causes.automation" },
@@ -51,12 +63,11 @@ interface InstanceDelete extends TransferHistoryDeleteEvent {
 }
 
 interface DeletesPages {
-  // The newest deletes of all instances, of each page that each instance loaded. Undefined until the first page loaded.
   deletes?: InstanceDelete[]
   counts?: TransferHistoryDeletesAnswer["counts"]
   error?: Error
+  failed: UseQueryResult<TransferHistoryDeletesAnswer>[]
   loadingMore: boolean
-  // Loads each page again that failed.
   retry: () => void
 }
 
@@ -67,10 +78,6 @@ function deletesQuery(instanceId: number, period: { from?: Date; to: Date }, cau
   }
 }
 
-/**
- * Reads the first pages of deletes of each instance. The newest pages * DELETES_PAGE deletes of all instances are among
- * the first pages of each instance, so the merge of those pages holds them in full.
- */
 function useDeletesPages(instances: TransferHistoryInstance[], period: { from?: Date; to: Date }, cause: TransferHistoryCauseFilter, pages: number): DeletesPages {
   const combine = useCallback((results: UseQueryResult<TransferHistoryDeletesAnswer>[]): DeletesPages => {
     const answer = (instance: number, page: number) => results[instance * pages + page]?.data
@@ -78,7 +85,6 @@ function useDeletesPages(instances: TransferHistoryInstance[], period: { from?: 
     while (loaded < pages && instances.every((_, index) => answer(index, loaded))) {
       loaded++
     }
-    // A delete that lands between two page loads moves the offsets, so a row can come back on the next page.
     const unique = new Map(instances.flatMap((instance, index) => Array.from({ length: loaded }, (_, page) => answer(index, page)!.deletes.map(event => [
       `${instance.instanceId}:${event.hash}:${event.time}`,
       { ...event, instanceId: instance.instanceId, timeMs: Date.parse(event.time) },
@@ -91,6 +97,7 @@ function useDeletesPages(instances: TransferHistoryInstance[], period: { from?: 
         return { automation: sum.automation + counts.automation, user: sum.user + counts.user, other: sum.other + counts.other }
       }, { automation: 0, user: 0, other: 0 }) : undefined,
       error: results.find(result => result.error)?.error ?? undefined,
+      failed: results.filter(result => result.error),
       loadingMore: loaded > 0 && results.some(result => result.isFetching),
       retry: () => results.filter(result => result.error).forEach(result => void result.refetch()),
     }
@@ -101,29 +108,32 @@ function useDeletesPages(instances: TransferHistoryInstance[], period: { from?: 
   })
 }
 
+export function DeletedTorrentsHeader({ children }: { children?: ReactNode }) {
+  const { t } = useTranslation("statistics")
+  return <TableCardHeader title={t("deletes.title")} description={t("deletes.description")}>{children}</TableCardHeader>
+}
+
 interface DeletedTorrentsProps {
-  // A new scope, another period choice or instance selection, starts again at the first page.
   scope: string
   instances: TransferHistoryInstance[]
   period: { from?: Date; to: Date }
   displayGroup: (group: string) => string
 }
 
-/**
- * The deleted torrents of the period with the newest first, with who deleted each one and the numbers it ended with.
- * A desktop shows the rows in pages. A phone shows the first rows, and Show more adds rows.
- */
 export function DeletedTorrents({ scope, instances, period, displayGroup }: DeletedTorrentsProps) {
   const { t, i18n } = useTranslation("statistics")
   const locale = i18n.resolvedLanguage ?? i18n.language
   const { formatISOTimestamp } = useDateTimeFormatters()
-  const [incognitoMode] = useIncognitoMode()
+  const incognito = useIncognito()
   const groupIcon = useTrackerGroupIcon()
   const narrow = useIsPhone()
-  const [cause, setCause] = useState<TransferHistoryCauseFilter>("")
-  // The phone rows that the user opened with a tap, to read the whole name and cause, as a touch screen cannot show a title.
+  const body = useRef<HTMLDivElement>(null)
+  const content = useRef<HTMLDivElement>(null)
+  const [held, setHeld] = useState<{ scope: string; height: number }>()
+  const holdHeight = () => setHeld(body.current ? { scope, height: body.current.offsetHeight } : undefined)
+  const causeFilter = useListFilter("deleted-torrents", CAUSE_FILTERS, { onPick: holdHeight })
+  const cause = serverCause(causeFilter.value)
   const [fullNames, setFullNames] = useState<ReadonlySet<string>>(new Set())
-  // The phone rows whose name or cause the row cuts. Only such a row has more to show when it opens.
   const [cutRows, setCutRows] = useState<ReadonlySet<string>>(new Set())
   const [paging, setPaging] = useState({ scope, cause, pages: 1 })
   const pages = paging.scope === scope && paging.cause === cause ? paging.pages : 1
@@ -132,13 +142,11 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
   if (loaded.deletes && (kept?.pages !== loaded || kept.cause !== cause || kept.scope !== scope)) {
     setKept({ scope, cause, pages: loaded })
   }
-  // A preset period moves forward each 5 minutes, and another filter can still load. The rows of the same scope stay
-  // until the new rows load, dimmed when they are of another filter.
   const keep = !loaded.deletes && !loaded.error && kept?.scope === scope
   const shownCause = keep ? kept.cause : cause
   const shownView = `${scope}:${shownCause}`
   const stale = shownCause !== cause
-  const { deletes, counts, error, loadingMore, retry } = keep ? kept.pages : loaded
+  const { deletes, counts, error, failed, loadingMore, retry } = keep ? kept.pages : loaded
   const instanceNames = instances.length > 1 ? new Map(instances.map(instance => [instance.instanceId, instance.name])) : undefined
   const formatCount = useMemo(() => new Intl.NumberFormat(locale), [locale])
 
@@ -153,19 +161,15 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
     setPaged({ view: shownView, page: 0 })
   }
   const wantedPage = paged.view === shownView ? paged.page : 0
-  // A desktop stays on its page until the rows of the next page load.
   const page = Math.min(wantedPage, Math.max(0, Math.ceil((deletes?.length ?? 0) / PAGE_ROWS) - 1))
   const rows = narrow
     ? deletes?.slice(0, phoneRows.view === shownView ? phoneRows.count : PHONE_ROWS)
     : deletes?.slice(page * PAGE_ROWS, (page + 1) * PAGE_ROWS)
   const footer = useRef<HTMLDivElement>(null)
   const next = (rows?.length ?? 0) + PHONE_MORE
-  // A background reload keeps the loaded rows, so only a step that needs a new page of the server waits for it.
   const waiting = loadingMore && (narrow ? next > (deletes?.length ?? 0) : wantedPage > page)
-  // Loads the rows up to the count when the server holds more than the loaded rows.
   const loadTo = (count: number) => {
     const loaded = deletes?.length ?? 0
-    // The rows that are loaded show first, also when a later page failed.
     if (count <= loaded) {
       return
     }
@@ -180,7 +184,6 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
     loadTo(next)
   }
 
-  // The first page of the other filters loads after the first filter, so that a switch shows its rows at once.
   const queryClient = useQueryClient()
   const preloaded = useRef<string>(undefined)
   const firstLoaded = loaded.deletes !== undefined
@@ -189,23 +192,15 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
       return
     }
     preloaded.current = scope
-    for (const filter of FILTERS) {
-      for (const instance of filter.cause === cause ? [] : instances) {
-        void queryClient.prefetchQuery({ ...deletesQuery(instance.instanceId, period, filter.cause, 0), staleTime: HISTORY_WRITE_MS })
+    for (const other of SERVER_CAUSES) {
+      for (const instance of other === cause ? [] : instances) {
+        void queryClient.prefetchQuery({ ...deletesQuery(instance.instanceId, period, other, 0), staleTime: HISTORY_WRITE_MS })
       }
     }
   }, [firstLoaded, scope, cause, instances, period, queryClient])
 
-  // Deleted torrents ends the page. A shorter list after a filter switch or a page switch keeps the height of the last
-  // list, so that the page does not end higher and move the tabs away from the pointer. The space goes when it is below the screen, or when
-  // the rows of the new filter show and fill it.
-  const body = useRef<HTMLDivElement>(null)
-  const content = useRef<HTMLDivElement>(null)
-  const [held, setHeld] = useState<{ scope: string; height: number }>()
   const minHeight = held?.scope === scope ? held.height : undefined
-  const holdHeight = () => setHeld(body.current ? { scope, height: body.current.offsetHeight } : undefined)
   useEffect(() => {
-    // The rows of the last filter or of the last page still show, and they fill the space by themselves.
     if (minHeight === undefined || stale || waiting) {
       return
     }
@@ -247,30 +242,19 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
 
   return (
     <>
-      <div className="overflow-x-auto px-4 pb-4 sm:px-6">
-        <Tabs
-          value={cause}
-          onValueChange={value => {
-            holdHeight()
-            setCause(value as TransferHistoryCauseFilter)
-          }}
-        >
-          <TabsList className="max-sm:w-max max-sm:min-w-full">
-            {FILTERS.map(filter => (
-              <TabsTrigger key={filter.cause} value={filter.cause} className="gap-1.5 px-3 max-sm:gap-1 max-sm:px-1.5 max-sm:text-xs">
-                {t(filter.labelKey)}
-                {counts && <span className="tabular-nums text-muted-foreground">{formatCount.format(countOf(filter.cause)!)}</span>}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </Tabs>
-      </div>
+      <DeletedTorrentsHeader>
+        <ListFilter
+          filter={causeFilter}
+          label={t("deletes.filters.label")}
+          options={CAUSE_FILTERS.map(value => ({ value, label: t(CAUSE_FILTER_LABEL_KEYS[value]), count: counts?.[value] }))}
+        />
+      </DeletedTorrentsHeader>
       <div ref={body} style={{ minHeight }}>
         <div ref={content} aria-busy={stale} className={cn("transition-opacity", stale && "pointer-events-none opacity-60")}>
           {error && !rows ? (
-            <div className="flex h-24 items-center justify-center border-t px-4 text-sm text-destructive sm:px-6">{t("errors.load", { message: error.message })}</div>
+            <div className="border-t px-4 pt-4 sm:px-6"><SectionError queries={failed} /></div>
           ) : !rows ? (
-            <div className="flex h-24 items-center justify-center border-t"><Loader2 className="size-6 animate-spin text-muted-foreground" /></div>
+            <TablePlaceholder rows={narrow ? PHONE_ROWS : 10} className="border-t" />
           ) : rows.length === 0 ? (
             <div className="flex h-24 items-center justify-center border-t px-4 text-sm text-muted-foreground sm:px-6">{t("deletes.empty")}</div>
           ) : (
@@ -289,7 +273,7 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
                 </TableHeader>
                 <TableBody>
                   {rows.map(event => {
-                    const name = incognitoMode ? getLinuxIsoName(event.hash) : event.name
+                    const name = incognito.torrentName(event)
                     const key = `${event.instanceId}:${event.hash}:${event.time}`
                     const full = fullNames.has(key)
                     const cause = <Cause kind={event.cause.kind} name={event.cause.name} wrap={full} openOnTap={!narrow} />
@@ -309,7 +293,6 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
                       return next
                     })
                     const line = narrow ? "pl-5.5" : undefined
-                    // An open row stays open until a tap closes it. A closed row opens only when it cuts its name or cause.
                     const opens = narrow && (full || cutRows.has(key))
                     return (
                       <TableRow key={key} data-delete={key} className={cn(opens && "cursor-pointer", full && "bg-muted hover:bg-muted")} onClick={opens ? toggle : undefined}>
@@ -322,12 +305,11 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
                             </button>
                           ) : narrow ? (
                             <div className="flex w-full min-w-0 items-start gap-2">
-                              {/* The space of the arrow keeps the name in line with the names of the rows that open. */}
                               <span className="mt-1 size-3.5 shrink-0" aria-hidden />
                               <TorrentName name={name} className="min-w-0 line-clamp-2" />
                             </div>
                           ) : <TorrentName name={name} className="line-clamp-2 @4xl:line-clamp-1" />}
-                          <div className={cn("flex min-w-0 items-center gap-1.5 text-xs font-normal text-muted-foreground @4xl:hidden", line)}>{trackerIcon}<span className="truncate">{tracker}</span></div>
+                          <div className={cn("flex min-w-0 items-center gap-1.5 text-xs font-normal text-muted-foreground @4xl:hidden", line)}>{trackerIcon}<TruncatedText wrap={full} openOnTap={!narrow} className={cn(full && "min-w-0 whitespace-normal [overflow-wrap:anywhere]")}>{tracker}</TruncatedText></div>
                           <div className={cn("text-xs font-normal @2xl:hidden", line)}><Cause kind={event.cause.kind} name={event.cause.name} wrap={full} openOnTap={!narrow} /></div>
                           <div className={cn("text-xs font-normal text-muted-foreground tabular-nums @4xl:hidden", line)}>{t("deletes.final", { ratio, seeded })}</div>
                         </TableCell>
@@ -355,7 +337,6 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
                         size="sm"
                         onClick={() => {
                           flushSync(() => setPhoneRows({ view: shownView, count: PHONE_ROWS }))
-                          // Safari keeps the scroll offset when the list above gets shorter, so the button moves out of view.
                           footer.current?.scrollIntoView({ block: "nearest" })
                         }}
                       >
@@ -392,7 +373,6 @@ export function DeletedTorrents({ scope, instances, period, displayGroup }: Dele
   )
 }
 
-// An open phone row wraps the cause, as a tap on a cut name opens the row and not its tooltip.
 function Cause({ kind, name, wrap = false, openOnTap }: { kind: TransferHistoryCauseKind; name?: string; wrap?: boolean; openOnTap: boolean }) {
   const { t } = useTranslation("statistics")
   const { icon: Icon, labelKey } = CAUSES[kind]

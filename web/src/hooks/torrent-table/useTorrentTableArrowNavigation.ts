@@ -3,27 +3,56 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import type { ExtendRangeInput, SelectionRangeRun } from "@/lib/torrent-selection"
 import type { Torrent } from "@/types"
 import type { TorrentRow } from "@/components/torrents/tanstackTableFeatures"
 import type { Virtualizer } from "@tanstack/react-virtual"
-import { useEffect, type RefObject } from "react"
+import { useEffect, useRef, type RefObject } from "react"
 
-// Mirrors useKeyboardNavigation: start pulling more rows this far from the end.
 const LOAD_MORE_THRESHOLD = 50
 
 export interface UseTorrentTableArrowNavigationParams {
   rows: TorrentRow[]
   virtualizer: Virtualizer<HTMLDivElement, Element>
-  /** Virtualized row count (progressive window), which can trail rows.length. */
   safeLoadedRows: number
   loadMore: () => void
   isReadOnly: boolean
+  isAllSelected: boolean
   selectedTorrent?: Torrent | null
   selectedKeys: ReadonlySet<string>
+  rangeRun: SelectionRangeRun | null
   lastSelectedIndexRef: RefObject<number | null>
   getSelectionIdentity: (torrent: Torrent) => string
   selectOnly: (torrent: Torrent, index: number) => void
+  extendRange: (input: ExtendRangeInput, index: number) => void
   onTorrentSelect?: (torrent: Torrent | null) => void
+}
+
+function resolveRowIndex(
+  rows: TorrentRow[],
+  index: number,
+  key: string,
+  getSelectionIdentity: (torrent: Torrent) => string
+): number {
+  if (index >= 0 && index < rows.length && getSelectionIdentity(rows[index].original) === key) {
+    return index
+  }
+  return rows.findIndex(row => getSelectionIdentity(row.original) === key)
+}
+
+function collectRangeKeys(
+  rows: TorrentRow[],
+  startIndex: number,
+  endIndex: number,
+  getSelectionIdentity: (torrent: Torrent) => string
+): string[] {
+  const from = Math.min(startIndex, endIndex)
+  const to = Math.max(startIndex, endIndex)
+  const keys: string[] = []
+  for (let i = from; i <= to; i++) {
+    keys.push(getSelectionIdentity(rows[i].original))
+  }
+  return keys
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -39,34 +68,30 @@ function isTypingTarget(target: EventTarget | null): boolean {
     (element instanceof HTMLElement && element.isContentEditable) ||
     element.closest("[role=\"dialog\"]") !== null ||
     element.closest("[role=\"combobox\"]") !== null ||
-    // Focus inside the details panel: arrows belong to its own content there.
     element.closest("[data-torrent-details-panel]") !== null
   )
 }
 
-/**
- * Arrow up/down moves the focused row the same way a plain click does (replace
- * selection with that single row), and Enter opens the details panel for it.
- * The panel only *follows* the arrows once it is already open, so navigating a
- * list never pops it up; Escape (handled in Torrents.tsx) closes it again.
- */
 export function useTorrentTableArrowNavigation({
   rows,
   virtualizer,
   safeLoadedRows,
   loadMore,
   isReadOnly,
+  isAllSelected,
   selectedTorrent,
   selectedKeys,
+  rangeRun,
   lastSelectedIndexRef,
   getSelectionIdentity,
   selectOnly,
+  extendRange,
   onTorrentSelect,
 }: UseTorrentTableArrowNavigationParams) {
+  const lastRunRef = useRef<{ rows: TorrentRow[]; startIndex: number } | null>(null)
+
   useEffect(() => {
     const findCursorIndex = (): number => {
-      // Resolve by identity rather than a stored index: rows re-sort live, so a
-      // remembered index drifts onto a different torrent.
       if (selectedTorrent) {
         const identity = getSelectionIdentity(selectedTorrent)
         const index = rows.findIndex(row => getSelectionIdentity(row.original) === identity)
@@ -83,17 +108,27 @@ export function useTorrentTableArrowNavigation({
         }
       }
 
-      // Multi-selection: fall back to the click anchor.
       const anchor = lastSelectedIndexRef.current
       return anchor !== null && anchor >= 0 && anchor < rows.length ? anchor : -1
     }
 
+    const scrollAndLoad = (targetIndex: number) => {
+      virtualizer.scrollToIndex(targetIndex)
+      if (targetIndex >= safeLoadedRows - LOAD_MORE_THRESHOLD) {
+        loadMore()
+      }
+    }
+
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) {
         return
       }
 
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown" && event.key !== "Enter") {
+        return
+      }
+
+      if (event.key === "Enter" && event.shiftKey) {
         return
       }
 
@@ -105,13 +140,11 @@ export function useTorrentTableArrowNavigation({
         return
       }
 
-      const cursorIndex = findCursorIndex()
-
       if (event.key === "Enter") {
-        // A focused button or link acts on Enter itself, for example the "+N" pill of a Copy group.
         if (event.target instanceof Element && event.target.closest("button, a[href]")) {
           return
         }
+        const cursorIndex = findCursorIndex()
         const row = rows[cursorIndex]
         if (!row || selectedTorrent) {
           return
@@ -124,7 +157,83 @@ export function useTorrentTableArrowNavigation({
 
       const delta = event.key === "ArrowDown" ? 1 : -1
       const lastIndex = safeLoadedRows - 1
-      const targetIndex = cursorIndex === -1? (delta > 0 ? 0 : lastIndex): Math.min(lastIndex, Math.max(0, cursorIndex + delta))
+      const stepFrom = (index: number) => Math.min(lastIndex, Math.max(0, index + delta))
+
+      if (event.shiftKey) {
+        if (isAllSelected || isReadOnly) {
+          return
+        }
+
+        const torrentKey = selectedTorrent ? getSelectionIdentity(selectedTorrent) : null
+        const activeRun = rangeRun && (!torrentKey || torrentKey === rangeRun.cursorKey) ? rangeRun : null
+        const cached = lastRunRef.current
+        const sameRows = cached !== null && cached.rows === rows
+
+        let startIndex = -1
+        let currentCursorIndex = -1
+        let continuing = false
+
+        if (activeRun) {
+          startIndex = resolveRowIndex(rows, sameRows ? cached.startIndex : -1, activeRun.startKey, getSelectionIdentity)
+          currentCursorIndex = resolveRowIndex(rows, lastSelectedIndexRef.current ?? -1, activeRun.cursorKey, getSelectionIdentity)
+          continuing = startIndex !== -1 && currentCursorIndex !== -1
+        }
+
+        if (!continuing) {
+          const cursorIndex = findCursorIndex()
+          startIndex = cursorIndex
+          currentCursorIndex = cursorIndex
+        }
+
+        if (startIndex !== -1) {
+          const targetIndex = stepFrom(currentCursorIndex)
+          const targetRow = rows[targetIndex]
+          const startRow = rows[startIndex]
+          if (!targetRow || !startRow) {
+            return
+          }
+
+          event.preventDefault()
+
+          const startKey = getSelectionIdentity(startRow.original)
+          const targetKey = getSelectionIdentity(targetRow.original)
+          const currentCursorKey = getSelectionIdentity(rows[currentCursorIndex].original)
+
+          if (targetIndex !== currentCursorIndex || !selectedKeys.has(targetKey) || (continuing && !sameRows)) {
+            if (continuing && sameRows && targetIndex !== currentCursorIndex) {
+              const growing = Math.abs(targetIndex - startIndex) > Math.abs(currentCursorIndex - startIndex)
+              if (growing) {
+                extendRange({ startKey, cursorKey: targetKey, step: { kind: "add", key: targetKey } }, targetIndex)
+              } else if (currentCursorKey !== startKey && currentCursorKey !== targetKey) {
+                extendRange({ startKey, cursorKey: targetKey, step: { kind: "remove", key: currentCursorKey } }, targetIndex)
+              } else {
+                extendRange({ startKey, cursorKey: targetKey, rangeKeys: collectRangeKeys(rows, startIndex, targetIndex, getSelectionIdentity) }, targetIndex)
+              }
+            } else {
+              extendRange(
+                {
+                  startKey,
+                  cursorKey: targetKey,
+                  rangeKeys: collectRangeKeys(rows, startIndex, targetIndex, getSelectionIdentity),
+                  reset: !continuing,
+                },
+                targetIndex
+              )
+            }
+            lastRunRef.current = { rows, startIndex }
+          }
+
+          if (selectedTorrent && torrentKey !== targetKey) {
+            onTorrentSelect?.(targetRow.original)
+          }
+
+          scrollAndLoad(targetIndex)
+          return
+        }
+      }
+
+      const cursorIndex = findCursorIndex()
+      const targetIndex = cursorIndex === -1 ? (delta > 0 ? 0 : lastIndex) : stepFrom(cursorIndex)
 
       const targetRow = rows[targetIndex]
       if (!targetRow) {
@@ -134,7 +243,6 @@ export function useTorrentTableArrowNavigation({
       event.preventDefault()
 
       if (isReadOnly) {
-        // Read-only mode has no row selection, so the panel is the only cursor.
         onTorrentSelect?.(targetRow.original)
       } else {
         selectOnly(targetRow.original, targetIndex)
@@ -144,11 +252,7 @@ export function useTorrentTableArrowNavigation({
         }
       }
 
-      virtualizer.scrollToIndex(targetIndex)
-
-      if (targetIndex >= safeLoadedRows - LOAD_MORE_THRESHOLD) {
-        loadMore()
-      }
+      scrollAndLoad(targetIndex)
     }
 
     window.addEventListener("keydown", handleKeyDown)
@@ -161,11 +265,14 @@ export function useTorrentTableArrowNavigation({
     safeLoadedRows,
     loadMore,
     isReadOnly,
+    isAllSelected,
     selectedTorrent,
     selectedKeys,
+    rangeRun,
     getSelectionIdentity,
     onTorrentSelect,
     lastSelectedIndexRef,
     selectOnly,
+    extendRange,
   ])
 }

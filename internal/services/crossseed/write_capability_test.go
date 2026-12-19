@@ -11,10 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/services/crossseed/packoutcome"
 )
 
-// A remote instance has Write (#2942), so the link-tree seams admit it the
-// way they admit a local one; an instance with no filesystem access is refused.
 func TestLinkTreeSeamsAdmitRemoteInstance(t *testing.T) {
 	remote := &models.Instance{
 		ID: 1, UseHardlinks: true, HardlinkBaseDir: "/links",
@@ -36,17 +35,15 @@ func TestLinkTreeSeamsAdmitRemoteInstance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.writable, len(filterLinkEligible([]*models.Instance{tc.instance})) == 1, "season pack link eligibility")
 
-			wantReason := "no_filesystem_access"
-			if tc.writable {
-				wantReason = ""
+			unavailable, refused := manualAssemblyUnavailable(tc.instance)
+			assert.Equal(t, !tc.writable, refused, "manual assembly refused")
+			if refused {
+				assert.Equal(t, packoutcome.ManualNoFilesystemAccess, unavailable, "manual assembly reason")
 			}
-			assert.Equal(t, wantReason, manualAssemblyUnavailableReason(tc.instance), "manual assembly reason")
 		})
 	}
 }
 
-// Partial pool runs host file calls, so a remote stays out even when a remote
-// has Write.
 func TestPartialPoolRefusesRemoteInstance(t *testing.T) {
 	remote := &models.Instance{
 		ID: 1, UseHardlinks: true, HardlinkBaseDir: "/links",

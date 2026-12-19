@@ -4,12 +4,13 @@
  */
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react"
 import { HttpResponse, http } from "msw"
-import type { ChangeEvent, ReactNode } from "react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { useState, type ChangeEvent, type ReactNode } from "react"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { toast } from "sonner"
 
+import { useIncognito } from "@/lib/incognito"
 import i18n from "@/i18n"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { server } from "@/test/msw/server"
@@ -17,8 +18,8 @@ import { crossSeedRoutesKey } from "@/hooks/useCrossSeedRoutes"
 import type { CrossSeedRoute, CrossSeedRouteStatus, CrossSeedRouteTestResult, FilesystemCapabilities, Instance } from "@/types"
 
 const mocks = vi.hoisted(() => ({
+  incognito: false,
   instances: { instances: [] as unknown[] },
-  // Echoes the key and each interpolation value, so a test can assert both.
   translation: { t: (key: string, values?: Record<string, unknown>) => values ? [key, ...Object.values(values)].join("|") : key },
 }))
 
@@ -26,10 +27,10 @@ vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal<typeof import("react-i18next")>(),
   useTranslation: () => mocks.translation,
 }))
+vi.mock("@/lib/incognito/mode", () => ({ useIncognitoMode: () => [mocks.incognito, () => {}] }))
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 vi.mock("@/hooks/useInstances", () => ({ useInstances: () => mocks.instances }))
 vi.mock("@/components/ui/field-help", () => ({ FieldHelp: () => null }))
-// jsdom cannot open the Radix Select, so a native select stands in for it.
 vi.mock("@/components/ui/select", () => ({
   Select: ({ value, onValueChange, disabled, children }: { value: string; onValueChange: (value: string) => void; disabled?: boolean; children: ReactNode }) => (
     <select aria-label="picker" value={value} disabled={disabled} onChange={(e: ChangeEvent<HTMLSelectElement>) => onValueChange(e.target.value)}>
@@ -43,17 +44,15 @@ vi.mock("@/components/ui/select", () => ({
   SelectValue: () => null,
 }))
 
-import { CrossSeedRouteForm } from "../CrossSeedRouteForm"
+import { CrossSeedRouteForm, type RouteDraft } from "../CrossSeedRouteForm"
 
-beforeEach(() => {
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
-})
+function RouteForm({ instance, localWrite }: { instance: Instance; localWrite: boolean }) {
+  const [draft, setDraft] = useState<RouteDraft | null>(null)
+  return <CrossSeedRouteForm instance={instance} localWrite={localWrite} draft={draft} onDraftChange={setDraft} />
+}
 
 afterEach(() => {
+  mocks.incognito = false
   cleanup()
   vi.clearAllMocks()
   vi.unstubAllGlobals()
@@ -87,8 +86,6 @@ function makeInstance(id: number, name: string, overrides: Partial<Instance> = {
 const source = makeInstance(1, "library")
 const crossSeed = makeInstance(2, "seedbox", { useHardlinks: false, hardlinkBaseDir: "" })
 
-// Serves the route list, each route read, and the capabilities of each instance.
-// Instances in old answer with a qBittorrent older than 5.0.
 function serve({ routes = [] as CrossSeedRoute[], read = null as CrossSeedRouteStatus | null, old = [] as number[] } = {}) {
   server.use(
     http.get("*/api/cross-seed/routes", () => HttpResponse.json(routes)),
@@ -107,7 +104,7 @@ function renderForm(instance: Instance, canWriteLocally = instance.capabilities.
   const view = render(
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
-        <CrossSeedRouteForm instance={instance} localWrite={canWriteLocally} />
+        <RouteForm instance={instance} localWrite={canWriteLocally} />
       </TooltipProvider>
     </QueryClientProvider>
   )
@@ -126,13 +123,11 @@ describe("CrossSeedRouteForm picker", () => {
       reason: "automations:queryBuilder.capabilityReasons.localFilesystemAccess",
     },
     {
-      // A remote instance has Write and can use hardlink mode, but cannot route.
       name: "a remote instance in hardlink mode",
       instance: makeInstance(1, "library", { hasLocalFilesystemAccess: false, filesystemMode: "remote", capabilities: { ...noCapabilities, read: true, write: true } }),
       reason: "automations:queryBuilder.capabilityReasons.remoteInstance",
     },
     {
-      // A Cross-seed instance needs no filesystem access, so this reason wins.
       name: "an instance without filesystem access that receives cross-seeds",
       instance: makeInstance(1, "library", { hasLocalFilesystemAccess: false, filesystemMode: "none", capabilities: noCapabilities, useHardlinks: false }),
       routes: [{ sourceInstanceId: 3, crossSeedInstanceId: 1, rows: [] }],
@@ -173,7 +168,6 @@ describe("CrossSeedRouteForm picker", () => {
       makeInstance(4, "remote", { filesystemMode: "remote" }),
       makeInstance(5, "off", { isActive: false }),
       makeInstance(6, "routed"),
-      // Several Source instances can share one Cross-seed instance.
       makeInstance(7, "shared"),
     ]
     serve({ routes: [{ sourceInstanceId: 6, crossSeedInstanceId: 7, rows: [] }], old: [3] })
@@ -184,7 +178,7 @@ describe("CrossSeedRouteForm picker", () => {
 })
 
 describe("CrossSeedRouteForm rows", () => {
-  it("shows one row for each base folder and saves the typed paths", async () => {
+  it("shows one row for each base folder, saves the typed paths, and marks the route Unsaved from the first edit until the save lands", async () => {
     mocks.instances.instances = [source, crossSeed]
     serve()
     const saves: unknown[] = []
@@ -195,7 +189,9 @@ describe("CrossSeedRouteForm rows", () => {
     renderForm(source)
 
     await waitFor(() => expect(optionNames()).toEqual(["seedbox"]))
+    expect(screen.queryByText("form.unsaved")).toBeNull()
     fireEvent.change(picker(), { target: { value: "2" } })
+    expect(screen.getByText("form.unsaved")).toBeTruthy()
     fireEvent.change(screen.getByLabelText("/data/a"), { target: { value: " /mnt/a " } })
     expect(screen.getByLabelText<HTMLInputElement>("/data/b").value).toBe("")
     fireEvent.click(screen.getByRole("button", { name: "routeForm.saveRoute" }))
@@ -204,6 +200,7 @@ describe("CrossSeedRouteForm rows", () => {
       crossSeedInstanceId: 2,
       rows: [{ baseDir: "/data/a", mappedPath: "/mnt/a" }, { baseDir: "/data/b", mappedPath: "" }],
     }]))
+    await waitFor(() => expect(screen.queryByText("form.unsaved")).toBeNull())
   })
 
   it.each([
@@ -248,8 +245,8 @@ describe("CrossSeedRouteForm rows", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(
       <QueryClientProvider client={queryClient}>
-        <CrossSeedRouteForm instance={source} localWrite />
-        <CrossSeedRouteForm instance={other} localWrite />
+        <RouteForm instance={source} localWrite />
+        <RouteForm instance={other} localWrite />
       </QueryClientProvider>
     )
 
@@ -295,7 +292,6 @@ describe("CrossSeedRouteForm rows", () => {
     server.use(
       http.get("*/api/cross-seed/routes/:id", async () => {
         reads++
-        // The first read loads the form, the second is the check of Save, the third is the refresh.
         if (reads > 2) await refreshed
         return HttpResponse.json(before)
       }),
@@ -305,7 +301,7 @@ describe("CrossSeedRouteForm rows", () => {
 
     fireEvent.change(await screen.findByLabelText("/data/a"), { target: { value: "/mnt/new" } })
     fireEvent.click(screen.getByRole("button", { name: "routeForm.saveRoute" }))
-    fireEvent.click(await screen.findByRole("button", { name: "routeConfirm.confirm" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "routeForm.saveRoute" }))
     await waitFor(() => expect(reads).toBe(3))
 
     expect(screen.getByLabelText<HTMLInputElement>("/data/a").value).toBe("/mnt/new")
@@ -366,6 +362,119 @@ describe("CrossSeedRouteForm rows", () => {
   })
 })
 
+it("masks saved mappings, warnings, suggestions and Test route results in incognito mode", async () => {
+  mocks.incognito = true
+  const fake = renderHook(() => useIncognito()).result.current
+  mocks.instances.instances = [source, crossSeed]
+  const rows = [
+    { baseDir: "/private-base", mappedPath: "/private-target", routedTorrents: 0 },
+    { baseDir: "/private-other", mappedPath: "/private-second", routedTorrents: 0 },
+  ]
+  const read = { sourceInstanceId: 1, crossSeedInstanceId: 2, rows, brokenRule: "missing /private-folder" }
+  serve({ routes: [read], read })
+  const tests: unknown[] = []
+  server.use(
+    http.get("*/api/instances/2/getDirectoryContent", () => HttpResponse.json(["/private-suggestion"])),
+    http.post("*/api/cross-seed/routes/1/test", async ({ request }) => {
+      tests.push(await request.json())
+      return HttpResponse.json({ rows: [{ baseDir: "/private-base", listedPath: "/private-listed", result: "cannotWrite", error: "mkdir /private-error" }] })
+    })
+  )
+  renderForm(source)
+  const [first, second] = await screen.findAllByRole<HTMLInputElement>("textbox")
+  expect(screen.getByLabelText(fake.savePath(rows[0].baseDir))).toBe(first)
+  expect(first.value).toBe("")
+  expect(first.placeholder).toBe(fake.savePath(rows[0].mappedPath))
+  expect(document.body.innerHTML).not.toContain("private-")
+  fireEvent.click(screen.getByRole("button", { name: "routeForm.testRoute" }))
+  const result = await screen.findByRole("listitem")
+  expect(result.textContent).toContain(fake.savePath("/private-listed"))
+  expect(result.textContent).toContain("crossseed:routeForm.testResult.cannotWrite")
+  expect(result.textContent).toContain("transfers:incognitoHidden")
+  expect(result.textContent).not.toContain("private-")
+  expect(tests).toEqual([{ crossSeedInstanceId: 2, rows: rows.map(({ baseDir, mappedPath }) => ({ baseDir, mappedPath })) }])
+
+  fireEvent.change(first, { target: { value: "/private-second/child" } })
+  expect(screen.getByText(/^routeForm.overlap/).textContent).toBe(`routeForm.overlap|${fake.savePath(rows[0].baseDir)}|${fake.savePath(rows[1].baseDir)}`)
+  fireEvent.change(first, { target: { value: "/p" } })
+  const suggestion = await screen.findByRole("button", { name: fake.savePath("/private-suggestion/") })
+  const shown = suggestion.textContent
+  fireEvent.click(suggestion)
+  expect(first.value).toBe("")
+  expect(first.placeholder).toBe(shown)
+  expect(second.placeholder).toBe(fake.savePath(rows[1].mappedPath))
+  expect(document.body.innerHTML).not.toContain("private-")
+  fireEvent.click(screen.getByRole("button", { name: "routeForm.testRoute" }))
+  await waitFor(() => expect(tests[1]).toMatchObject({ rows: [{ mappedPath: "/private-suggestion/" }, { mappedPath: "/private-second" }] }))
+})
+
+it("browses hidden subfolders and only looks up root when the user types its separator", async () => {
+  mocks.incognito = true
+  const fake = renderHook(() => useIncognito()).result.current
+  mocks.instances.instances = [source, crossSeed]
+  serve()
+  const listed: string[] = []
+  const saves: unknown[] = []
+  const folders: Record<string, string[]> = {
+    "/parent/": ["/parent/data"],
+    "/parent/data/": ["/parent/data/tv/"],
+    "/parent/data/tv/": ["/parent/data/tv/series"],
+    "\\\\vault\\": ["\\\\vault\\Share"],
+    "/": ["D:\\"],
+    "D:\\": ["D:\\media"],
+    "D:\\media\\": ["D:\\media\\shows"],
+  }
+  server.use(
+    http.get("*/api/instances/2/getDirectoryContent", ({ request }) => {
+      const dir = new URL(request.url).searchParams.get("dirPath")!
+      listed.push(dir)
+      return HttpResponse.json(folders[dir] ?? [])
+    }),
+    http.put("*/api/cross-seed/routes/1", async ({ request }) => {
+      saves.push(await request.json())
+      return HttpResponse.json({ sourceInstanceId: 1, crossSeedInstanceId: 2, rows: [] })
+    })
+  )
+  const { queryClient } = renderForm(source)
+  await waitFor(() => expect(optionNames()).toEqual(["seedbox"]))
+  fireEvent.change(picker(), { target: { value: "2" } })
+  const input = screen.getByLabelText<HTMLInputElement>(fake.savePath("/data/a"))
+  const type = (value: string) => fireEvent.change(input, { target: { value } })
+  const suggestion = (path: string) => screen.findByRole("button", { name: fake.savePath(path) })
+  type("/parent/d")
+  fireEvent.click(await suggestion("/parent/data/"))
+  expect(input.placeholder).toBe(fake.savePath("/parent/data/"))
+  fireEvent.click(await suggestion("/parent/data/tv/"))
+  await suggestion("/parent/data/tv/series/")
+  expect(input.placeholder).toBe(fake.savePath("/parent/data/tv/"))
+  fireEvent(input, new InputEvent("beforeinput", { inputType: "deleteContentBackward", bubbles: true }))
+  expect(input.placeholder).toBe("routeForm.samePathPlaceholder")
+  expect(screen.queryByRole("button", { name: fake.savePath("/parent/data/tv/series/") })).toBeNull()
+  type("/parent/d")
+  fireEvent.click(await suggestion("/parent/data/"))
+  await suggestion("/parent/data/tv/")
+  type("t")
+  await waitFor(() => expect(queryClient.isFetching()).toBe(0))
+  type("tv")
+  expect(screen.queryByRole("button", { name: fake.savePath("/parent/data/tv/series/") })).toBeNull()
+  type("D:")
+  await waitFor(() => expect(queryClient.isFetching()).toBe(0))
+  expect(listed).toEqual(["/parent/", "/parent/data/", "/parent/data/tv/"])
+  type("\\\\vault\\")
+  fireEvent.click(await suggestion("\\\\vault\\Share\\"))
+  expect(input.placeholder).toBe(fake.savePath("\\\\vault\\Share\\"))
+  await waitFor(() => expect(listed).toContain("\\\\vault\\Share\\"))
+  type("/")
+  fireEvent.click(await suggestion("D:\\"))
+  expect(input.placeholder).toBe(fake.savePath("D:\\"))
+  fireEvent.click(await suggestion("D:\\media\\"))
+  expect(input.placeholder).toBe(fake.savePath("D:\\media\\"))
+  await suggestion("D:\\media\\shows\\")
+  fireEvent.click(screen.getByRole("button", { name: "routeForm.saveRoute" }))
+  await waitFor(() => expect(saves[0]).toMatchObject({ rows: [{ mappedPath: "D:\\media\\" }, { mappedPath: "" }] }))
+  expect(listed).toEqual(["/parent/", "/parent/data/", "/parent/data/tv/", "\\\\vault\\", "\\\\vault\\Share\\", "/", "D:\\", "D:\\media\\"])
+})
+
 describe("CrossSeedRouteForm Test route", () => {
   async function runTest(result: CrossSeedRouteTestResult) {
     mocks.instances.instances = [source, crossSeed]
@@ -398,7 +507,6 @@ describe("CrossSeedRouteForm Test route", () => {
     expect(screen.getByText("permission denied")).toBeTruthy()
     expect(tests).toEqual([{ crossSeedInstanceId: 2, rows: [{ baseDir: "/data/a", mappedPath: "/mnt/a" }, { baseDir: "/data/b", mappedPath: "" }] }])
 
-    // An edit makes the result stale, so the form drops it.
     fireEvent.change(screen.getByLabelText("/data/b"), { target: { value: "/mnt/b" } })
     expect(screen.queryByText("routeForm.markerHint")).toBeNull()
   })
@@ -414,7 +522,6 @@ describe("CrossSeedRouteForm Test route", () => {
 describe("CrossSeedRouteForm confirm", () => {
   const otherCrossSeed = makeInstance(3, "seedbox2", { useHardlinks: false, hardlinkBaseDir: "" })
 
-  // A saved route to seedbox: 3 routed torrents under /data/a, 4 under /data/b.
   function serveSaved(routedA: number | null = 3) {
     mocks.instances.instances = [source, crossSeed, otherCrossSeed]
     const writes: string[] = []
@@ -440,7 +547,27 @@ describe("CrossSeedRouteForm confirm", () => {
     return writes
   }
 
-  const confirmButton = () => screen.findByRole("button", { name: "routeConfirm.confirm" })
+  const confirmButton = async () => within(await screen.findByRole("alertdialog")).getByRole("button", { name: /^routeForm\.(saveRoute|clearRoute)$/ })
+
+  it("keeps the typed mapping on cancel and hides route failures in incognito mode", async () => {
+    mocks.incognito = true
+    const writes = serveSaved()
+    const [first, second] = await screen.findAllByRole<HTMLInputElement>("textbox")
+    fireEvent.change(first, { target: { value: "/replacement" } })
+    fireEvent.click(screen.getByRole("button", { name: "routeForm.saveRoute" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "routeConfirm.cancel" }))
+    expect(writes).toEqual([])
+    expect(first.value).toBe("/replacement")
+    expect(second.value).toBe("")
+
+    server.use(http.post("*/api/cross-seed/routes/1/test", () => HttpResponse.json({ error: "cannot list /mnt/b" }, { status: 400 })))
+    fireEvent.click(screen.getByRole("button", { name: "routeForm.testRoute" }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("routeForm.testFailed", expect.anything()))
+    const detail = vi.mocked(toast.error).mock.lastCall?.[1]?.description
+    if (typeof detail === "function") throw new Error("Expected a rendered route failure")
+    const message = render(<>{detail}</>)
+    expect(message.container.textContent).toBe("transfers:incognitoHidden")
+  })
 
   it("asks before a row edit, with the routed torrents under the edited row", async () => {
     const writes = serveSaved()
@@ -561,7 +688,6 @@ describe("CrossSeedRouteForm confirm", () => {
   })
 
   it("asks first when the user maps a base folder added after the save", async () => {
-    // The route read gives the new base folder an empty row, and the orphan scan protects the torrents under it.
     const instance = makeInstance(1, "library", { hardlinkBaseDir: "/data/a, /data/new" })
     mocks.instances.instances = [instance, crossSeed]
     const writes: string[] = []
@@ -642,7 +768,6 @@ describe("CrossSeedRouteForm confirm", () => {
     await screen.findByLabelText("/data/a")
     server.use(http.get("*/api/cross-seed/routes/:id", () => HttpResponse.json({ error: "boom" }, { status: 500 })))
     await act(() => queryClient.refetchQueries({ queryKey: [...crossSeedRoutesKey, 1] }))
-    // The cached rows can be old: another tab can have changed the route.
     await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "routeForm.saveRoute" }).disabled).toBe(true))
     fireEvent.click(screen.getByRole("button", { name: "routeForm.clearRoute" }))
 
@@ -670,5 +795,206 @@ describe("CrossSeedRouteForm confirm", () => {
     expect(writes).toEqual([])
     fireEvent.click(await confirmButton())
     await waitFor(() => expect(writes).toEqual(["clear"]))
+  })
+
+  it("keeps the route protection confirm locked while saving and open on failure", async () => {
+    serveSaved()
+    let failSave: () => void = () => {}
+    server.use(
+      http.put("*/api/cross-seed/routes/1", () => new Promise<Response>(resolve => {
+        failSave = () => resolve(HttpResponse.json({ error: "save failed" }, { status: 500 }))
+      }))
+    )
+    fireEvent.change(await screen.findByDisplayValue("/mnt/a"), { target: { value: "/mnt/x" } })
+    fireEvent.click(screen.getByRole("button", { name: "routeForm.saveRoute" }))
+
+    const confirm = await confirmButton() as HTMLButtonElement
+    fireEvent.click(confirm)
+    await waitFor(() => expect(confirm.disabled).toBe(true))
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" })
+    expect(screen.queryByRole("alertdialog")).not.toBeNull()
+
+    failSave()
+    await waitFor(() => expect(confirm.disabled).toBe(false))
+    expect(screen.queryByRole("alertdialog")).not.toBeNull()
+  })
+
+  it.each([
+    {
+      name: "Clear retry sends nothing and reloads when another session moved the route",
+      action: "clear" as const,
+      nextRead: () => HttpResponse.json({ sourceInstanceId: 1, crossSeedInstanceId: 3, rows: [{ baseDir: "/data/a", mappedPath: "/mnt/a", routedTorrents: 1 }] }),
+      expectedWrites: 1,
+      expectedErrorToast: "routeConfirm.routeChanged|library",
+      expectedSuccessToast: null,
+      staysOpen: false,
+    },
+    {
+      name: "Clear retry sends nothing and reloads when another session edited a mapped path on the same destination",
+      action: "clear" as const,
+      nextRead: () => HttpResponse.json({ sourceInstanceId: 1, crossSeedInstanceId: 2, rows: [{ baseDir: "/data/a", mappedPath: "/mnt/other", routedTorrents: 3 }, { baseDir: "/data/b", mappedPath: "/mnt/b", routedTorrents: 4 }] }),
+      expectedWrites: 1,
+      expectedErrorToast: "routeConfirm.routeChanged|library",
+      expectedSuccessToast: null,
+      staysOpen: false,
+    },
+    {
+      name: "Clear retry reports success and sends nothing when the route is already cleared",
+      action: "clear" as const,
+      nextRead: () => HttpResponse.json(null),
+      expectedWrites: 1,
+      expectedErrorToast: null,
+      expectedSuccessToast: "routeForm.cleared",
+      staysOpen: false,
+    },
+    {
+      name: "Clear retry sends nothing and stays open when the route re-read fails",
+      action: "clear" as const,
+      nextRead: () => HttpResponse.json({ error: "boom" }, { status: 500 }),
+      expectedWrites: 1,
+      expectedErrorToast: "routeConfirm.routeReadFailed|library",
+      expectedSuccessToast: null,
+      staysOpen: true,
+    },
+    {
+      name: "Save retry sends nothing and reloads when another session edited the route",
+      action: "save" as const,
+      nextRead: () => HttpResponse.json({ sourceInstanceId: 1, crossSeedInstanceId: 2, rows: [{ baseDir: "/data/a", mappedPath: "/mnt/other", routedTorrents: 3 }, { baseDir: "/data/b", mappedPath: "/mnt/b", routedTorrents: 4 }] }),
+      expectedWrites: 1,
+      expectedErrorToast: "routeConfirm.routeChanged|library",
+      expectedSuccessToast: null,
+      staysOpen: false,
+    },
+    {
+      name: "Save retry reports success and sends nothing when the requested route is already saved",
+      action: "save" as const,
+      nextRead: () => HttpResponse.json({ sourceInstanceId: 1, crossSeedInstanceId: 2, rows: [{ baseDir: "/data/a", mappedPath: "/mnt/x", routedTorrents: 3 }, { baseDir: "/data/b", mappedPath: "/mnt/b", routedTorrents: 4 }] }),
+      expectedWrites: 1,
+      expectedErrorToast: null,
+      expectedSuccessToast: "routeForm.saved",
+      staysOpen: false,
+    },
+    {
+      name: "Save retry sends nothing and stays open when the route re-read fails",
+      action: "save" as const,
+      nextRead: () => HttpResponse.json({ error: "boom" }, { status: 500 }),
+      expectedWrites: 1,
+      expectedErrorToast: "routeConfirm.routeReadFailed|library",
+      expectedSuccessToast: null,
+      staysOpen: true,
+    },
+    {
+      name: "Save retry succeeds when the route has not changed",
+      action: "save" as const,
+      nextRead: () => HttpResponse.json({ sourceInstanceId: 1, crossSeedInstanceId: 2, rows: [{ baseDir: "/data/a", mappedPath: "/mnt/a", routedTorrents: 3 }, { baseDir: "/data/b", mappedPath: "/mnt/b", routedTorrents: 4 }] }),
+      expectedWrites: 2,
+      expectedErrorToast: null,
+      expectedSuccessToast: "routeForm.saved",
+      staysOpen: false,
+    },
+  ])("$name", async ({ action, nextRead, expectedWrites, expectedErrorToast, expectedSuccessToast, staysOpen }) => {
+    serveSaved()
+    let attempts = 0
+    server.use(
+      http.put("*/api/cross-seed/routes/1", () => {
+        attempts++
+        if (attempts === 1) return HttpResponse.json({ error: "save failed" }, { status: 500 })
+        return HttpResponse.json({ sourceInstanceId: 1, crossSeedInstanceId: 2, rows: [] })
+      }),
+      http.delete("*/api/cross-seed/routes/1", () => {
+        attempts++
+        if (attempts === 1) return HttpResponse.json({ error: "clear failed" }, { status: 500 })
+        return new HttpResponse(null, { status: 204 })
+      })
+    )
+
+    if (action === "save") {
+      fireEvent.change(await screen.findByDisplayValue("/mnt/a"), { target: { value: "/mnt/x" } })
+      fireEvent.click(screen.getByRole("button", { name: "routeForm.saveRoute" }))
+    } else {
+      await screen.findByDisplayValue("/mnt/a")
+      fireEvent.click(screen.getByRole("button", { name: "routeForm.clearRoute" }))
+    }
+
+    const confirm = await confirmButton() as HTMLButtonElement
+    fireEvent.click(confirm)
+    await waitFor(() => expect(attempts).toBe(1))
+    await waitFor(() => expect(confirm.disabled).toBe(false))
+    vi.mocked(toast.error).mockClear()
+    vi.mocked(toast.success).mockClear()
+
+    server.use(http.get("*/api/cross-seed/routes/:id", nextRead))
+    fireEvent.click(confirm)
+
+    if (expectedErrorToast) {
+      await waitFor(() => expect(vi.mocked(toast.error).mock.calls.some(([message]) => message === expectedErrorToast)).toBe(true))
+    }
+    if (expectedSuccessToast) {
+      await waitFor(() => expect(vi.mocked(toast.success).mock.calls.some(([message]) => message === expectedSuccessToast)).toBe(true))
+      expect(vi.mocked(toast.error)).not.toHaveBeenCalled()
+    }
+    if (staysOpen) {
+      await waitFor(() => expect(confirm.disabled).toBe(false))
+      expect(screen.queryByRole("alertdialog")).not.toBeNull()
+    } else {
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    }
+    expect(attempts).toBe(expectedWrites)
+  })
+
+  it("submits the confirmed route snapshot on retry even if an instance poll changes hardlinkBaseDir while confirm is open", async () => {
+    mocks.instances.instances = [source, crossSeed]
+    const initial: CrossSeedRouteStatus = {
+      sourceInstanceId: 1,
+      crossSeedInstanceId: 2,
+      rows: [
+        { baseDir: "/data/a", mappedPath: "/mnt/a", routedTorrents: 3 },
+        { baseDir: "/data/b", mappedPath: "/mnt/b", routedTorrents: 4 },
+      ],
+    }
+    serve({
+      routes: [{ sourceInstanceId: 1, crossSeedInstanceId: 2, rows: initial.rows.map(({ baseDir, mappedPath }) => ({ baseDir, mappedPath })) }],
+      read: initial,
+    })
+    const bodies: unknown[] = []
+    server.use(
+      http.put("*/api/cross-seed/routes/1", async ({ request }) => {
+        bodies.push(await request.json())
+        if (bodies.length === 1) return HttpResponse.json({ error: "save failed" }, { status: 500 })
+        return HttpResponse.json(initial)
+      })
+    )
+    const { rerender, queryClient } = renderForm(source)
+
+    fireEvent.change(await screen.findByDisplayValue("/mnt/a"), { target: { value: "/mnt/x" } })
+    fireEvent.click(screen.getByRole("button", { name: "routeForm.saveRoute" }))
+
+    const confirm = await confirmButton() as HTMLButtonElement
+    fireEvent.click(confirm)
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    await waitFor(() => expect(confirm.disabled).toBe(false))
+
+    let routeReads = 0
+    server.use(
+      http.get("*/api/cross-seed/routes/:id", () => {
+        routeReads++
+        if (routeReads === 1) return HttpResponse.json({ error: "transient" }, { status: 500 })
+        return HttpResponse.json(initial)
+      })
+    )
+    const polled = makeInstance(1, "library", { hardlinkBaseDir: "/data/a, /data/b, /data/c" })
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <RouteForm instance={polled} localWrite />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    await screen.findByLabelText("/data/c")
+    await waitFor(() => expect(confirm.disabled).toBe(false))
+
+    fireEvent.click(confirm)
+    await waitFor(() => expect(bodies).toHaveLength(2))
+    expect(bodies[1]).toEqual(bodies[0])
   })
 })

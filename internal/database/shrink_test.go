@@ -17,7 +17,7 @@ import (
 func openWithFreePages(t *testing.T, markShrink bool) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "qui.db")
-	db, err := New(path)
+	db, err := New(path, "")
 	require.NoError(t, err)
 	ctx := t.Context()
 	_, err = db.ExecContext(ctx, "CREATE TABLE shrink_filler (data BLOB)")
@@ -37,7 +37,7 @@ func openWithFreePages(t *testing.T, markShrink bool) string {
 
 func reopen(t *testing.T, path string) *DB {
 	t.Helper()
-	db, err := New(path)
+	db, err := New(path, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
@@ -73,7 +73,6 @@ func TestRunPendingShrink(t *testing.T) {
 		db := reopen(t, path)
 		vacuumErr := errors.New("disk I/O error")
 		original := runVacuum
-		// Like a VACUUM that fails late, the fake leaves pages in the WAL.
 		runVacuum = func(ctx context.Context, conn *sql.DB) error {
 			if _, err := conn.ExecContext(ctx, "CREATE TABLE wal_filler (data BLOB)"); err != nil {
 				return err

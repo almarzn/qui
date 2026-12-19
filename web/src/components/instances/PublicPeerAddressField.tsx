@@ -8,21 +8,13 @@ import { Input } from "@/components/ui/input"
 import { useTranslation } from "react-i18next"
 
 interface PublicPeerAddressFieldProps {
-  /** The address that the user set (publicPeerAddress), or "" when none is set. */
   value: string
-  /** The address that qui works out from qBittorrent (resolvedPublicPeerAddress), if it can. */
   resolvedValue?: string
-  /** Gets only what the user types; "" clears the user's value. */
+  hidden?: boolean
   onChange: (value: string) => void
 }
 
-/**
- * The public peer address of an instance: the address and port at which other
- * BitTorrent clients reach its qBittorrent, for Transfers and Shares. The
- * worked-out address only shows as a placeholder, so a save never stores it
- * as the user's value.
- */
-export function PublicPeerAddressField({ value, resolvedValue, onChange }: PublicPeerAddressFieldProps) {
+export function PublicPeerAddressField({ value, resolvedValue, hidden = false, onChange }: PublicPeerAddressFieldProps) {
   const { t } = useTranslation("instances")
 
   return (
@@ -33,6 +25,7 @@ export function PublicPeerAddressField({ value, resolvedValue, onChange }: Publi
         onChange={(event) => onChange(event.target.value)}
         autoComplete="off"
         spellCheck={false}
+        className={hidden ? "select-none blur-sm" : undefined}
       />
     </Field>
   )

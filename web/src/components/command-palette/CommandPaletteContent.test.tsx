@@ -5,13 +5,13 @@
 
 import { Dialog } from "@/components/ui/dialog"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { Circle } from "lucide-react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { CommandPalette } from "./CommandPalette"
 import { CommandPaletteContent } from "./CommandPaletteContent"
 import { openCommandPalette } from "./open"
-import type { PaletteEntry, PaletteGroup } from "./palette"
+import type { DestinationEntry, PaletteGroup } from "./palette"
 import type { TorrentResults } from "./useTorrentResults"
 
 const mocks = vi.hoisted(() => ({
@@ -23,14 +23,15 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("react-i18next", () => ({ useTranslation: () => mocks.translation }))
 vi.mock("./useDestinations", () => ({ useDestinations: () => mocks.destinations }))
-// With text, the palette gets the row that searches the torrents, and no torrent.
+vi.mock("./useTorrentActions", () => ({ useTorrentActions: () => [] }))
 vi.mock("./useTorrentResults", () => ({ useTorrentResults: (query: string) => (query ? mocks.torrentSearch : mocks.noTorrents) }))
 
-function entry(id: string, label: string, extra: Partial<PaletteEntry> = {}): PaletteEntry {
+function entry(id: string, label: string, extra: Partial<DestinationEntry> = {}): DestinationEntry {
   return { id, label, icon: Circle, run: () => {}, ...extra }
 }
 
 mocks.torrentSearch.entries.push(entry("torrent-search", "Search torrents"))
+const DEFAULT_DESTINATIONS = mocks.destinations
 mocks.destinations.push({
   id: "pages",
   entries: [
@@ -40,7 +41,6 @@ mocks.destinations.push({
   ],
 })
 
-/** The row that the search field names to a screen reader. */
 function namedRow() {
   const id = screen.getByRole("combobox").getAttribute("aria-activedescendant")
   return id === null ? null : document.getElementById(id)
@@ -51,12 +51,6 @@ function highlightedRow() {
 }
 
 beforeEach(() => {
-  // cmdk measures its list and scrolls to the highlighted row, and jsdom has neither.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
   Element.prototype.scrollIntoView = () => {}
   Element.prototype.scrollTo = () => {}
 })
@@ -77,6 +71,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   mocks.torrentSearch.noMatch = false
+  mocks.destinations = DEFAULT_DESTINATIONS
 })
 
 describe("CommandPaletteContent", () => {
@@ -153,7 +148,6 @@ describe("CommandPaletteContent", () => {
     expect(highlightedRow()).toBeUndefined()
     expect(namedRow()).toBeNull()
 
-    // jsdom moves no focus on a press. The palette keeps the cursor when it cancels the press.
     const pressGoesToTheBrowser = fireEvent.mouseDown(screen.getByRole("option"))
     fireEvent.click(screen.getByRole("option"))
 
@@ -181,6 +175,25 @@ describe("CommandPaletteContent", () => {
 
     expect(highlightedRow()?.textContent).toBe("Settings")
   })
+
+  it("shows the hint of a page row, and the key of an instance row that the palette runs, but never runs a row by its hint", () => {
+    const openDashboard = vi.fn()
+    const openInstance = vi.fn()
+    mocks.destinations = [
+      { id: "instances", entries: [entry("instance.1", "seedbox", { shortcut: "1", run: openInstance })] },
+      { id: "pages", entries: [entry("page.dashboard", "Dashboard", { keyHint: "G", run: openDashboard }), entry("page.search", "Search")] },
+    ]
+    const field = openPalette()
+
+    expect(screen.getAllByRole("option").map(row => row.textContent)).toEqual(["seedboxCtrl+1", "DashboardG", "Search"])
+
+    expect(fireEvent.keyDown(field, { key: "g", code: "KeyG" })).toBe(true)
+    expect(fireEvent.keyDown(field, { key: "g", code: "KeyG", ctrlKey: true })).toBe(true)
+    expect(openDashboard).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(field, { key: "1", code: "Digit1", ctrlKey: true })
+    expect(openInstance).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe("CommandPalette", () => {
@@ -201,5 +214,32 @@ describe("CommandPalette", () => {
     const field = screen.getByRole<HTMLInputElement>("combobox")
     expect([field.value, field.selectionStart, field.selectionEnd]).toEqual(["dash", 0, 4])
     expect(screen.getAllByRole("option").map(row => row.textContent)).toEqual(["Dashboard", "Search torrents"])
+  })
+
+  it("focuses the search field synchronously during the opener click and returns focus on close", async () => {
+    let focusedDuringClick = false
+    render(
+      <TooltipProvider>
+        <button
+          type="button"
+          onClick={() => {
+            openCommandPalette("dash")
+            const field = document.querySelector<HTMLInputElement>("[data-command-palette] input")
+            focusedDuringClick = field !== null && document.activeElement === field
+          }}
+        >
+          Find
+        </button>
+        <CommandPalette />
+      </TooltipProvider>
+    )
+    const button = screen.getByRole("button", { name: "Find" })
+    button.focus()
+
+    fireEvent.click(button)
+    expect(focusedDuringClick).toBe(true)
+
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" })
+    await waitFor(() => expect(document.activeElement).toBe(button))
   })
 })

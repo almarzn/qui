@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { TruncatedText } from "@/components/ui/truncated-text"
 import { api } from "@/lib/api"
-import { copyTextToClipboard } from "@/lib/utils"
+import { useIncognito } from "@/lib/incognito"
+import { copyTextToClipboard, formatBytes } from "@/lib/utils"
 import type { TorrentFile, TorrentFileMediaInfoResponse } from "@/types"
 import { useQuery } from "@tanstack/react-query"
 import { Copy, Loader2, RotateCw } from "lucide-react"
@@ -80,6 +81,16 @@ function ErrorRetryBlock({
   )
 }
 
+function ReadingStatus() {
+  const { t } = useTranslation("torrents")
+  return (
+    <div role="status" className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+      <Loader2 className="h-5 w-5 animate-spin" />
+      {t("mediaInfoDialog.reading")}
+    </div>
+  )
+}
+
 function QueryStateWrapper({
   isLoading,
   isError,
@@ -94,11 +105,7 @@ function QueryStateWrapper({
   children: React.ReactNode
 }) {
   if (isLoading) {
-    return (
-      <div className="flex items-center justify-center py-16">
-        <Loader2 className="h-6 w-6 animate-spin" />
-      </div>
-    )
+    return <ReadingStatus />
   }
 
   if (isError) {
@@ -116,6 +123,7 @@ export function TorrentFileMediaInfoDialog({
   file,
 }: TorrentFileMediaInfoDialogProps) {
   const { t } = useTranslation("torrents")
+  const incognito = useIncognito()
   const [tab, setTab] = useState<"summary" | "raw">("summary")
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -158,105 +166,109 @@ export function TorrentFileMediaInfoDialog({
   const canCopy = !!copyText && !query.isLoading && !query.isError && !query.isFetching
 
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-lg md:max-w-5xl max-h-[85vh] overflow-hidden">
-        <DialogHeader>
-          <DialogTitle>{t("mediaInfoDialog.title")}</DialogTitle>
-        </DialogHeader>
+    <ResponsiveDialog
+      kind="quick"
+      size="xl"
+      closeButton
+      bodyScroll="none"
+      open={open}
+      onOpenChange={handleOpenChange}
+      title={t("mediaInfoDialog.title")}
+      description={file ? (
+        <div className="flex min-w-0 items-center gap-2 font-mono">
+          <TruncatedText className="min-w-0">{incognito.filePath(file.name)}</TruncatedText>
+          <span className="shrink-0 tabular-nums">{formatBytes(file.size)}</span>
+        </div>
+      ) : undefined}
+    >
+      <Tabs value={tab} onValueChange={(value) => setTab(value as typeof tab)} className="flex min-h-0 w-full flex-1 flex-col">
+        <div className="mb-4 flex min-w-0 shrink-0 items-center justify-between gap-2">
+          <TabsList className="min-w-0">
+            <TabsTrigger value="summary">{t("mediaInfoDialog.summary")}</TabsTrigger>
+            <TabsTrigger value="raw">{t("mediaInfoDialog.rawJson")}</TabsTrigger>
+          </TabsList>
 
-        <Tabs value={tab} onValueChange={(value) => setTab(value as typeof tab)} className="w-full">
-          <div className="flex items-center justify-between gap-2 min-w-0 mb-4">
-            <TabsList className="min-w-0">
-              <TabsTrigger value="summary">{t("mediaInfoDialog.summary")}</TabsTrigger>
-              <TabsTrigger value="raw">{t("mediaInfoDialog.rawJson")}</TabsTrigger>
-            </TabsList>
+          <Button
+            className="shrink-0"
+            variant="outline"
+            size="sm"
+            onClick={async () => {
+              if (!canCopy) return
+              try {
+                await copyTextToClipboard(copyText)
+                toast.success(t("mediaInfoDialog.toast.copied", { label: copyLabel }))
+              } catch {
+                toast.error(t("mediaInfoDialog.toast.copyFailed"))
+              }
+            }}
+            disabled={!canCopy}
+          >
+            <Copy className="h-4 w-4 mr-2" />
+            {copyLabel}
+          </Button>
+        </div>
 
-            <Button
-              className="shrink-0"
-              variant="outline"
-              size="sm"
-              onClick={async () => {
-                if (!canCopy) return
-                try {
-                  await copyTextToClipboard(copyText)
-                  toast.success(t("mediaInfoDialog.toast.copied", { label: copyLabel }))
-                } catch {
-                  toast.error(t("mediaInfoDialog.toast.copyFailed"))
-                }
-              }}
-              disabled={!canCopy}
-            >
-              <Copy className="h-4 w-4 mr-2" />
-              {copyLabel}
-            </Button>
-          </div>
+        <TabsContent value="summary" className="m-0 min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <QueryStateWrapper
+            isLoading={query.isLoading}
+            isError={query.isError}
+            error={query.error}
+            onRetry={() => void query.refetch()}
+          >
+            {query.data ? (
+              <div className="space-y-6">
+                {query.data.streams.map((stream, idx) => {
+                  const label = streamLabels[idx] ?? stream.kind
+                  const fields = stream.fields.filter((field) => field.value.trim() !== "")
 
-          <TabsContent value="summary" className="m-0">
-            <ScrollArea className="h-[65vh] pr-4">
-              <QueryStateWrapper
-                isLoading={query.isLoading}
-                isError={query.isError}
-                error={query.error}
-                onRetry={() => void query.refetch()}
-              >
-                {query.data ? (
-                  <div className="space-y-6">
-                    {query.data.streams.map((stream, idx) => {
-                      const label = streamLabels[idx] ?? stream.kind
-                      const fields = stream.fields.filter((field) => field.value.trim() !== "")
+                  return (
+                    <section key={`${stream.kind}-${idx}`} className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          {label}
+                        </h3>
+                      </div>
 
-                      return (
-                        <section key={`${stream.kind}-${idx}`} className="space-y-3">
-                          <div className="flex items-center justify-between">
-                            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                              {label}
-                            </h3>
-                          </div>
-
-                          {fields.length === 0 ? (
-                            <p className="text-sm text-muted-foreground">{t("mediaInfoDialog.noFields")}</p>
-                          ) : (
-                            <div className="grid grid-cols-[minmax(10rem,1fr)_minmax(0,2fr)] gap-x-4 gap-y-1">
-                              {fields.map((field, fieldIdx) => (
-                                <div
-                                  key={`${field.name}-${fieldIdx}`}
-                                  className="contents"
-                                >
-                                  <div className="text-xs text-muted-foreground">
-                                    {field.name}
-                                  </div>
-                                  <div className="text-xs break-words">
-                                    {field.value}
-                                  </div>
-                                </div>
-                              ))}
+                      {fields.length === 0 ? (
+                        <p className="text-sm text-muted-foreground">{t("mediaInfoDialog.noFields")}</p>
+                      ) : (
+                        <div className="grid grid-cols-[minmax(8rem,1fr)_minmax(0,2fr)] sm:grid-cols-[minmax(10rem,1fr)_minmax(0,2fr)] gap-x-4 gap-y-1">
+                          {fields.map((field, fieldIdx) => (
+                            <div
+                              key={`${field.name}-${fieldIdx}`}
+                              className="contents"
+                            >
+                              <div className="text-xs text-muted-foreground">
+                                {field.name}
+                              </div>
+                              <div className="text-xs break-words">
+                                {field.value}
+                              </div>
                             </div>
-                          )}
-                        </section>
-                      )
-                    })}
-                  </div>
-                ) : null}
-              </QueryStateWrapper>
-            </ScrollArea>
-          </TabsContent>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  )
+                })}
+              </div>
+            ) : null}
+          </QueryStateWrapper>
+        </TabsContent>
 
-          <TabsContent value="raw" className="m-0">
-            <ScrollArea className="h-[65vh] pr-4">
-              <QueryStateWrapper
-                isLoading={query.isLoading}
-                isError={query.isError}
-                error={query.error}
-                onRetry={() => void query.refetch()}
-              >
-                <pre className="rounded-md border bg-muted/30 p-3 text-xs font-mono whitespace-pre-wrap break-all">
-                  {prettyRawJSON}
-                </pre>
-              </QueryStateWrapper>
-            </ScrollArea>
-          </TabsContent>
-        </Tabs>
-      </DialogContent>
-    </Dialog>
+        <TabsContent value="raw" className="m-0 min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <QueryStateWrapper
+            isLoading={query.isLoading}
+            isError={query.isError}
+            error={query.error}
+            onRetry={() => void query.refetch()}
+          >
+            <pre className="rounded-md border bg-muted/30 p-3 text-xs font-mono whitespace-pre-wrap break-all">
+              {prettyRawJSON}
+            </pre>
+          </QueryStateWrapper>
+        </TabsContent>
+      </Tabs>
+    </ResponsiveDialog>
   )
 }

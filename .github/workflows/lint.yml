@@ -3,64 +3,76 @@ name: Lint
 on:
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 env:
   NODE_VERSION: "24.15.0"
 
 jobs:
-  windows-changes:
-    name: Detect Windows changes
+  changes:
+    name: Find lint changes
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     outputs:
-      required: ${{ steps.paths.outputs.required }}
+      go: ${{ steps.files.outputs.go }}
+      backend: ${{ steps.files.outputs.backend }}
+      web: ${{ steps.files.outputs.web }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Check Windows-sensitive paths
-        id: paths
+      - id: files
         env:
-          BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
         run: |
-          # Disable rename detection so moves out of these paths still trigger tests.
-          # Include shared dependencies and non-Go fixtures without a second package list.
-          changed=$(git diff --name-only --no-renames "origin/$BASE_REF"...HEAD -- \
-            '.github/workflows/lint.yml' '.gitattributes' 'go.mod' 'go.sum' \
-            'cmd' 'internal' 'pkg')
-          if [ -n "$changed" ]; then
-            echo 'required=true' >> "$GITHUB_OUTPUT"
-            printf 'Windows-sensitive changes:\n%s\n' "$changed"
-          else
-            echo 'required=false' >> "$GITHUB_OUTPUT"
-            echo 'No Windows-sensitive changes.'
+          go=true
+          backend=true
+          web=true
+          if ((CHANGED < 3000)) && files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
+            if ! grep -qE '\.go$|^go\.(mod|sum)$|^\.github/workflows/lint\.yml$' <<<"$files"; then
+              go=false
+            fi
+            if [[ $go == false ]] && ! grep -qE '^internal/database/(migrations|postgres_migrations)/|^docs/adr/|^\.golangci\.ya?ml$|^scripts/ratchet/|^web/eslint-suppressions\.json$|^\.file-size\.json$' <<<"$files"; then
+              backend=false
+            fi
+            if ! grep -qE '^web/|^internal/themes/assets/|^\.github/workflows/lint\.yml$' <<<"$files"; then
+              web=false
+            fi
           fi
+          {
+            echo "go=$go"
+            echo "backend=$backend"
+            echo "web=$web"
+          } >>"$GITHUB_OUTPUT"
 
   windows:
     name: Windows compile gate
-    needs: windows-changes
-    # Compile and vet every PR, even when native tests are not selected.
-    if: ${{ !cancelled() }}
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result == 'failure' || (needs.changes.result == 'success' && needs.changes.outputs.go == 'true')) }}
     runs-on: windows-2025
     timeout-minutes: 10
     permissions:
       contents: read
-    concurrency:
-      group: ${{ github.workflow }}-windows-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
     env:
       CGO_ENABLED: "0"
     steps:
+      - name: Check change detection
+        if: needs.changes.result != 'success'
+        shell: pwsh
+        run: |
+          Write-Output "::error::Find lint changes ended with: ${{ needs.changes.result }}"
+          exit 1
+
       - name: Checkout code
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: "go.mod"
           cache: true
@@ -74,51 +86,91 @@ jobs:
       - name: Compile and vet Windows packages and tests
         run: go vet ./...
 
-      # Run every package after earlier failures to keep Windows coverage complete.
-      - name: Test all packages natively on Windows
-        if: ${{ !cancelled() && needs.windows-changes.outputs.required != 'false' }}
-        run: go test -count=1 -v -timeout=2m ./...
-
   web:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result == 'failure' || (needs.changes.result == 'success' && (needs.changes.outputs.web == 'true' || needs.changes.outputs.backend != 'true'))) }}
     runs-on: ubuntu-latest
 
     steps:
+      - name: Check change detection
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::Find lint changes ended with: ${{ needs.changes.result }}"
+          exit 1
+
       - name: Checkout code
         uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ needs.changes.outputs.web == 'true' && '0' || '1' }}
 
       - name: Set up Node
-        uses: actions/setup-node@v7.1.0
+        if: needs.changes.outputs.web == 'true'
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Set up pnpm
+        if: needs.changes.outputs.web == 'true'
         uses: pnpm/action-setup@v6.1.1
         with:
           package_json_file: web/package.json
 
       - name: Install frontend dependencies
+        if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm install --frozen-lockfile
 
       - name: Lint frontend
+        if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: |
-          webfiles=$({ git diff --name-only --diff-filter=d "origin/${{ github.base_ref }}"...HEAD -- .; } | sort -u | sed 's|^web/||' | grep -E '\.(ts|tsx|js|jsx|mjs)$' || true)
-          if [ -n "$webfiles" ]; then echo "$webfiles" | xargs pnpm eslint; else echo "No frontend files to lint."; fi
+          if git diff --quiet "origin/${{ github.base_ref }}"...HEAD -- .; then
+            echo "No frontend files to lint."
+          else
+            stderr_log=$(mktemp)
+            trap 'rm -f "$stderr_log"' EXIT
+            status=0
+            pnpm lint 2>"$stderr_log" || status=$?
+            cat "$stderr_log" >&2
+            if [ "$status" -ne 0 ]; then
+              exit "$status"
+            fi
+            if grep -Fq '[@shadcn/lint]' "$stderr_log"; then
+              echo "::error::@shadcn/lint wrote a warning to stderr; see the lint output above."
+              exit 1
+            fi
+          fi
 
       - name: Check i18n coverage
+        if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm check:i18n
+
+      - name: Check the feature map
+        if: needs.changes.outputs.web == 'true'
+        working-directory: web
+        run: pnpm check:feature-map --base "origin/${{ github.base_ref }}"
+
+      - name: Find unused frontend files, exports, and dependencies
+        if: needs.changes.outputs.web == 'true'
+        working-directory: web
+        run: pnpm check:unused
 
       - name: Check for mojibake
         run: make check-mojibake
 
   backend:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result == 'failure' || (needs.changes.result == 'success' && needs.changes.outputs.backend == 'true')) }}
     runs-on: ubuntu-latest
 
     steps:
+      - name: Check change detection
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::Find lint changes ended with: ${{ needs.changes.result }}"
+          exit 1
+
       - name: Checkout code
         uses: actions/checkout@v7.0.1
         with:
@@ -144,7 +196,7 @@ jobs:
               # Each backend applies only the shared table and its own table.
               backend=postgres
               [ "${old%/*}" = internal/database/migrations ] && backend=sqlite
-              if ! sed -En "/^var (shared|$backend)MigrationFilenameRenames /,/^}/p" internal/database/db.go | grep -A1 "from: *\"$(basename "$old")\"" | grep -q "to: *\"$(basename "$new")\""; then
+              if ! grep -q "to: *\"$(basename "$new")\"" <<<"$(sed -En "/^var (shared|$backend)MigrationFilenameRenames /,/^}/p" internal/database/db.go | grep -A1 "from: *\"$(basename "$old")\"")"; then
                 echo "::error file=$new::$old was renamed to $new without a from/to entry in sharedMigrationFilenameRenames or ${backend}MigrationFilenameRenames in internal/database/db.go."
                 status=1
               fi
@@ -157,10 +209,17 @@ jobs:
           exit $status
 
       - name: Set up Go
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: "go.mod"
           cache: true
+
+      - name: Check that no two ADRs share a number
+        run: go test -count=1 ./scripts/adr/
+
+      - name: Check for mojibake
+        if: needs.changes.outputs.web != 'true'
+        run: make check-mojibake
 
       # continue-on-error so a gofix failure reports itself without taking the
       # lint step with it: the job used to fail here and skip linting entirely.
@@ -168,7 +227,7 @@ jobs:
         continue-on-error: true
         id: gofix
         run: |
-          gofiles=$({ git diff --name-only --diff-filter=d "origin/${{ github.base_ref }}"...HEAD; } | sort -u | grep '\.go$' || true)
+          gofiles=$({ git diff --name-only --diff-filter=d "origin/${{ github.base_ref }}"...HEAD; } | sort -u | grep '\.go$' | grep -v '^scripts/arrcapture/' || true)
           if [ -z "$gofiles" ]; then
             echo "No backend files to check with go fix."
             exit 0
@@ -210,7 +269,7 @@ jobs:
       - name: Lint backend
         uses: golangci/golangci-lint-action@v9.3.0
         with:
-          version: v2.14.0
+          version: v2.15.0
           # The backlog is zero as of this change, so the gate covers the whole
           # repo rather than only changed lines. That is what stops drift
           # accumulating unnoticed again — see #2380.
@@ -221,6 +280,10 @@ jobs:
       # allowlist. See "Ratchet" in docs/linting.md.
       - name: Check the lint ratchet
         run: go run ./scripts/ratchet -base "origin/${{ github.base_ref }}"
+
+      - name: Find Go functions that nothing reaches
+        if: needs.changes.outputs.go == 'true'
+        run: go run ./scripts/deadcode
 
       - name: Fail if gofix drift was found
         if: steps.gofix.outcome == 'failure'

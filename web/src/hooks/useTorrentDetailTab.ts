@@ -5,14 +5,14 @@
 
 import { useSyncStream, type StreamState } from "@/contexts/SyncStreamContext"
 import { api } from "@/lib/api"
+import { isNeverCompletedTimestamp } from "@/lib/dateTimeUtils"
 import { isStreamUsable, streamFallbackPollInterval } from "@/lib/sync-stream-state"
 import { resolveStreamRow } from "@/lib/torrent-utils"
 import type { SortedPeersResponse, Torrent, TorrentFile, TorrentProperties, TorrentStreamPayload, TorrentTracker, WebSeed } from "@/types"
-import { focusManager, useQuery, useQueryClient, type Query } from "@tanstack/react-query"
+import { focusManager, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query"
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 
 export interface GeneralTabData {
-  // The live row from the stream, or from the fallback poll. Null until one arrives.
   row: Torrent | null
   properties?: TorrentProperties
 }
@@ -32,6 +32,7 @@ export interface TorrentDetailTabResult<T extends TorrentDetailTab> {
   data: TabData[T] | undefined
   isLoading: boolean
   error: Error | null
+  retry: () => void
 }
 
 interface TabQuery {
@@ -39,22 +40,11 @@ interface TabQuery {
   staleTime: number
   refetchInterval: number | false
   fetch: (instanceId: number, hash: string, refresh: boolean) => Promise<unknown>
-  // reloadGap makes the tab reload on a change of progress or state in the
-  // live row, not sooner than the gap after the last fetch. The tab then
-  // polls at refetchInterval only while the torrent is checking or the stream
-  // is not usable.
   reloadGap?: (data: unknown) => number
 }
 
-// Each query keeps the key it had in the panel, so the panel mutations that
-// invalidate "torrent-peers" and "torrent-files" still reach it. React Query
-// pauses each interval while the page is hidden (refetchIntervalInBackground
-// is off).
 const TAB_QUERIES: Record<TorrentDetailTab, TabQuery> = {
   general: { key: "torrent-properties", staleTime: 30000, refetchInterval: false, fetch: (instanceId, hash) => api.getTorrentProperties(instanceId, hash) },
-  // Each torrents/files call blocks qBittorrent for a time that grows with the
-  // file count, so the gap is the file count ÷ 1,000 seconds, from 5 s to 30 s.
-  // refresh bypasses the 5-minute file cache of qui.
   content: {
     key: "torrent-files",
     staleTime: 3000,
@@ -68,13 +58,25 @@ const TAB_QUERIES: Record<TorrentDetailTab, TabQuery> = {
   webseeds: { key: "torrent-webseeds", staleTime: 30000, refetchInterval: false, fetch: (instanceId, hash) => api.getTorrentWebSeeds(instanceId, hash) },
 }
 
+const DETAIL_GC_TIME = 5 * 60 * 1000
+
+export function prefetchTorrentDetailTab(queryClient: QueryClient, instanceId: number, hash: string, tab: TorrentDetailTab): void {
+  const tabQuery = TAB_QUERIES[tab]
+  void queryClient.prefetchQuery({
+    queryKey: [tabQuery.key, instanceId, hash],
+    queryFn: () => tabQuery.fetch(instanceId, hash, true),
+    staleTime: tabQuery.staleTime,
+    gcTime: DETAIL_GC_TIME,
+  })
+}
+
+export function prefetchTorrentDetails(queryClient: QueryClient, instanceId: number, hash: string): void {
+  prefetchTorrentDetailTab(queryClient, instanceId, hash, "general")
+  prefetchTorrentDetailTab(queryClient, instanceId, hash, "trackers")
+}
+
 const CHECKING_STATES: ReadonlySet<string> = new Set(["checkingDL", "checkingUP", "checkingResumeData"])
 
-// useTorrentDetailTab owns when a details tab fetches. A null hash fetches
-// nothing: the panel passes null before it is ready, and for a tab that must
-// not fetch while it is closed. The live row follows liveHash, which the panel
-// passes before it is ready, so a switch between two torrents moves the stream
-// subscription in one change.
 export function useTorrentDetailTab<T extends TorrentDetailTab>(
   instanceId: number,
   hash: string | null,
@@ -82,17 +84,11 @@ export function useTorrentDetailTab<T extends TorrentDetailTab>(
   liveHash: string | null = hash
 ): TorrentDetailTabResult<T> {
   const tabQuery = TAB_QUERIES[tab]
+  const queryClient = useQueryClient()
   const { row, streamState } = useLiveRow(instanceId, tab === "general" || tab === "trackers" || tabQuery.reloadGap ? liveHash : null, hash !== null)
   const streamUsable = isStreamUsable(streamState)
-  // While a torrent is checking, Content and the piece bar poll at their old
-  // interval, and Content bypasses the file cache.
   const checking = CHECKING_STATES.has(row?.state ?? "")
   const rowKey = tabQuery.reloadGap && row ? reloadKey(row) : null
-  // fetched tracks the open torrent: ok is true after a fetch succeeds, and key
-  // holds the row of the last fetch that bypassed the cache and succeeded, or
-  // the first row that arrived. The first fetch of each torrent, and a fetch for
-  // a row that changed while the stream is usable, bypass the cache. A retry or
-  // a refetch from elsewhere then bypasses it too.
   const torrent = `${instanceId}|${hash}`
   const fetched = useRef({ torrent, ok: false, key: null as string | null })
   if (fetched.current.torrent !== torrent) {
@@ -112,14 +108,12 @@ export function useTorrentDetailTab<T extends TorrentDetailTab>(
       return data
     },
     enabled: hash !== null,
+    placeholderData: hash === null && liveHash !== null ? () => queryClient.getQueryData([tabQuery.key, instanceId, liveHash]) : undefined,
     staleTime: tabQuery.staleTime,
-    gcTime: 5 * 60 * 1000,
+    gcTime: DETAIL_GC_TIME,
     refetchInterval: !tabQuery.reloadGap ? tabQuery.refetchInterval
       : !streamUsable ? streamFallbackPollInterval(streamState, tabQuery.refetchInterval || 0)
         : checking ? tabQuery.refetchInterval : false,
-    // A Trackers reload that came while the page was hidden runs when the page
-    // shows again. Content and the piece bar reload only on a row change, also
-    // after the network comes back.
     refetchOnWindowFocus: tab === "trackers" ? (q: Query) => q.state.isInvalidated : false,
     refetchOnReconnect: !tabQuery.reloadGap,
   })
@@ -133,12 +127,10 @@ export function useTorrentDetailTab<T extends TorrentDetailTab>(
     if (hash === null || rowKey === null) {
       return
     }
-    // A fetch before the first row cannot tell a change, so it takes this row.
     const last = fetched.current
     if (last.key === null) {
       last.key = rowKey
     }
-    // Until a fetch succeeds, the tab tries again after each gap.
     if (!streamUsable || checking || !visible || isFetching || (last.ok && rowKey === last.key)) {
       return
     }
@@ -152,10 +144,13 @@ export function useTorrentDetailTab<T extends TorrentDetailTab>(
     [properties, row]
   )
 
+  const retry = useCallback(() => void refetch(), [refetch])
+
   return {
     data: (tab === "general" ? general : query.data) as TabData[T] | undefined,
     isLoading: query.isLoading,
     error: query.error,
+    retry,
   }
 }
 
@@ -163,18 +158,55 @@ function subscribeFocus(onChange: () => void): () => void {
   return focusManager.subscribe(onChange)
 }
 
-// reloadKey changes when the row shows a change of progress or state. A
-// complete torrent goes between uploading and stalledUP while it seeds, and
-// its files do not change, so for it only a check counts.
 function reloadKey(row: Torrent): string {
   const state = row.progress < 1 || CHECKING_STATES.has(row.state) ? row.state : "complete"
   return `${row.progress}|${state}`
 }
 
-// mergeLiveRow puts the values of the live row over the properties that load
-// one time. The other fields (comment, creator, save path) keep the loaded
-// value. The piece counts come from the row only on qBittorrent 5.2 and later,
-// where pieces_num is set.
+export function propertiesFromRow(row: Torrent): TorrentProperties {
+  return mergeLiveRow({
+    addition_date: row.added_on,
+    comment: row.comment ?? "",
+    completion_date: -1,
+    created_by: row.created_by ?? "",
+    creation_date: -1,
+    dl_limit: row.dl_limit,
+    dl_speed: row.dlspeed,
+    dl_speed_avg: 0,
+    download_path: row.download_path,
+    eta: row.eta,
+    hash: row.hash,
+    infohash_v1: row.infohash_v1,
+    infohash_v2: row.infohash_v2,
+    is_private: row.private ?? false,
+    last_seen: row.seen_complete,
+    name: row.name,
+    nb_connections: 0,
+    nb_connections_limit: 0,
+    peers: row.num_leechs,
+    peers_total: row.num_incomplete,
+    piece_size: 0,
+    pieces_have: row.pieces_have ?? 0,
+    pieces_num: row.pieces_num ?? 0,
+    reannounce: row.reannounce ?? 0,
+    save_path: row.save_path,
+    seeding_time: row.seeding_time,
+    seeds: row.num_seeds,
+    seeds_total: row.num_complete,
+    share_ratio: row.ratio,
+    time_elapsed: row.time_active,
+    total_downloaded: row.downloaded,
+    total_downloaded_session: row.downloaded_session,
+    total_size: row.total_size || row.size,
+    total_uploaded: row.uploaded,
+    total_uploaded_session: row.uploaded_session,
+    total_wasted: 0,
+    up_limit: row.up_limit,
+    up_speed: row.upspeed,
+    up_speed_avg: 0,
+  }, row)
+}
+
 function mergeLiveRow(properties: TorrentProperties, row: Torrent | null): TorrentProperties {
   if (!row) {
     return properties
@@ -193,19 +225,18 @@ function mergeLiveRow(properties: TorrentProperties, row: Torrent | null): Torre
     total_uploaded: row.uploaded,
     time_elapsed: row.time_active,
     seeding_time: row.seeding_time,
+    save_path: row.save_path,
+    download_path: row.download_path,
+    dl_limit: row.dl_limit,
+    up_limit: row.up_limit,
+    completion_date: isNeverCompletedTimestamp(row.completion_on) ? -1 : row.completion_on,
   }
 }
 
-// useTrackersReload reloads the Trackers tab when the tracker count or the
-// Tracker health verdict of the live row changes. The qBittorrent 5.2 tracker
-// flags are not in the row, so a change that is only a warning does not reload
-// the tab. While the page is hidden, it only marks the list stale.
 function useTrackersReload(instanceId: number, hash: string | null, row: Torrent | null) {
   const queryClient = useQueryClient()
   const torrentKey = `${instanceId}|${hash}`
   const trackerState = hash !== null && row?.hash === hash ? `${row.trackers_count}|${row.tracker_health ?? ""}` : null
-  // The last state of each torrent, so a change while another torrent was open
-  // still reloads the list on the return.
   const seen = useRef(new Map<string, string>())
   useEffect(() => {
     if (trackerState === null) {
@@ -223,9 +254,6 @@ function useTrackersReload(instanceId: number, hash: string | null, row: Torrent
   }, [hash, instanceId, queryClient, torrentKey, trackerState])
 }
 
-// useLiveRow follows the one-row stream view of the torrent. While the stream
-// is not usable and the panel is ready, it polls the row at the stream
-// fallback interval.
 function useLiveRow(instanceId: number, hash: string | null, ready: boolean): { row: Torrent | null; streamState: StreamState } {
   const streamParams = useMemo(() => hash === null ? null : {
     instanceId,

@@ -46,9 +46,20 @@ func NewClient(baseURL, apiKey string, basicUsername, basicPassword *string, ins
 		basicUser:    strings.TrimSpace(stringOrEmpty(basicUsername)),
 		basicPass:    strings.TrimSpace(stringOrEmpty(basicPassword)),
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:       timeout,
+			CheckRedirect: dropAPIKeyOffHost,
 		},
 	}
+}
+
+func dropAPIKeyOffHost(req *http.Request, via []*http.Request) error {
+	if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+		req.Header.Del("X-Api-Key")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 func (c *Client) Ping(ctx context.Context) error {
@@ -61,7 +72,7 @@ func (c *Client) Ping(ctx context.Context) error {
 
 	c.setHeaders(req)
 
-	resp, err := c.httpClient.Do(req) //nolint:bodyclose // closed by DrainAndClose
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("connection failed: %w", err)
 	}
@@ -72,8 +83,7 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
 	var status SystemStatusResponse
@@ -114,7 +124,7 @@ func (c *Client) ParseTitleLookupResult(ctx context.Context, title string) (*Ext
 
 	c.setHeaders(req)
 
-	resp, err := c.httpClient.Do(req) //nolint:bodyclose // closed by DrainAndClose
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -125,8 +135,7 @@ func (c *Client) ParseTitleLookupResult(ctx context.Context, title string) (*Ext
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
 	switch c.instanceType {
@@ -168,6 +177,9 @@ func (c *Client) hydrateSonarrSeries(ctx context.Context, result *ExternalIDsLoo
 
 	fullSeries, err := c.sonarrSeriesByID(ctx, series.ID)
 	if err != nil {
+		if result != nil {
+			result.Incomplete = true
+		}
 		return result
 	}
 
@@ -194,6 +206,9 @@ func (c *Client) radarrMovieLookupResult(ctx context.Context, parseResp *RadarrP
 
 	fullMovie, err := c.radarrMovieByID(ctx, parseResp.Movie.ID)
 	if err != nil {
+		if result != nil {
+			result.Incomplete = true
+		}
 		return result
 	}
 
@@ -224,6 +239,7 @@ func mergeLookupResults(base, hydrated *ExternalIDsLookupResult) *ExternalIDsLoo
 	for _, title := range hydrated.Titles {
 		addUniqueTitle(&result.Titles, title)
 	}
+	result.TitleSeasons = hydrated.TitleSeasons
 	if result.IDs == nil && len(result.Titles) == 0 {
 		return nil
 	}
@@ -307,7 +323,7 @@ func (c *Client) getJSON(ctx context.Context, path string, params url.Values, ta
 	}
 	c.setHeaders(req)
 
-	resp, err := c.httpClient.Do(req) //nolint:bodyclose // closed by DrainAndClose
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}
@@ -317,8 +333,7 @@ func (c *Client) getJSON(ctx context.Context, path string, params url.Values, ta
 		return errors.New("authentication failed: invalid API key")
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(target); err != nil {
 		return fmt.Errorf("failed to decode response: %w", err)

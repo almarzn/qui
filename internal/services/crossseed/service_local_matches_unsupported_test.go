@@ -19,14 +19,14 @@ func TestLocalLinkedMatchType_UnsupportedPlatformSkipsCandidateFetchWithoutHardl
 	fileName := "Movie.2023.1080p.WEB.mkv"
 	sourceDir, candidateDir := writeHardlinkFixture(t, fileName, false)
 	sourceFiles := qbt.TorrentFiles{{Name: fileName, Size: 4}}
-	service := hardlinkTestService(map[string]qbt.TorrentFiles{
-		normalizeHash(hlSourceHash): sourceFiles,
+	service := hardlinkTestService(t, map[string]qbt.TorrentFiles{
+		hlSourceHash: sourceFiles,
 	})
 	matchCtx := hardlinkTestMatchCtx(service, sourceDir)
 	err := matchCtx.getSourceFiles()
 	require.NoError(t, err)
 
-	service.syncManager = &localMatchSyncManager{errorOnFetch: errors.New("unexpected candidate fetch")}
+	service.syncManager.(*localMatchSyncManager).errorOnFetch = errors.New("unexpected candidate fetch")
 	matchType := service.localLinkedMatchType(
 		matchCtx,
 		&models.Instance{ID: 1, HasLocalFilesystemAccess: true},

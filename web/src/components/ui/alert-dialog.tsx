@@ -7,14 +7,16 @@
 
 import * as React from "react"
 import * as AlertDialogPrimitive from "@radix-ui/react-alert-dialog"
+import { cva, type VariantProps } from "class-variance-authority"
 
+import { usePanelOpen } from "@/hooks/useCloseOnBack"
 import { cn } from "@/lib/utils"
 import { buttonVariants } from "@/components/ui/button"
+import { StatusBarTint } from "@/components/ui/status-bar-tint"
 
-function AlertDialog({
-  ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Root>) {
-  return <AlertDialogPrimitive.Root data-slot="alert-dialog" {...props} />
+function AlertDialog({ blockBack, ...props }: React.ComponentProps<typeof AlertDialogPrimitive.Root> & { blockBack?: boolean }) {
+  const panel = usePanelOpen(props, blockBack)
+  return <AlertDialogPrimitive.Root data-slot="alert-dialog" {...props} {...panel} />
 }
 
 function AlertDialogTrigger({
@@ -45,7 +47,9 @@ function AlertDialogOverlay({
         className
       )}
       {...props}
-    />
+    >
+      <StatusBarTint />
+    </AlertDialogPrimitive.Overlay>
   )
 }
 
@@ -123,13 +127,28 @@ function AlertDialogDescription({
   )
 }
 
+const alertDialogActionVariants = cva(buttonVariants(), {
+  variants: {
+    variant: {
+      default: "",
+      destructive:
+        "bg-destructive text-destructive-foreground hover:bg-destructive/90",
+    },
+  },
+  defaultVariants: {
+    variant: "default",
+  },
+})
+
 function AlertDialogAction({
   className,
+  variant,
   ...props
-}: React.ComponentProps<typeof AlertDialogPrimitive.Action>) {
+}: React.ComponentProps<typeof AlertDialogPrimitive.Action> &
+  VariantProps<typeof alertDialogActionVariants>) {
   return (
     <AlertDialogPrimitive.Action
-      className={cn(buttonVariants(), className)}
+      className={cn(alertDialogActionVariants({ variant }), className)}
       {...props}
     />
   )

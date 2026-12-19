@@ -3,18 +3,28 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { RenameTorrentFileDialog, SetCategoryDialog, TagEditorDialog } from "@/components/torrents/TorrentDialogs"
+import { RenameTorrentFileDialog, SetCategoryDialog, SetLocationDialog, TagEditorDialog } from "@/components/torrents/TorrentDialogs"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { useIncognito } from "@/lib/incognito"
 import { makeFilters } from "@/test/mockFilters"
 import { makeTorrent } from "@/test/mockTorrent"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { useState, type ReactNode } from "react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-const translation = vi.hoisted(() => ({ t: (key: string) => key }))
+const mocks = vi.hoisted(() => ({
+  incognito: false,
+  showValues: false,
+  autocomplete: { suggestions: [] as string[], isLoading: false },
+}))
+const translation = vi.hoisted(() => ({ t: (key: string, values?: Record<string, unknown>) => mocks.showValues && values ? [key, ...Object.values(values)].join(" ") : key }))
 vi.mock("react-i18next", () => ({
   useTranslation: () => translation,
 }))
+vi.mock("@/lib/incognito/mode", () => ({ useIncognitoMode: () => [mocks.incognito, () => {}] }))
 const api = vi.hoisted(() => ({ getTorrentField: vi.fn(() => new Promise(() => {})) }))
 vi.mock("@/lib/api", () => ({ api }))
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
@@ -22,10 +32,28 @@ vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: () => ({ getTotalSize: () => 0, getVirtualItems: () => [] }),
 }))
 vi.mock("@/hooks/usePathAutocomplete", () => ({
-  usePathAutocomplete: () => ({ suggestions: [], isLoading: false }),
+  usePathAutocomplete: (onSelect: (path: string) => void) => ({ ...mocks.autocomplete, handleSelect: onSelect }),
 }))
 
-afterEach(cleanup)
+const noSuggestions = mocks.autocomplete
+const autocompleteWithSuggestions = {
+  suggestions: ["/srv/planted/movies/"],
+  showSuggestions: true,
+  highlightedIndex: -1,
+  isLoading: false,
+  handleInputChange: vi.fn(),
+  handleKeyDown: vi.fn(),
+  handleBlur: vi.fn(),
+  inputRef: { current: null },
+  listRef: { current: null },
+}
+
+afterEach(() => {
+  cleanup()
+  mocks.incognito = false
+  mocks.showValues = false
+  mocks.autocomplete = noSuggestions
+})
 
 function renderDialog(path: string) {
   render(
@@ -47,38 +75,68 @@ describe("RenameTorrentFileDialog", () => {
     await waitFor(() => expect(input.selectionEnd).toBe(name.lastIndexOf(".")))
     expect(input.selectionStart).toBe(0)
     expect(input.value.slice(input.selectionEnd!)).toBe(".mkv")
-    // backward direction keeps the caret at the start, so engines that scroll
-    // the caret into view show the start of the name, not the dot boundary
     expect(input.selectionDirection).toBe("backward")
   })
 
   it("scrolls the input back to the start so the unselected extension is not hidden off-screen (#2107)", async () => {
     const name = "Movie.Name.2023.UHD.BluRay.2160p.DTS-HD.MA.5.1.HEVC.REMUX-GROUP.mkv"
-    const input = renderDialog(`folder/${name}`)
-    // jsdom does no layout, so emulate the scroll a real browser performs when
-    // it brings the selection end of an overflowing value into view.
-    let scrollLeft = 500
-    Object.defineProperty(input, "scrollLeft", {
-      configurable: true,
-      get: () => scrollLeft,
-      set: (v: number) => { scrollLeft = v },
+    const scrolls: [Element, number][] = []
+    vi.spyOn(Element.prototype, "scrollLeft", "set").mockImplementation(function (this: Element, value: number) {
+      scrolls.push([this, value])
     })
+    const input = renderDialog(`folder/${name}`)
     await waitFor(() => expect(input.selectionEnd).toBe(name.lastIndexOf(".")))
-    expect(scrollLeft).toBe(0)
+    expect(scrolls.filter(([element]) => element === input).at(-1)?.[1]).toBe(0)
+  })
+
+  it("keeps the extension out of the selection when a menu item opens the dialog", async () => {
+    const name = "Example.Show.S01E01.1080p.WEB-DL-GROUP.mkv"
+    function FileMenu() {
+      const [open, setOpen] = useState(false)
+      return (
+        <>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button type="button">Row actions</button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent>
+              <DropdownMenuItem onSelect={() => setOpen(true)}>Rename</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <RenameTorrentFileDialog open={open} onOpenChange={setOpen} files={[{ name: `folder/${name}` }]} onConfirm={() => {}} initialPath={`folder/${name}`} />
+        </>
+      )
+    }
+    const user = userEvent.setup()
+    render(<FileMenu />)
+
+    await user.click(screen.getByRole("button", { name: "Row actions" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }))
+    const input = await waitFor(() => document.getElementById("fileName") as HTMLInputElement)
+
+    await waitFor(() => expect([input.selectionStart, input.selectionEnd]).toEqual([0, name.lastIndexOf(".")]))
+    expect(document.activeElement).toBe(input)
   })
 
   it("selects the whole name when there is no extension", async () => {
     const input = renderDialog("folder/NoExtensionFile")
-    await waitFor(() => expect(input.selectionEnd).toBe("NoExtensionFile".length))
-    expect(input.selectionStart).toBe(0)
+    await waitFor(() => expect([input.selectionStart, input.selectionEnd]).toEqual([0, "NoExtensionFile".length]))
   })
 })
 
+function withQueryClient(client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
+  return function Wrapper({ children }: { children: ReactNode }) {
+    return (
+      <QueryClientProvider client={client}>
+        <TooltipProvider>{children}</TooltipProvider>
+      </QueryClientProvider>
+    )
+  }
+}
+
 describe("TagEditorDialog", () => {
-  // The torrent list rebuilds the request on each stream update. The same
-  // selection in new arrays must not restart the tag read, or a read slower
-  // than the updates never ends.
-  it("reads the tags of a Select all selection one time while the request contents stay the same", () => {
+  it("reads the tags of a Select all selection one time while the request contents stay the same", async () => {
+    api.getTorrentField.mockClear()
     const onOpenChange = () => {}
     const props = (filters = makeFilters()) => ({
       open: true,
@@ -89,16 +147,14 @@ describe("TagEditorDialog", () => {
       onConfirm: () => {},
       selectionRequest: { instanceId: 1, hashes: [], selectAll: true, filters, search: "", excludeHashes: [] },
     })
-    const { rerender } = render(<TagEditorDialog {...props()} />)
+    const { rerender } = render(<TagEditorDialog {...props()} />, { wrapper: withQueryClient() })
     rerender(<TagEditorDialog {...props()} />)
-    expect(api.getTorrentField).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(api.getTorrentField).toHaveBeenCalledTimes(1))
 
     rerender(<TagEditorDialog {...props(makeFilters({ status: ["paused"] }))} />)
-    expect(api.getTorrentField).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(api.getTorrentField).toHaveBeenCalledTimes(2))
   })
-  // A live sort reorders the loaded rows. Their tags do not decide the tags of
-  // a selection past the loaded rows, so the reorder must not restart the read.
-  it("keeps the Select all tag read when the loaded rows change order", () => {
+  it("keeps the Select all tag read when the loaded rows change order", async () => {
     api.getTorrentField.mockClear()
     const onOpenChange = () => {}
     const request = { instanceId: 1, hashes: [], selectAll: true, filters: makeFilters(), search: "", excludeHashes: [] }
@@ -106,8 +162,41 @@ describe("TagEditorDialog", () => {
     const props = (selectedTorrents = rows) => ({
       open: true, onOpenChange, availableTags: [], selectedTorrents, hashCount: 7500, onConfirm: () => {}, selectionRequest: request,
     })
-    const { rerender } = render(<TagEditorDialog {...props()} />)
+    const { rerender } = render(<TagEditorDialog {...props()} />, { wrapper: withQueryClient() })
     rerender(<TagEditorDialog {...props([rows[1], rows[0]])} />)
+    await waitFor(() => expect(api.getTorrentField).toHaveBeenCalledTimes(1))
+  })
+
+  const selectAllProps = (open: boolean) => ({
+    open,
+    onOpenChange: () => {},
+    availableTags: ["alpha", "beta"],
+    selectedTorrents: [],
+    hashCount: 7500,
+    onConfirm: () => {},
+    selectionRequest: { instanceId: 1, hashes: [], selectAll: true, filters: makeFilters(), search: "", excludeHashes: [] },
+  })
+
+  it("holds the tag list shape with the known tags while the Select all tags load, and shows them at once on a second open", async () => {
+    api.getTorrentField.mockClear()
+    let answer: (value: { values: string[]; total: number }) => void = () => {}
+    api.getTorrentField.mockImplementationOnce(() => new Promise(resolve => { answer = resolve }))
+    const wrapper = withQueryClient()
+    const { rerender } = render(<TagEditorDialog {...selectAllProps(true)} />, { wrapper })
+
+    await waitFor(() => expect(api.getTorrentField).toHaveBeenCalledTimes(1))
+    expect(screen.getByText("alpha")).toBeTruthy()
+    expect(screen.getByText("beta")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "dialogs.tagEditor.clearAll" }).hasAttribute("disabled")).toBe(true)
+    expect(screen.queryByText("dialogs.tagEditor.off")).toBeNull()
+
+    answer({ values: ["alpha"], total: 7500 })
+    await screen.findByText("dialogs.tagEditor.mixed")
+
+    rerender(<TagEditorDialog {...selectAllProps(false)} />)
+    rerender(<TagEditorDialog {...selectAllProps(true)} />)
+
+    expect(screen.getByText("dialogs.tagEditor.mixed")).toBeTruthy()
     expect(api.getTorrentField).toHaveBeenCalledTimes(1)
   })
 })
@@ -129,7 +218,6 @@ describe("SetCategoryDialog", () => {
   }
   const row = (name: string) => screen.getByRole("button", { name })
 
-  // regression: #2512
   it("keeps a typed name that extends an existing category", async () => {
     const { input, onConfirm } = renderCategoryDialog()
     await userEvent.type(input, "anime")
@@ -137,7 +225,7 @@ describe("SetCategoryDialog", () => {
     expect(row("anime").classList.contains("bg-accent")).toBe(false)
     await userEvent.type(input, ".x")
     expect(input.value).toBe("anime.x")
-    await userEvent.click(screen.getByText("dialogs.setCategory.setCategory"))
+    await userEvent.click(screen.getByText(/dialogs\.setCategory\.confirmCount/))
     expect(onConfirm).toHaveBeenCalledWith("anime.x")
   })
 
@@ -147,7 +235,6 @@ describe("SetCategoryDialog", () => {
     expect(onConfirm).toHaveBeenCalledWith("anime.x")
   })
 
-  // regression: #2512
   it("selects a clicked row and empties the typed name", async () => {
     const { input, onConfirm } = renderCategoryDialog()
     await userEvent.type(input, "new")
@@ -158,15 +245,13 @@ describe("SetCategoryDialog", () => {
     expect(row("movies").classList.contains("bg-accent")).toBe(false)
     await userEvent.type(input, "{Backspace}")
     await userEvent.click(row("anime"))
-    await userEvent.click(screen.getByText("dialogs.setCategory.setCategory"))
+    await userEvent.click(screen.getByText(/dialogs\.setCategory\.confirmCount/))
     expect(onConfirm).toHaveBeenCalledWith("anime")
   })
 
-  // regression: #4358
   it("shows the full path of a subcategory on a tap, and the tap still selects it", () => {
     const touchWindow = window as Window & { ontouchstart?: unknown }
     touchWindow.ontouchstart = null
-    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
     try {
       render(
         <SetCategoryDialog
@@ -200,5 +285,108 @@ describe("SetCategoryDialog", () => {
     cleanup()
     const unlisted = renderCategoryDialog(vi.fn(), "gone")
     expect(unlisted.input.value).toBe("gone")
+  })
+})
+
+const fake = () => renderHook(() => useIncognito()).result.current
+
+describe("SetCategoryDialog in incognito mode", () => {
+  beforeEach(() => { mocks.incognito = true })
+  const categories = { "planted-tv": { name: "planted-tv", savePath: "" }, "planted-tv/anime": { name: "planted-tv/anime", savePath: "" } }
+
+  it("shows fake categories and confirms the real one behind a row", () => {
+    const view = fake()
+    const onConfirm = vi.fn()
+    render(
+      <SetCategoryDialog open onOpenChange={() => {}} availableCategories={categories} hashCount={1} onConfirm={onConfirm} useSubcategories />,
+      { wrapper: TooltipProvider }
+    )
+
+    const text = document.body.textContent ?? ""
+    expect(text).not.toContain("planted")
+    expect(text).toContain(view.category("planted-tv"))
+    expect(text).toContain(view.category("planted-tv/anime"))
+
+    fireEvent.click(screen.getByRole("button", { name: view.category("planted-tv/anime") }))
+    fireEvent.click(screen.getByText(/dialogs\.setCategory\.confirmCount/))
+    expect(onConfirm).toHaveBeenCalledWith("planted-tv/anime")
+  })
+
+  it("keeps an unlisted current category out of the field", () => {
+    render(
+      <SetCategoryDialog open onOpenChange={() => {}} availableCategories={categories} hashCount={1} onConfirm={vi.fn()} initialCategory="planted-gone" />,
+      { wrapper: TooltipProvider }
+    )
+    const input = document.getElementById("newCategory") as HTMLInputElement
+
+    expect(input.value).toBe("")
+    expect(input.placeholder).toBe(fake().category("planted-gone"))
+  })
+})
+
+describe("TagEditorDialog in incognito mode", () => {
+  beforeEach(() => {
+    mocks.incognito = true
+    mocks.showValues = true
+  })
+  it("shows fake tags in the list and in the summary of changes", async () => {
+    const view = fake()
+    render(
+      <TagEditorDialog
+        open
+        onOpenChange={() => {}}
+        availableTags={["planted-tag", "planted-keep"]}
+        selectedTorrents={[makeTorrent({ hash: "a", tags: "planted-keep" })]}
+        hashCount={1}
+        onConfirm={vi.fn()}
+      />,
+      { wrapper: withQueryClient() }
+    )
+    fireEvent.click(await screen.findByText(view.tag("planted-tag")))
+    fireEvent.click(screen.getByText(view.tag("planted-keep")))
+
+    await waitFor(() => expect(screen.getByText(/dialogs\.tagEditor\.removeEverywhere/).textContent).toContain(view.tag("planted-keep")))
+    expect(screen.getByText(/dialogs\.tagEditor\.addEverywhere/).textContent).toContain(view.tag("planted-tag"))
+    expect(document.body.textContent).not.toContain("planted")
+  })
+})
+
+describe("SetLocationDialog in incognito mode", () => {
+  beforeEach(() => {
+    mocks.incognito = true
+    mocks.autocomplete = autocompleteWithSuggestions
+  })
+  it("shows the current path as a fake placeholder and fake suggestions", () => {
+    const view = fake()
+    render(
+      <SetLocationDialog open onOpenChange={() => {}} hashCount={1} onConfirm={vi.fn()} initialLocation="/srv/planted/tv" capabilities={{ supportsPathAutocomplete: true } as never} />
+    )
+    const input = document.getElementById("location") as HTMLInputElement
+
+    expect(input.value).toBe("")
+    expect(input.placeholder).toBe(view.savePath("/srv/planted/tv"))
+    const text = document.body.textContent ?? ""
+    expect(text).not.toContain("planted")
+    expect(text).toContain(view.savePath("/srv/planted/movies/"))
+  })
+
+  it("keeps a picked suggestion hidden and confirms its real path", () => {
+    const view = fake()
+    const onConfirm = vi.fn()
+    render(
+      <SetLocationDialog open onOpenChange={() => {}} hashCount={1} onConfirm={onConfirm} initialLocation="/srv/planted/tv" capabilities={{ supportsPathAutocomplete: true } as never} />
+    )
+    const input = document.getElementById("location") as HTMLInputElement
+
+    fireEvent.click(screen.getByText(view.savePath("/srv/planted/movies/")))
+
+    expect(input.value).toBe("")
+    expect(input.placeholder).toBe(view.savePath("/srv/planted/movies/"))
+    expect(document.body.innerHTML).not.toContain("planted")
+    fireEvent.click(screen.getByRole("button", { name: /dialogs\.setLocation\.confirmCount/ }))
+    expect(onConfirm).toHaveBeenCalledWith("/srv/planted/movies/")
+
+    for (const char of "/srv/planted/movies/x") fireEvent.change(input, { target: { value: input.value + char } })
+    expect(input.value).toBe("/srv/planted/movies/x")
   })
 })

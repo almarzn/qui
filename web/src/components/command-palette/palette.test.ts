@@ -4,10 +4,10 @@
  */
 
 import { Circle } from "lucide-react"
-import { describe, expect, it } from "vitest"
-import { findEntry, INITIAL_PALETTE_STATE, type PaletteEntry, type PaletteGroup, type PaletteKeyContext, paletteKeyAction, paletteReducer, searchEntries } from "./palette"
+import { describe, expect, expectTypeOf, it } from "vitest"
+import { type DestinationEntry, findEntry, INITIAL_PALETTE_STATE, type PaletteEntry, type PaletteGroup, type PaletteKeyContext, paletteKeyAction, paletteReducer, searchEntries } from "./palette"
 
-function entry(id: string, label: string, extra: Partial<PaletteEntry> = {}): PaletteEntry {
+function entry(id: string, label: string, extra: Partial<DestinationEntry> = {}): DestinationEntry {
   return { id, label, icon: Circle, run: () => {}, ...extra }
 }
 
@@ -29,12 +29,10 @@ const ids = (entries: PaletteEntry[]) => entries.map(found => found.id)
 
 describe("searchEntries", () => {
   it("puts the best match first", () => {
-    // "seedbox" comes before "Dashboard" in the list, and it has its "d" in the middle of the word.
     expect(ids(searchEntries(groups, "d")).at(0)).toBe("page.dashboard")
   })
 
   it("puts an entry whose label matches before an entry that matches through its trail", () => {
-    // The trail "Settings › General" is a better match for "seg" than the label "Settings".
     expect(ids(searchEntries(groups, "seg"))).toEqual(["page.settings", "settings.themes"])
   })
 
@@ -133,5 +131,21 @@ describe("paletteKeyAction", () => {
   it("leaves a key of an input method alone", () => {
     expect(paletteKeyAction(press("Backspace", { isComposing: true }), inSections, false)).toBeNull()
     expect(paletteKeyAction(press("Backspace", { keyCode: 229 }), inSections, false)).toBeNull()
+  })
+})
+
+const pauseRow = { id: "command.Pause", commandId: "torrent.pause", label: "Pause", icon: Circle } as const
+expectTypeOf(pauseRow).toExtend<PaletteEntry>()
+expectTypeOf({ ...pauseRow, run: () => {} }).not.toExtend<PaletteEntry>()
+
+describe("torrent action rows", () => {
+  const row = (label: string): PaletteEntry => ({ ...pauseRow, id: `command.${label}`, label })
+  const found = (labels: string[], query: string) => searchEntries([{ id: "torrent-actions", entries: labels.map(row) }], query).map(entry => entry.label)
+
+  it("match the start of a word, and anywhere in Chinese and Japanese", () => {
+    expect(found(["Pause", "Resume"], "ause")).toEqual([])
+    expect(found(["Pause", "Resume"], "pau")).toEqual(["Pause"])
+    expect(found(["暂停", "恢复"], "停")).toEqual(["暂停"])
+    expect(found(["一時停止", "再開"], "停止")).toEqual(["一時停止"])
   })
 })

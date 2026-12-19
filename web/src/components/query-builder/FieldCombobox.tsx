@@ -18,22 +18,22 @@ import { cn } from "@/lib/utils";
 import { Check, ChevronsUpDown } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { FIELD_GROUPS, getFieldLabel, getFieldGroupLabel, getFieldType, type DisabledField } from "./constants";
+import { FIELD_GROUPS, getFieldLabel, getFieldGroupLabel, getFieldTypeLabel, type DisabledField } from "./constants";
 import { DisabledOption } from "./DisabledOption";
 
 interface FieldComboboxProps {
   value: string;
   onChange: (value: string) => void;
+  includeInstance?: boolean;
   disabledFields?: DisabledField[];
 }
 
-export function FieldCombobox({ value, onChange, disabledFields }: FieldComboboxProps) {
+export function FieldCombobox({ value, onChange, disabledFields, includeInstance }: FieldComboboxProps) {
   const { t } = useTranslation("automations");
   const [open, setOpen] = useState(false);
 
   const selectedLabel = value ? getFieldLabel(value, t) : null;
 
-  // Check if a field is disabled and get its reason
   const getDisabledReason = (field: string): string | null => {
     const disabled = disabledFields?.find(d => d.field === field);
     return disabled?.reason ?? null;
@@ -64,6 +64,7 @@ export function FieldCombobox({ value, onChange, disabledFields }: FieldCombobox
         value={value}
         onChange={onChange}
         setOpen={setOpen}
+        includeInstance={includeInstance}
         getDisabledReason={getDisabledReason}
       />
     </ResponsiveCommandPopover>
@@ -75,7 +76,9 @@ function FieldComboboxContent({
   onChange,
   setOpen,
   getDisabledReason,
+  includeInstance,
 }: {
+  includeInstance?: boolean;
   value: string;
   onChange: (value: string) => void;
   setOpen: (open: boolean) => void;
@@ -90,11 +93,12 @@ function FieldComboboxContent({
       <ResponsiveCommandList>
         <ResponsiveCommandEmpty>{t("queryBuilder.noFieldFound")}</ResponsiveCommandEmpty>
         {FIELD_GROUPS.map((group) => {
+          const fields = includeInstance && group.label === "Identity" ? ["INSTANCE", ...group.fields] : group.fields;
           const groupLabel = getFieldGroupLabel(group.label, t);
           return (
             <ResponsiveCommandGroup key={group.label} heading={groupLabel}>
-              {group.fields.map((field) => {
-                const fieldType = getFieldType(field);
+              {fields.map((field) => {
+                const fieldType = getFieldTypeLabel(field, t);
                 const fieldLabel = getFieldLabel(field, t);
                 const disabledReason = getDisabledReason(field);
                 const isDisabled = disabledReason !== null;
@@ -115,7 +119,7 @@ function FieldComboboxContent({
                         <span>{fieldLabel}</span>
                         <span className={cn(
                           "ml-auto text-muted-foreground",
-                          isMobile ? "text-xs" : "text-[10px]"
+                          isMobile ? "text-xs" : "text-10"
                         )}>
                           {fieldType}
                         </span>
@@ -146,7 +150,7 @@ function FieldComboboxContent({
                     <span className={cn(
                       "ml-auto",
                       isSelected ? "text-primary/70" : "text-muted-foreground",
-                      isMobile ? "text-xs" : "text-[10px]"
+                      isMobile ? "text-xs" : "text-10"
                     )}>
                       {fieldType}
                     </span>

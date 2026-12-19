@@ -4,6 +4,7 @@
  */
 
 import { OrphanScanRemoteLimits } from "@/components/instances/preferences/OrphanScanRemoteLimits"
+import { FormPlaceholder } from "@/components/kit/Placeholder"
 import { Button } from "@/components/ui/button"
 import { FieldHelp } from "@/components/ui/field-help"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -16,20 +17,24 @@ import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useOrphanScanSettings, useUpdateOrphanScanSettings } from "@/hooks/useOrphanScan"
 import type { OrphanScanSettings, OrphanScanSettingsUpdate } from "@/types"
-import { AlertTriangle, Info, Loader2 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { AlertTriangle, Info } from "lucide-react"
+import { useState, type ReactNode } from "react"
 import { Trans, useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
+interface OrphanScanSettingsFormParts {
+  body: ReactNode
+  footer: ReactNode
+  pending: boolean
+}
+
 interface OrphanScanSettingsFormProps {
   instanceId: number
-  /** The instance is remote, where deletion and auto-cleanup need file identity. */
   isRemote?: boolean
-  /** The instance reads file identity. */
   hasIdentity?: boolean
-  onSuccess?: () => void
-  /** Form ID for external submit button. When provided, the internal submit button is hidden. */
   formId?: string
+  onSuccess?: () => void
+  children?: (parts: OrphanScanSettingsFormParts) => ReactNode
 }
 
 const DEFAULT_SETTINGS: Omit<OrphanScanSettings, "id" | "instanceId" | "createdAt" | "updatedAt"> = {
@@ -50,8 +55,9 @@ export function OrphanScanSettingsForm({
   instanceId,
   isRemote = false,
   hasIdentity = false,
-  onSuccess,
   formId,
+  onSuccess,
+  children,
 }: OrphanScanSettingsFormProps) {
   const { t } = useTranslation("instances")
   const settingsQuery = useOrphanScanSettings(instanceId)
@@ -60,45 +66,39 @@ export function OrphanScanSettingsForm({
   const [settings, setSettings] = useState<typeof DEFAULT_SETTINGS>(() => ({ ...DEFAULT_SETTINGS }))
   const [ignorePathsText, setIgnorePathsText] = useState("")
 
-  // Track acknowledgment for enabling auto-cleanup
   const [autoCleanupAcknowledged, setAutoCleanupAcknowledged] = useState(false)
 
-  // Track whether auto-cleanup was already enabled when form loaded
   const [initialAutoCleanupEnabled, setInitialAutoCleanupEnabled] = useState(false)
 
-  // Reset settings when query data changes
-  useEffect(() => {
-    if (settingsQuery.data) {
-      setSettings({
-        enabled: settingsQuery.data.enabled,
-        gracePeriodMinutes: settingsQuery.data.gracePeriodMinutes,
-        scanIntervalHours: settingsQuery.data.scanIntervalHours,
-        previewSort: settingsQuery.data.previewSort ?? "size_desc",
-        maxFilesPerRun: settingsQuery.data.maxFilesPerRun,
-        ignorePaths: [...settingsQuery.data.ignorePaths],
-        autoCleanupEnabled: settingsQuery.data.autoCleanupEnabled,
-        autoCleanupMaxFiles: settingsQuery.data.autoCleanupMaxFiles,
-        scanDefaultSavePath: settingsQuery.data.scanDefaultSavePath ?? false,
-        scanCategoryPaths: settingsQuery.data.scanCategoryPaths ?? false,
-        deleteAbandonedDirs: settingsQuery.data.deleteAbandonedDirs ?? false,
-      })
-      setIgnorePathsText(settingsQuery.data.ignorePaths.join("\n"))
-      setInitialAutoCleanupEnabled(settingsQuery.data.autoCleanupEnabled)
-      // If auto-cleanup is already enabled, user doesn't need to re-acknowledge
-      setAutoCleanupAcknowledged(settingsQuery.data.autoCleanupEnabled)
-    }
-  }, [settingsQuery.data])
+  const [syncedData, setSyncedData] = useState<OrphanScanSettings>()
 
-  // Reset acknowledgment when user enables auto-cleanup (if it wasn't initially enabled)
+  if (settingsQuery.data && settingsQuery.data !== syncedData) {
+    setSyncedData(settingsQuery.data)
+    setSettings({
+      enabled: settingsQuery.data.enabled,
+      gracePeriodMinutes: settingsQuery.data.gracePeriodMinutes,
+      scanIntervalHours: settingsQuery.data.scanIntervalHours,
+      previewSort: settingsQuery.data.previewSort ?? "size_desc",
+      maxFilesPerRun: settingsQuery.data.maxFilesPerRun,
+      ignorePaths: [...settingsQuery.data.ignorePaths],
+      autoCleanupEnabled: settingsQuery.data.autoCleanupEnabled,
+      autoCleanupMaxFiles: settingsQuery.data.autoCleanupMaxFiles,
+      scanDefaultSavePath: settingsQuery.data.scanDefaultSavePath ?? false,
+      scanCategoryPaths: settingsQuery.data.scanCategoryPaths ?? false,
+      deleteAbandonedDirs: settingsQuery.data.deleteAbandonedDirs ?? false,
+    })
+    setIgnorePathsText(settingsQuery.data.ignorePaths.join("\n"))
+    setInitialAutoCleanupEnabled(settingsQuery.data.autoCleanupEnabled)
+    setAutoCleanupAcknowledged(settingsQuery.data.autoCleanupEnabled)
+  }
+
   const handleAutoCleanupToggle = (checked: boolean) => {
     setSettings(prev => ({ ...prev, autoCleanupEnabled: checked }))
-    // Only require acknowledgment if enabling and it wasn't initially enabled
     if (checked && !initialAutoCleanupEnabled) {
       setAutoCleanupAcknowledged(false)
     }
   }
 
-  // Check if we need acknowledgment for saving
   const needsAutoCleanupAcknowledgment = settings.autoCleanupEnabled && !initialAutoCleanupEnabled && !autoCleanupAcknowledged
 
   const persistSettings = (nextSettings: typeof DEFAULT_SETTINGS, successMessage?: string) => {
@@ -112,8 +112,6 @@ export function OrphanScanSettingsForm({
       autoCleanupEnabled: nextSettings.autoCleanupEnabled,
       autoCleanupMaxFiles: Math.max(1, nextSettings.autoCleanupMaxFiles),
       scanDefaultSavePath: nextSettings.scanDefaultSavePath,
-      // Categories are a refinement of the default save path; persisting them
-      // as enabled while that is off would scan a subset of what the label says.
       scanCategoryPaths: nextSettings.scanDefaultSavePath && nextSettings.scanCategoryPaths,
       deleteAbandonedDirs: nextSettings.deleteAbandonedDirs,
     }
@@ -133,6 +131,7 @@ export function OrphanScanSettingsForm({
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (needsAutoCleanupAcknowledgment) return
     const ignorePaths = ignorePathsText.split("\n").map(p => p.trim()).filter(Boolean)
     persistSettings({ ...settings, ignorePaths })
   }
@@ -141,16 +140,15 @@ export function OrphanScanSettingsForm({
     setSettings(prev => ({ ...prev, enabled }))
   }
 
+  const finish = (body: ReactNode, footer: ReactNode = null) =>
+    children ? children({ body, footer, pending: updateMutation.isPending }) : body
+
   if (settingsQuery.isLoading) {
-    return (
-      <div className="flex items-center justify-center py-12">
-        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-      </div>
-    )
+    return finish(<FormPlaceholder fields={4} className="py-2" />)
   }
 
   if (settingsQuery.isError) {
-    return (
+    return finish(
       <div className="flex flex-col items-center justify-center py-12 text-center space-y-2">
         <p className="text-sm text-destructive">{t("preferences.orphanScanSettings.failedToLoadSettings")}</p>
         <Button variant="outline" size="sm" onClick={() => settingsQuery.refetch()}>
@@ -167,7 +165,7 @@ export function OrphanScanSettingsForm({
           <h3 className="text-base font-medium">{t("preferences.orphanScanSettings.settingsTitle")}</h3>
         </div>
       </div>
-      <div className="flex items-center gap-2 bg-muted/50 p-2 rounded-lg border shrink-0">
+      <div className="flex items-center justify-between gap-2 bg-muted/50 p-2 rounded-lg border shrink-0">
         <Label htmlFor="orphan-scan-enabled" className="font-medium text-sm cursor-pointer">
           {settings.enabled ? t("preferences.orphanScanSettings.enabled") : t("preferences.orphanScanSettings.disabled")}
         </Label>
@@ -204,12 +202,13 @@ export function OrphanScanSettingsForm({
             </div>
             <Select
               value={String(settings.scanIntervalHours)}
+              disabled={!settings.enabled}
               onValueChange={(value) => {
-                if (!value) return // Ignore empty values from Radix Select quirk
+                if (!value) return
                 setSettings(prev => ({ ...prev, scanIntervalHours: Number(value) }))
               }}
             >
-              <SelectTrigger id="scan-interval" className="h-9">
+              <SelectTrigger id="scan-interval" className="h-9 w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -220,6 +219,9 @@ export function OrphanScanSettingsForm({
                 <SelectItem value="24">{t("preferences.orphanScanSettings.every24Hours")}</SelectItem>
               </SelectContent>
             </Select>
+            {!settings.enabled && (
+              <p className="text-xs text-muted-foreground">{t("preferences.orphanScanSettings.scanIntervalOff")}</p>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -272,35 +274,6 @@ export function OrphanScanSettingsForm({
               <span className="text-sm text-muted-foreground shrink-0">{t("preferences.orphanScanSettings.perRun")}</span>
             </div>
           </div>
-        </div>
-
-        <div className="space-y-2 sm:max-w-sm">
-          <div className="flex items-center gap-2">
-            <Label htmlFor="preview-sort" className="text-sm font-medium">{t("preferences.orphanScanSettings.previewSort")}</Label>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Info className="h-3.5 w-3.5 text-muted-foreground/70 cursor-help" />
-              </TooltipTrigger>
-              <TooltipContent className="max-w-[300px]">
-                <p>{t("preferences.orphanScanSettings.previewSortTooltip")}</p>
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <Select
-            value={settings.previewSort}
-            onValueChange={(value) => {
-              if (!value) return
-              setSettings(prev => ({ ...prev, previewSort: value as typeof settings.previewSort }))
-            }}
-          >
-            <SelectTrigger id="preview-sort" className="h-9">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="size_desc">{t("preferences.orphanScanSettings.sizeLargestFirst")}</SelectItem>
-              <SelectItem value="directory_size_desc">{t("preferences.orphanScanSettings.directorySizeThenSize")}</SelectItem>
-            </SelectContent>
-          </Select>
         </div>
       </div>
 
@@ -391,11 +364,10 @@ export function OrphanScanSettingsForm({
 
           {settings.autoCleanupEnabled && (
             <div className="space-y-4 pl-3 border-l-2 border-muted">
-              {/* Warning banner when enabling auto-cleanup */}
               {!initialAutoCleanupEnabled && (
-                <div className="rounded-lg border border-yellow-500/50 bg-yellow-500/5 p-4 space-y-3">
+                <div className="rounded-lg border border-warning/50 bg-warning/5 p-4 space-y-3">
                   <div className="flex items-start gap-3">
-                    <AlertTriangle className="h-5 w-5 text-yellow-500 shrink-0 mt-0.5" />
+                    <AlertTriangle className="h-5 w-5 text-warning shrink-0 mt-0.5" />
                     <div className="space-y-2">
                       <p className="text-sm font-medium text-foreground">
                         {t("preferences.orphanScanSettings.autoDeleteWarningTitle")}
@@ -488,22 +460,63 @@ export function OrphanScanSettingsForm({
             className="font-mono text-sm"
           />
         </div>
+
+        <div className="space-y-2 sm:max-w-sm">
+          <div className="flex items-center gap-2">
+            <Label htmlFor="preview-sort" className="text-sm font-medium">{t("preferences.orphanScanSettings.previewSort")}</Label>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Info className="h-3.5 w-3.5 text-muted-foreground/70 cursor-help" />
+              </TooltipTrigger>
+              <TooltipContent className="max-w-[300px]">
+                <p>{t("preferences.orphanScanSettings.previewSortTooltip")}</p>
+              </TooltipContent>
+            </Tooltip>
+          </div>
+          <Select
+            value={settings.previewSort}
+            onValueChange={(value) => {
+              if (!value) return
+              setSettings(prev => ({ ...prev, previewSort: value as typeof settings.previewSort }))
+            }}
+          >
+            <SelectTrigger id="preview-sort" className="h-9 w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="size_desc">{t("preferences.orphanScanSettings.sizeLargestFirst")}</SelectItem>
+              <SelectItem value="directory_size_desc">{t("preferences.orphanScanSettings.directorySizeThenSize")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
       </div>
 
-      {!formId && (
-        <div className="flex justify-end pt-4">
-          <Button type="submit" disabled={updateMutation.isPending || needsAutoCleanupAcknowledgment}>
-            {updateMutation.isPending ? t("preferences.orphanScanSettings.saving") : t("preferences.orphanScanSettings.saveChanges")}
-          </Button>
-        </div>
-      )}
     </div>
   )
 
+  if (children) {
+    return finish(
+      <form id={formId} onSubmit={handleSubmit} className="space-y-6">
+        {headerContent}
+        {settingsContent}
+      </form>,
+      <Button type="submit" form={formId} pending={updateMutation.isPending} disabled={needsAutoCleanupAcknowledgment}>
+        {t("preferences.orphanScan.saveChanges")}
+      </Button>
+    )
+  }
+
   return (
-    <form id={formId} onSubmit={handleSubmit} className="space-y-6">
-      {headerContent}
-      {settingsContent}
+    <form id={formId} onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col gap-4">
+      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto pr-1">
+        {headerContent}
+        {settingsContent}
+      </div>
+      <div className="flex justify-end border-t pt-4">
+        <Button type="submit" pending={updateMutation.isPending} disabled={needsAutoCleanupAcknowledgment}>
+          {t("preferences.orphanScan.saveChanges")}
+        </Button>
+      </div>
     </form>
   )
 }

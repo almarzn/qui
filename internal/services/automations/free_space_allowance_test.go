@@ -19,7 +19,6 @@ import (
 	"github.com/autobrr/qui/internal/models"
 )
 
-// walkCounter counts the walks of each root.
 type walkCounter struct {
 	fsops.Backend
 	walks map[string]int
@@ -53,8 +52,6 @@ func TestFreeSpaceLedgers_AllowanceMinusMeasuredUsage(t *testing.T) {
 		t.Skip("the allowance source refuses local access on Windows")
 	}
 
-	// 1000 + 200 + 300 bytes of files. The hardlink, the symlinks and the
-	// folder behind the symlink add nothing.
 	root := filepath.Join(t.TempDir(), "home")
 	outside := t.TempDir()
 	writeSized(t, filepath.Join(root, "a.bin"), 1000)
@@ -75,7 +72,7 @@ func TestFreeSpaceLedgers_AllowanceMinusMeasuredUsage(t *testing.T) {
 	over := allowanceRule(2, root, 1000)
 	throughLink := allowanceRule(3, rootLink, 1500)
 
-	ledgers, err := svc.freeSpaceLedgers(t.Context(), instance, []*models.Automation{under, over, throughLink}, false)
+	ledgers, _, err := svc.freeSpaceLedgers(t.Context(), instance, []*models.Automation{under, over, throughLink}, false)
 	require.NoError(t, err)
 	require.Equal(t, int64(500), ledgers[under.ID].startFreeSpace())
 	require.Equal(t, int64(-500), ledgers[over.ID].startFreeSpace(), "above the allowance the figure is negative")
@@ -83,7 +80,6 @@ func TestFreeSpaceLedgers_AllowanceMinusMeasuredUsage(t *testing.T) {
 	require.Equal(t, map[string]int{root: 1, rootLink: 1}, backend.walks, "rules with one path share one walk")
 }
 
-// entriesBackend answers WalkDir with fixed entries, or with err.
 type entriesBackend struct {
 	fsops.Backend
 	entries []fsops.WalkEntry
@@ -164,9 +160,9 @@ func TestFreeSpaceLedgers_AllowanceFailures(t *testing.T) {
 			wantStart: 1000 - 100,
 		},
 		{
-			name: "a local file without identity counts as its own file", row: local,
-			backend:   entriesBackend{entries: []fsops.WalkEntry{file("/home/user/a.bin", 100), keyless}},
-			wantStart: 1000 - 400,
+			name: "a local walk that read no file identity", row: local,
+			backend: entriesBackend{entries: []fsops.WalkEntry{file("/home/user/a.bin", 100), keyless}},
+			wantErr: errNoIdentity, wantPath: "/home/user/odd.bin",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -179,7 +175,7 @@ func TestFreeSpaceLedgers_AllowanceFailures(t *testing.T) {
 				func(*models.Instance) fsops.Backend { return test.backend })}
 			rule := allowanceRule(1, "/home/user", 1000)
 
-			ledgers, err := svc.freeSpaceLedgers(t.Context(), test.row, []*models.Automation{rule}, false)
+			ledgers, _, err := svc.freeSpaceLedgers(t.Context(), test.row, []*models.Automation{rule}, false)
 			require.ErrorIs(t, err, test.wantErr)
 			if test.wantErr != nil {
 				require.ErrorContains(t, err, test.wantPath)
@@ -214,7 +210,7 @@ func TestPreviewAllowanceRule_ReusesTheMeasurement(t *testing.T) {
 	}
 	require.Equal(t, 1, backend.walks[root], "the second preview reuses the measurement")
 
-	_, err := svc.freeSpaceLedgers(t.Context(), instance, []*models.Automation{rule}, false)
+	_, _, err := svc.freeSpaceLedgers(t.Context(), instance, []*models.Automation{rule}, false)
 	require.NoError(t, err)
 	require.Equal(t, 2, backend.walks[root], "a run measures again")
 }

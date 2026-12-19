@@ -7,10 +7,12 @@ import { useCallback, useEffect, useState } from "react"
 
 import { useForm } from "@tanstack/react-form"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { AlertCircle, ChevronDown, Info, Loader2 } from "lucide-react"
+import { AlertCircle, ChevronDown, Info } from "lucide-react"
 import { toast } from "sonner"
 import { z } from "zod"
 
+import { DialogActions } from "@/components/kit/DialogActions"
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
@@ -18,14 +20,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger
 } from "@/components/ui/collapsible"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
+import { FieldHelp } from "@/components/ui/field-help"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -51,7 +46,6 @@ import { useTranslation } from "react-i18next"
 
 import { getPieceSizeOptions, TorrentPieceSize } from "./piece-size"
 
-/** Parse newline-separated input into array of non-empty trimmed strings */
 function parseLines(input: string): string[] {
   return input.split("\n").map((line) => line.trim()).filter(Boolean)
 }
@@ -100,9 +94,10 @@ interface TorrentCreatorDialogProps {
   instanceId: number
   open: boolean
   onOpenChange: (open: boolean) => void
+  onShowTasks?: () => void
 }
 
-export function TorrentCreatorDialog({ instanceId, open, onOpenChange }: TorrentCreatorDialogProps) {
+export function TorrentCreatorDialog({ instanceId, open, onOpenChange, onShowTasks }: TorrentCreatorDialogProps) {
   const { t } = useTranslation("torrents")
   const [error, setError] = useState<string | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -112,8 +107,7 @@ export function TorrentCreatorDialog({ instanceId, open, onOpenChange }: Torrent
   const supportsFormatSelection = versionInfo.isLibtorrent2 !== false
   const libtorrentVersionLabel = versionInfo.libtorrentMajorVersion? `libtorrent ${versionInfo.libtorrentMajorVersion}.x`: "libtorrent 1.x"
 
-  // Fetch active trackers for the select dropdown
-  const { data: activeTrackers } = useInstanceTrackers(instanceId, { enabled: open })
+  const { data: activeTrackers, isPending: trackersPending } = useInstanceTrackers(instanceId, { enabled: open })
 
   const { data: capabilities } = useInstanceCapabilities(instanceId)
   const supportsPathAutocomplete = capabilities?.supportsPathAutocomplete ?? false
@@ -126,10 +120,9 @@ export function TorrentCreatorDialog({ instanceId, open, onOpenChange }: Torrent
       setError(null)
       onOpenChange(false)
       form.reset()
-      // Invalidate tasks and badge count so polling views update immediately
       queryClient.invalidateQueries({ queryKey: ["torrent-creation-tasks", instanceId] })
       queryClient.invalidateQueries({ queryKey: ["active-task-count", instanceId] })
-      toast.success(t("creatorDialog.toast.taskQueued"))
+      toast.success(t("creatorDialog.toast.taskQueued"), onShowTasks ? { action: { label: t("creatorDialog.toast.viewTasks"), onClick: onShowTasks } } : undefined)
     },
     onError: (err: Error) => {
       setError(err.message)
@@ -145,7 +138,6 @@ export function TorrentCreatorDialog({ instanceId, open, onOpenChange }: Torrent
       comment: "",
       source: "",
       startSeeding: true,
-      // Advanced options
       format: "v1" as TorrentFormat,
       pieceSize: "",
       torrentFilePath: "",
@@ -210,7 +202,6 @@ export function TorrentCreatorDialog({ instanceId, open, onOpenChange }: Torrent
     }
   }, [supportsFormatSelection, form])
 
-  // Reset form and error state when dialog closes
   useEffect(() => {
     if (!open) {
       form.reset()
@@ -220,148 +211,182 @@ export function TorrentCreatorDialog({ instanceId, open, onOpenChange }: Torrent
   }, [open, form])
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl max-h-[90dvh] flex flex-col">
-        <DialogHeader className="flex-shrink-0">
-          <DialogTitle>{t("creatorDialog.title")}</DialogTitle>
-          <DialogDescription>
-            {t("creatorDialog.description")}
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="flex-1 overflow-y-auto min-h-0">
-          <form
-            id={FORM_ID}
-            onSubmit={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              form.handleSubmit()
-            }}
-            className="space-y-4"
+    <ResponsiveDialog
+      kind="form"
+      size="wide"
+      open={open}
+      onOpenChange={onOpenChange}
+      dismissible={!mutation.isPending}
+      onOpenAutoFocus={(event) => {
+        event.preventDefault()
+        document.getElementById("sourcePath")?.focus()
+      }}
+      title={t("creatorDialog.title")}
+      description={t("creatorDialog.description")}
+      footer={
+        <DialogActions>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={mutation.isPending}
           >
-            {error && (
-              <Alert variant="destructive">
-                <AlertCircle className="h-4 w-4" />
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            )}
+            {t("creatorDialog.cancel")}
+          </Button>
+          <Button type="submit" form={FORM_ID} pending={mutation.isPending}>
+            {t("creatorDialog.createTorrent")}
+          </Button>
+        </DialogActions>
+      }
+    >
+      <form
+        id={FORM_ID}
+        onSubmit={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          form.handleSubmit()
+        }}
+        className="space-y-4"
+      >
+        {error && (
+          <Alert variant="destructive">
+            <AlertCircle className="h-4 w-4" />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
 
-            {/* Source Path */}
-            <form.Field name="sourcePath">
-              {(field) => (
-                <div className="space-y-2">
-                  <Label htmlFor="sourcePath">
-                    {t("creatorDialog.sourcePath")} <span className="text-destructive">*</span>
-                  </Label>
-                  <Input
-                    id="sourcePath"
-                    ref={supportsPathAutocomplete ? sourcePathInputRef : undefined}
-                    placeholder={t("creatorDialog.sourcePathPlaceholder")}
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={field.state.value}
-                    onBlur={field.handleBlur}
-                    onKeyDown={supportsPathAutocomplete ? handleSourcePathKeyDown : undefined}
-                    onChange={(e) => {
-                      field.handleChange(e.target.value)
-                      if (supportsPathAutocomplete) {
-                        handleSourcePathInputChange(e.target.value)
-                      }
-                    }}
-                    required
-                  />
+        <form.Field name="sourcePath">
+          {(field) => (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="sourcePath">
+                  {t("creatorDialog.sourcePath")} <span className="text-destructive">*</span>
+                </Label>
+                <FieldHelp>
+                  <p>{t("creatorDialog.sourcePathHelp")}</p>
+                  <p className="mt-1">{t("creatorDialog.sourcePathTooltip")}</p>
+                </FieldHelp>
+              </div>
+              <Input
+                id="sourcePath"
+                ref={supportsPathAutocomplete ? sourcePathInputRef : undefined}
+                placeholder={t("creatorDialog.sourcePathPlaceholder")}
+                autoComplete="off"
+                spellCheck={false}
+                value={field.state.value}
+                onBlur={field.handleBlur}
+                onKeyDown={supportsPathAutocomplete ? handleSourcePathKeyDown : undefined}
+                onChange={(e) => {
+                  field.handleChange(e.target.value)
+                  if (supportsPathAutocomplete) {
+                    handleSourcePathInputChange(e.target.value)
+                  }
+                }}
+                required
+              />
 
-                  {supportsPathAutocomplete && showSourcePathSuggestions && (
-                    <PathSuggestions
-                      suggestions={sourcePathSuggestions}
-                      highlightedIndex={sourcePathHighlightedIndex}
-                      onSelect={handleSourcePathSelect}
-                      listRef={sourcePathListRef}
-                    />
-                  )}
-
-                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                    <span>{t("creatorDialog.sourcePathHelp")}</span>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Info className="h-4 w-4 cursor-help shrink-0" />
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        <p>{t("creatorDialog.sourcePathTooltip")}</p>
-                      </TooltipContent>
-                    </Tooltip>
-                  </div>
-                </div>
+              {supportsPathAutocomplete && showSourcePathSuggestions && (
+                <PathSuggestions
+                  suggestions={sourcePathSuggestions}
+                  highlightedIndex={sourcePathHighlightedIndex}
+                  onSelect={handleSourcePathSelect}
+                  listRef={sourcePathListRef}
+                />
               )}
-            </form.Field>
+            </div>
+          )}
+        </form.Field>
 
-            {/* Private */}
-            <form.Field name="private">
-              {(field) => (
-                <div className="flex items-center justify-between">
-                  <div className="space-y-2">
-                    <Label htmlFor="private">{t("creatorDialog.privateTorrent")}</Label>
-                    <p className="text-sm text-muted-foreground">
-                      {t("creatorDialog.privateDescription")}
-                    </p>
-                  </div>
-                  <Switch
-                    id="private"
-                    checked={field.state.value}
-                    onCheckedChange={field.handleChange}
-                  />
-                </div>
+        <form.Field name="private">
+          {(field) => (
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="private">{t("creatorDialog.privateTorrent")}</Label>
+                <FieldHelp>{t("creatorDialog.privateDescription")}</FieldHelp>
+              </div>
+              <Switch
+                id="private"
+                checked={field.state.value}
+                onCheckedChange={field.handleChange}
+              />
+            </div>
+          )}
+        </form.Field>
+
+        <form.Field name="trackers">
+          {(field) => (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="trackers">{t("creatorDialog.trackers")}</Label>
+                <FieldHelp>
+                  <p>{t("creatorDialog.trackersSelectHelp")}</p>
+                  <p className="mt-1">{t("creatorDialog.trackersHelp")}</p>
+                </FieldHelp>
+              </div>
+              {(trackersPending || (activeTrackers && Object.keys(activeTrackers).length > 0)) && (
+                <Select
+                  value=""
+                  disabled={trackersPending}
+                  onValueChange={(trackerUrl) => {
+                    const currentTrackers = field.state.value
+                    const newTrackers = currentTrackers? `${currentTrackers}\n${trackerUrl}`: trackerUrl
+                    field.handleChange(newTrackers)
+                  }}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder={t("creatorDialog.trackersSelectPlaceholder")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {Object.entries(activeTrackers ?? {})
+                      .sort(([domainA], [domainB]) => domainA.localeCompare(domainB))
+                      .map(([domain, url]) => (
+                        <SelectItem key={domain} value={url}>
+                          {domain}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
               )}
-            </form.Field>
+              <Textarea
+                id="trackers"
+                placeholder={t("creatorDialog.trackersPlaceholder")}
+                value={field.state.value}
+                onChange={(e) => field.handleChange(e.target.value)}
+                rows={4}
+              />
+            </div>
+          )}
+        </form.Field>
 
-            {/* Trackers */}
-            <form.Field name="trackers">
-              {(field) => (
-                <div className="space-y-2">
-                  <Label htmlFor="trackers">{t("creatorDialog.trackers")}</Label>
-                  {activeTrackers && Object.keys(activeTrackers).length > 0 && (
-                    <div className="space-y-2">
-                      <p className="text-sm text-muted-foreground">
-                        {t("creatorDialog.trackersSelectHelp")}
-                      </p>
-                      <Select
-                        value=""
-                        onValueChange={(trackerUrl) => {
-                          const currentTrackers = field.state.value
-                          const newTrackers = currentTrackers? `${currentTrackers}\n${trackerUrl}`: trackerUrl
-                          field.handleChange(newTrackers)
-                        }}
-                      >
-                        <SelectTrigger>
-                          <SelectValue placeholder={t("creatorDialog.trackersSelectPlaceholder")} />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {Object.entries(activeTrackers)
-                            .sort(([domainA], [domainB]) => domainA.localeCompare(domainB))
-                            .map(([domain, url]) => (
-                              <SelectItem key={domain} value={url}>
-                                {domain}
-                              </SelectItem>
-                            ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  )}
-                  <p className="text-sm text-muted-foreground">
-                    {t("creatorDialog.trackersHelp")}
-                  </p>
-                  <Textarea
-                    id="trackers"
-                    placeholder={t("creatorDialog.trackersPlaceholder")}
-                    value={field.state.value}
-                    onChange={(e) => field.handleChange(e.target.value)}
-                    rows={4}
-                  />
-                </div>
-              )}
-            </form.Field>
+        <form.Field name="startSeeding">
+          {(field) => (
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor="startSeeding">{t("creatorDialog.addToQBittorrent")}</Label>
+                <FieldHelp>{t("creatorDialog.addToQBittorrentDescription")}</FieldHelp>
+              </div>
+              <Switch
+                id="startSeeding"
+                checked={field.state.value}
+                onCheckedChange={field.handleChange}
+              />
+            </div>
+          )}
+        </form.Field>
 
-            {/* Comment */}
+        <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+          <CollapsibleTrigger asChild>
+            <button
+              type="button"
+              className="flex w-full items-center justify-between py-2 text-left text-sm font-medium"
+            >
+              <span>{t("creatorDialog.advancedOptions")}</span>
+              <ChevronDown
+                className={`h-4 w-4 transition-transform ${advancedOpen ? "rotate-180" : ""}`}
+              />
+            </button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="space-y-4 pt-4">
             <form.Field name="comment">
               {(field) => (
                 <div className="space-y-2">
@@ -376,7 +401,6 @@ export function TorrentCreatorDialog({ instanceId, open, onOpenChange }: Torrent
               )}
             </form.Field>
 
-            {/* Source */}
             <form.Field name="source">
               {(field) => (
                 <div className="space-y-2">
@@ -391,211 +415,146 @@ export function TorrentCreatorDialog({ instanceId, open, onOpenChange }: Torrent
               )}
             </form.Field>
 
-            {/* Start Seeding */}
-            <form.Field name="startSeeding">
-              {(field) => (
-                <div className="flex items-center justify-between">
-                  <div className="space-y-0.5">
-                    <Label htmlFor="startSeeding">{t("creatorDialog.addToQBittorrent")}</Label>
+            {supportsFormatSelection ? (
+              <form.Field name="format">
+                {(field) => (
+                  <div className="space-y-2">
+                    <Label htmlFor="format">{t("creatorDialog.torrentFormat")}</Label>
+                    <Select
+                      value={field.state.value}
+                      onValueChange={(value) => field.handleChange(value as TorrentFormat)}
+                    >
+                      <SelectTrigger id="format">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="v1">{t("creatorDialog.formatV1")}</SelectItem>
+                        <SelectItem value="v2">{t("creatorDialog.formatV2")}</SelectItem>
+                        <SelectItem value="hybrid">{t("creatorDialog.formatHybrid")}</SelectItem>
+                      </SelectContent>
+                    </Select>
                     <p className="text-sm text-muted-foreground">
-                      {t("creatorDialog.addToQBittorrentDescription")}
+                      {t("creatorDialog.formatHelp")}
                     </p>
                   </div>
-                  <Switch
-                    id="startSeeding"
-                    checked={field.state.value}
-                    onCheckedChange={field.handleChange}
-                  />
+                )}
+              </form.Field>
+            ) : (
+              <Alert className="bg-muted/40 text-muted-foreground">
+                <Info className="h-4 w-4" />
+                <AlertTitle>{t("creatorDialog.formatUnavailableTitle")}</AlertTitle>
+                <AlertDescription>
+                  {t("creatorDialog.formatUnavailableDescription", { version: libtorrentVersionLabel })}
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <form.Field name="pieceSize">
+              {(field) => (
+                <div className="space-y-2">
+                  <Label htmlFor="pieceSize">{t("creatorDialog.pieceSize")}</Label>
+                  <Select
+                    value={field.state.value || TorrentPieceSize.Auto}
+                    onValueChange={field.handleChange}
+                  >
+                    <SelectTrigger id="pieceSize">
+                      <SelectValue placeholder={t("creatorDialog.pieceSizePlaceholder")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={TorrentPieceSize.Auto}>
+                        {t("creatorDialog.pieceSizePlaceholder")}
+                      </SelectItem>
+                      {getPieceSizeOptions().map((option) => (
+                        <SelectItem key={option.value} value={option.value}>
+                          {option.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-sm text-muted-foreground">
+                    {t("creatorDialog.pieceSizeHelp")}
+                  </p>
                 </div>
               )}
             </form.Field>
 
-            {/* Advanced Options */}
-            <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-              <CollapsibleTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  className="w-full justify-between p-0 hover:bg-transparent"
-                >
-                  <span className="text-sm font-medium">{t("creatorDialog.advancedOptions")}</span>
-                  <ChevronDown
-                    className={`h-4 w-4 transition-transform ${advancedOpen ? "rotate-180" : ""}`}
+            <form.Field
+              name="torrentFilePath"
+              validators={{
+                onChange: ({ value }) => {
+                  const result = torrentFilePathSchema.safeParse(value)
+                  return result.success ? undefined : t("creatorDialog.saveTorrentToInvalid")
+                },
+              }}
+            >
+              {(field) => (
+                <div className="space-y-2">
+                  <Label htmlFor="torrentFilePath">{t("creatorDialog.saveTorrentTo")}</Label>
+                  <Input
+                    id="torrentFilePath"
+                    ref={supportsPathAutocomplete ? torrentFilePathInputRef : undefined}
+                    placeholder={t("creatorDialog.saveTorrentToPlaceholder")}
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={field.state.value}
+                    aria-invalid={field.state.meta.isTouched && !!field.state.meta.errors[0]}
+                    onBlur={field.handleBlur}
+                    onKeyDown={supportsPathAutocomplete ? handleTorrentFilePathKeyDown : undefined}
+                    onChange={(e) => {
+                      field.handleChange(e.target.value)
+                      if (supportsPathAutocomplete) {
+                        handleTorrentFilePathInputChange(e.target.value)
+                      }
+                    }}
                   />
-                </Button>
-              </CollapsibleTrigger>
-              <CollapsibleContent className="space-y-4 pt-4">
-                {/* Torrent Format */}
-                {supportsFormatSelection ? (
-                  <form.Field name="format">
-                    {(field) => (
-                      <div className="space-y-2">
-                        <Label htmlFor="format">{t("creatorDialog.torrentFormat")}</Label>
-                        <Select
-                          value={field.state.value}
-                          onValueChange={(value) => field.handleChange(value as TorrentFormat)}
-                        >
-                          <SelectTrigger id="format">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="v1">{t("creatorDialog.formatV1")}</SelectItem>
-                            <SelectItem value="v2">{t("creatorDialog.formatV2")}</SelectItem>
-                            <SelectItem value="hybrid">{t("creatorDialog.formatHybrid")}</SelectItem>
-                          </SelectContent>
-                        </Select>
-                        <p className="text-sm text-muted-foreground">
-                          {t("creatorDialog.formatHelp")}
-                        </p>
-                      </div>
-                    )}
-                  </form.Field>
-                ) : (
-                  <Alert className="bg-muted/40 text-muted-foreground">
-                    <Info className="h-4 w-4" />
-                    <AlertTitle>{t("creatorDialog.formatUnavailableTitle")}</AlertTitle>
-                    <AlertDescription>
-                      {t("creatorDialog.formatUnavailableDescription", { version: libtorrentVersionLabel })}
-                    </AlertDescription>
-                  </Alert>
-                )}
 
-                {/* Piece Size
-                  https://github.com/qbittorrent/qBittorrent/blob/master/src/gui/torrentcreatordialog.cpp#L86-L92
-
-                  m_ui->comboPieceSize->addItem(tr("Auto"), 0);
-                  for (int i = 4; i <= 17; ++i)
-                  {
-                      const int size = 1024 << i;
-                      const QString displaySize = Utils::Misc::friendlyUnit(size, false, 0);
-                      m_ui->comboPieceSize->addItem(displaySize, size);
-                  }
-              */}
-                <form.Field name="pieceSize">
-                  {(field) => (
-                    <div className="space-y-2">
-                      <Label htmlFor="pieceSize">{t("creatorDialog.pieceSize")}</Label>
-                      <Select
-                        value={field.state.value || TorrentPieceSize.Auto}
-                        onValueChange={field.handleChange}
-                      >
-                        <SelectTrigger id="pieceSize">
-                          <SelectValue placeholder={t("creatorDialog.pieceSizePlaceholder")} />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value={TorrentPieceSize.Auto}>
-                            {t("creatorDialog.pieceSizePlaceholder")}
-                          </SelectItem>
-                          {getPieceSizeOptions().map((option) => (
-                            <SelectItem key={option.value} value={option.value}>
-                              {option.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <p className="text-sm text-muted-foreground">
-                        {t("creatorDialog.pieceSizeHelp")}
-                      </p>
-                    </div>
+                  {supportsPathAutocomplete && showTorrentFilePathSuggestions && (
+                    <PathSuggestions
+                      suggestions={torrentFilePathSuggestions}
+                      highlightedIndex={torrentFilePathHighlightedIndex}
+                      onSelect={handleTorrentFilePathSelect}
+                      listRef={torrentFilePathListRef}
+                    />
                   )}
-                </form.Field>
 
-                {/* Torrent File Path */}
-                <form.Field
-                  name="torrentFilePath"
-                  validators={{
-                    onChange: ({ value }) => {
-                      const result = torrentFilePathSchema.safeParse(value)
-                      return result.success ? undefined : t("creatorDialog.saveTorrentToInvalid")
-                    },
-                  }}
-                >
-                  {(field) => (
-                    <div className="space-y-2">
-                      <Label htmlFor="torrentFilePath">{t("creatorDialog.saveTorrentTo")}</Label>
-                      <Input
-                        id="torrentFilePath"
-                        ref={supportsPathAutocomplete ? torrentFilePathInputRef : undefined}
-                        placeholder={t("creatorDialog.saveTorrentToPlaceholder")}
-                        autoComplete="off"
-                        spellCheck={false}
-                        value={field.state.value}
-                        aria-invalid={field.state.meta.isTouched && !!field.state.meta.errors[0]}
-                        onBlur={field.handleBlur}
-                        onKeyDown={supportsPathAutocomplete ? handleTorrentFilePathKeyDown : undefined}
-                        onChange={(e) => {
-                          field.handleChange(e.target.value)
-                          if (supportsPathAutocomplete) {
-                            handleTorrentFilePathInputChange(e.target.value)
-                          }
-                        }}
-                      />
-
-                      {supportsPathAutocomplete && showTorrentFilePathSuggestions && (
-                        <PathSuggestions
-                          suggestions={torrentFilePathSuggestions}
-                          highlightedIndex={torrentFilePathHighlightedIndex}
-                          onSelect={handleTorrentFilePathSelect}
-                          listRef={torrentFilePathListRef}
-                        />
-                      )}
-
-                      <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                        <span>{t("creatorDialog.saveTorrentToHelp")}</span>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Info className="h-4 w-4 cursor-help shrink-0" />
-                          </TooltipTrigger>
-                          <TooltipContent className="max-w-xs">
-                            <p>{t("creatorDialog.saveTorrentToTooltip")}</p>
-                          </TooltipContent>
-                        </Tooltip>
-                      </div>
-                      {field.state.meta.isTouched && field.state.meta.errors[0] && (
-                        <p className="text-sm text-destructive">{field.state.meta.errors[0]}</p>
-                      )}
-                    </div>
+                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <span>{t("creatorDialog.saveTorrentToHelp")}</span>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Info className="h-4 w-4 cursor-help shrink-0" />
+                      </TooltipTrigger>
+                      <TooltipContent className="max-w-xs">
+                        <p>{t("creatorDialog.saveTorrentToTooltip")}</p>
+                      </TooltipContent>
+                    </Tooltip>
+                  </div>
+                  {field.state.meta.isTouched && field.state.meta.errors[0] && (
+                    <p className="text-sm text-destructive">{field.state.meta.errors[0]}</p>
                   )}
-                </form.Field>
+                </div>
+              )}
+            </form.Field>
 
-                {/* URL Seeds */}
-                <form.Field name="urlSeeds">
-                  {(field) => (
-                    <div className="space-y-2">
-                      <Label htmlFor="urlSeeds">{t("creatorDialog.webSeeds")}</Label>
-                      <Textarea
-                        id="urlSeeds"
-                        placeholder={t("creatorDialog.webSeedsPlaceholder")}
-                        value={field.state.value}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                        rows={3}
-                      />
-                      <p className="text-sm text-muted-foreground">
-                        {t("creatorDialog.webSeedsHelp")}
-                      </p>
-                    </div>
-                  )}
-                </form.Field>
-              </CollapsibleContent>
-            </Collapsible>
-          </form>
-        </div>
-
-        <DialogFooter className="flex-shrink-0">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => onOpenChange(false)}
-            disabled={mutation.isPending}
-          >
-            {t("creatorDialog.cancel")}
-          </Button>
-          <Button type="submit" form={FORM_ID} disabled={mutation.isPending}>
-            {mutation.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-            {t("creatorDialog.createTorrent")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+            <form.Field name="urlSeeds">
+              {(field) => (
+                <div className="space-y-2">
+                  <Label htmlFor="urlSeeds">{t("creatorDialog.webSeeds")}</Label>
+                  <Textarea
+                    id="urlSeeds"
+                    placeholder={t("creatorDialog.webSeedsPlaceholder")}
+                    value={field.state.value}
+                    onChange={(e) => field.handleChange(e.target.value)}
+                    rows={3}
+                  />
+                  <p className="text-sm text-muted-foreground">
+                    {t("creatorDialog.webSeedsHelp")}
+                  </p>
+                </div>
+              )}
+            </form.Field>
+          </CollapsibleContent>
+        </Collapsible>
+      </form>
+    </ResponsiveDialog>
   )
 }

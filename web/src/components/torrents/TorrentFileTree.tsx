@@ -12,11 +12,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useFileRangeSelection } from "@/hooks/useFileRangeSelection"
 import { buildFileTree, discPathOf, sortFileTree, toggleFileSort, type FileSort, type FileSortColumn, type FileTreeNode } from "@/lib/file-tree"
 import { reconcileExpandedFolders } from "@/lib/file-tree-expansion"
-import { getLinuxSavePath } from "@/lib/incognito"
+import { useIncognito } from "@/lib/incognito"
 import { cn, copyTextToClipboard, formatBytes, joinPath } from "@/lib/utils"
 import type { DiscScanRun, TorrentFile } from "@/types"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ChevronRight, Copy, Download, FilePen, FolderPen, Info, Loader2 } from "lucide-react"
+import { ChevronRight, Copy, Download, FilePen, FolderPen, Info, type LucideIcon } from "lucide-react"
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -25,8 +25,6 @@ interface TorrentFileTreeProps {
   files: TorrentFile[]
   sort: FileSort
   supportsFilePriority: boolean
-  pendingFileIndices: Set<number>
-  incognitoMode: boolean
   torrentHash: string
   savePath?: string
   onToggleFile: (file: TorrentFile, selected: boolean) => void
@@ -70,6 +68,34 @@ function flattenTree(
   return rows
 }
 
+function RowIconButton({ icon: Icon, label, disabled, onClick }: { icon: LucideIcon; label: string; disabled: boolean; onClick: () => void }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          className={cn("inline-flex", disabled && "cursor-not-allowed")}
+          tabIndex={disabled ? 0 : undefined}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className={cn(
+              "p-0.5 rounded text-muted-foreground transition-colors",
+              disabled ? "pointer-events-none opacity-50" : "hover:bg-muted/80 hover:text-foreground"
+            )}
+            onClick={onClick}
+            disabled={disabled}
+            aria-label={label}
+          >
+            <Icon className="h-3 w-3" />
+          </button>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
 const SORT_COLUMNS: { column: FileSortColumn; labelKey: string }[] = [
   { column: "name", labelKey: "fileTable.headers.name" },
   { column: "progress", labelKey: "fileTable.headers.progress" },
@@ -77,8 +103,6 @@ const SORT_COLUMNS: { column: FileSortColumn; labelKey: string }[] = [
   { column: "priority", labelKey: "filePriority.header" },
 ]
 
-// Sort control for the vertical layout, which has no header row to click.
-// Rendered by the details panel above the ScrollArea that holds the tree.
 export function TorrentFileSortBar({
   sort,
   supportsFilePriority,
@@ -118,8 +142,6 @@ export const TorrentFileTree = memo(function TorrentFileTree({
   files,
   sort,
   supportsFilePriority,
-  pendingFileIndices,
-  incognitoMode,
   torrentHash,
   savePath,
   onToggleFile,
@@ -135,22 +157,20 @@ export const TorrentFileTree = memo(function TorrentFileTree({
   onShowDiscReport,
 }: TorrentFileTreeProps) {
   const { t } = useTranslation("torrents")
+  const incognito = useIncognito()
   const scrollContainerRef = useRef<HTMLDivElement>(null)
 
   const { nodes: unsortedNodes, folderIds } = useMemo(
-    () => buildFileTree(files, incognitoMode, torrentHash),
-    [files, incognitoMode, torrentHash]
+    () => buildFileTree(files, incognito.filePath),
+    [files, incognito.filePath]
   )
   const nodes = useMemo(() => sortFileTree(unsortedNodes, sort), [unsortedNodes, sort])
 
-  // Start with all folders expanded
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(
     () => new Set(folderIds)
   )
   const [knownFolderIds, setKnownFolderIds] = useState(folderIds)
 
-  // Keep expandedFolders in sync when folder paths change (e.g., after rename);
-  // render-time adjustment so the reconciled tree commits in one pass
   if (knownFolderIds !== folderIds) {
     setKnownFolderIds(folderIds)
     setExpandedFolders(
@@ -163,8 +183,6 @@ export const TorrentFileTree = memo(function TorrentFileTree({
     [nodes, expandedFolders]
   )
 
-  // Row height: ~48px for tree rows (two lines with padding; the name line carries the
-  // compact priority dropdown when file priority is supported)
   const ROW_HEIGHT = 48
 
   const virtualizer = useVirtualizer({
@@ -178,7 +196,6 @@ export const TorrentFileTree = memo(function TorrentFileTree({
     }, [flatRows]),
   })
 
-  // Force virtualizer to recalculate when rows change
   useEffect(() => {
     virtualizer.measure()
   }, [flatRows.length, virtualizer])
@@ -224,18 +241,16 @@ export const TorrentFileTree = memo(function TorrentFileTree({
           const { node, depth, isExpanded, hasChildren } = row
           const isFile = node.kind === "file"
           const file = node.file
-          const isPending = file && pendingFileIndices.has(file.index)
           const discPath = onShowDiscReport ? discPathOf(node) : null
           const discReportButton = onShowDiscReport && discPath !== null && (
             <DiscReportButton
               status={discScans?.get(discPath)?.status}
-              disabled={incognitoMode}
+              disabled={incognito.on}
               onClick={() => onShowDiscReport(discPath)}
             />
           )
 
           if (isFile && file) {
-            // File row
             const isSkipped = file.priority === 0
             const isComplete = file.progress === 1
             const progressPercent = file.progress * 100
@@ -264,7 +279,6 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                       {supportsFilePriority && (
                         <Checkbox
                           checked={!isSkipped}
-                          disabled={isPending}
                           onPointerDown={handleCheckboxPointerDown}
                           onCheckedChange={(checked) => handleFileCheckbox(file, virtualRow.index, checked === true)}
                           aria-label={isSkipped ? t("fileTree.selectFileForDownload") : t("fileTree.skipFileDownload")}
@@ -280,44 +294,21 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                       {supportsFilePriority && (
                         <FilePrioritySelect
                           value={node.priority}
-                          disabled={isPending}
                           onChange={(priority) => onSetFilePriority(file, priority)}
-                          className="w-32 shrink-0"
+                          className="w-36 shrink-0"
                         />
                       )}
                     </div>
                     <div className="flex items-center gap-2" style={{ paddingLeft: supportsFilePriority ? "24px" : "0" }}>
-                      {isPending && (
-                        <Loader2 className="h-3 w-3 animate-spin text-muted-foreground shrink-0" />
-                      )}
-                      <span className="text-[10px] text-muted-foreground tabular-nums whitespace-nowrap">
-                        <span className={isComplete ? "text-green-500" : ""}>{Math.round(progressPercent)}%</span>
+                      <span className="text-10 text-muted-foreground tabular-nums whitespace-nowrap">
+                        <span className={isComplete ? "text-success" : ""}>{Math.round(progressPercent)}%</span>
                         <span className="mx-1">·</span>
                         {formatBytes(file.size)}
                       </span>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <span
-                            className={cn("inline-flex", incognitoMode && "cursor-not-allowed")}
-                            tabIndex={incognitoMode ? 0 : undefined}
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              className={cn(
-                                "p-0.5 rounded text-muted-foreground transition-colors",
-                                incognitoMode ? "pointer-events-none opacity-50" : "hover:bg-muted/80 hover:text-foreground"
-                              )}
-                              onClick={() => onRenameFile(file.name)}
-                              disabled={incognitoMode}
-                              aria-label={t("fileTree.renameFile")}
-                            >
-                              <FilePen className="h-3 w-3" />
-                            </button>
-                          </span>
-                        </TooltipTrigger>
-                        <TooltipContent>{t("fileTree.renameFile")}</TooltipContent>
-                      </Tooltip>
+                      <RowIconButton icon={FilePen} label={t("fileTree.renameFile")} disabled={incognito.on} onClick={() => onRenameFile(file.name)} />
+                      {onShowMediaInfo && (
+                        <RowIconButton icon={Info} label={t("fileTree.mediaInfo")} disabled={incognito.on} onClick={() => onShowMediaInfo(file)} />
+                      )}
                       {discReportButton}
                     </div>
                   </div>
@@ -325,7 +316,7 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                 <ContextMenuContent>
                   <ContextMenuItem
                     onClick={async () => {
-                      const fullPath = incognitoMode? joinPath(getLinuxSavePath(torrentHash), node.name): savePath? joinPath(savePath, file.name): file.name
+                      const fullPath = savePath ? joinPath(savePath, file.name) : file.name
                       try {
                         await copyTextToClipboard(fullPath)
                         toast.success(t("fileTree.filePathCopied"))
@@ -340,7 +331,7 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                   {onDownloadFile && file && (
                     <ContextMenuItem
                       onClick={() => onDownloadFile(file)}
-                      disabled={incognitoMode}
+                      disabled={incognito.on}
                     >
                       <Download className="h-4 w-4 mr-2" />
                       {t("fileTree.download")}
@@ -349,7 +340,7 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                   {onShowMediaInfo && file && (
                     <ContextMenuItem
                       onClick={() => onShowMediaInfo(file)}
-                      disabled={incognitoMode}
+                      disabled={incognito.on}
                     >
                       <Info className="h-4 w-4 mr-2" />
                       {t("fileTree.mediaInfo")}
@@ -357,7 +348,7 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                   )}
                   <ContextMenuItem
                     onClick={() => onRenameFile(file.name)}
-                    disabled={incognitoMode}
+                    disabled={incognito.on}
                   >
                     <FilePen className="h-4 w-4 mr-2" />
                     {t("fileTree.renameFile")}
@@ -367,7 +358,6 @@ export const TorrentFileTree = memo(function TorrentFileTree({
             )
           }
 
-          // Folder row
           const progressPercent = node.totalSize > 0? (node.totalProgress / node.totalSize) * 100: 0
           const isFolderComplete = progressPercent === 100
           const checkState: boolean | "indeterminate" = node.selectedCount === 0? false: node.selectedCount === node.totalCount? true: "indeterminate"
@@ -420,39 +410,17 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                       <FilePrioritySelect
                         value={node.priority}
                         onChange={(priority) => onSetFolderPriority(node.id, priority)}
-                        className="w-32 shrink-0"
+                        className="w-36 shrink-0"
                       />
                     )}
                   </div>
                   <div className="flex items-center gap-2" style={{ paddingLeft: supportsFilePriority ? "40px" : "24px" }}>
-                    <span className="text-[10px] text-muted-foreground tabular-nums whitespace-nowrap">
-                      <span className={isFolderComplete ? "text-green-500" : ""}>{Math.round(progressPercent)}%</span>
+                    <span className="text-10 text-muted-foreground tabular-nums whitespace-nowrap">
+                      <span className={isFolderComplete ? "text-success" : ""}>{Math.round(progressPercent)}%</span>
                       <span className="mx-1">·</span>
                       {formatBytes(node.totalSize)}
                     </span>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <span
-                          className={cn("inline-flex", incognitoMode && "cursor-not-allowed")}
-                          tabIndex={incognitoMode ? 0 : undefined}
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            className={cn(
-                              "p-0.5 rounded text-muted-foreground transition-colors",
-                              incognitoMode ? "pointer-events-none opacity-50" : "hover:bg-muted/80 hover:text-foreground"
-                            )}
-                            onClick={() => onRenameFolder(node.id)}
-                            disabled={incognitoMode}
-                            aria-label={t("fileTree.renameFolder")}
-                          >
-                            <FolderPen className="h-3 w-3" />
-                          </button>
-                        </span>
-                      </TooltipTrigger>
-                      <TooltipContent>{t("fileTree.renameFolder")}</TooltipContent>
-                    </Tooltip>
+                    <RowIconButton icon={FolderPen} label={t("fileTree.renameFolder")} disabled={incognito.on} onClick={() => onRenameFolder(node.id)} />
                     {discReportButton}
                   </div>
                 </div>
@@ -461,7 +429,7 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                 <ContextMenuItem
                   onClick={async (e) => {
                     e.stopPropagation()
-                    const fullPath = incognitoMode? joinPath(getLinuxSavePath(torrentHash), node.name): savePath? joinPath(savePath, node.id): node.id
+                    const fullPath = savePath ? joinPath(savePath, node.id) : node.id
                     try {
                       await copyTextToClipboard(fullPath)
                       toast.success(t("fileTree.folderPathCopied"))
@@ -478,7 +446,7 @@ export const TorrentFileTree = memo(function TorrentFileTree({
                     e.stopPropagation()
                     onRenameFolder(node.id)
                   }}
-                  disabled={incognitoMode}
+                  disabled={incognito.on}
                 >
                   <FolderPen className="h-4 w-4 mr-2" />
                   {t("fileTree.renameFolder")}

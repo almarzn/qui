@@ -12,6 +12,7 @@ import type { NotificationEventDefinition, NotificationTarget, NotificationTarge
 const mocks = vi.hoisted(() => ({
   listNotificationTargets: vi.fn(),
   updateNotificationTarget: vi.fn(),
+  deleteNotificationTarget: vi.fn(),
 }))
 
 const EVENTS: NotificationEventDefinition[] = [{ type: "torrent_completed", label: "Torrent completed", description: "" }]
@@ -26,6 +27,7 @@ vi.mock("@/lib/api", () => ({
     listNotificationEvents: () => Promise.resolve(EVENTS),
     listNotificationTargets: mocks.listNotificationTargets,
     updateNotificationTarget: mocks.updateNotificationTarget,
+    deleteNotificationTarget: mocks.deleteNotificationTarget,
   },
 }))
 
@@ -43,12 +45,6 @@ const TARGET: NotificationTarget = {
 }
 
 function renderManager() {
-  // Radix measures the switch and the checkbox through ResizeObserver, which jsdom lacks.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <TooltipProvider>
@@ -58,7 +54,6 @@ function renderManager() {
   )
 }
 
-/** Opens the editor of the target, changes its name, and saves. */
 async function renameTarget(name: string) {
   fireEvent.click(await screen.findByRole("button", { name: "kit.edit" }))
   const dialog = await screen.findByRole("dialog")
@@ -75,7 +70,6 @@ afterEach(() => {
 })
 
 describe("NotificationsManager switch", () => {
-  // regression: #4233
   it("keeps a saved edit when the switch is pressed before the list refetch answers", async () => {
     mocks.listNotificationTargets.mockResolvedValueOnce([TARGET]).mockReturnValue(new Promise(() => {}))
     mocks.updateNotificationTarget.mockImplementation((id: number, request: NotificationTargetRequest) => Promise.resolve({ ...TARGET, ...request, id }))
@@ -89,7 +83,6 @@ describe("NotificationsManager switch", () => {
     expect(sentRequests()[1]).toMatchObject({ name: "New name", enabled: false })
   })
 
-  // regression: #4233
   it("sends an edit only after the switch save of the same target ends", async () => {
     mocks.listNotificationTargets.mockResolvedValue([TARGET])
     let finishSwitch: (target: NotificationTarget) => void = () => {}
@@ -110,5 +103,22 @@ describe("NotificationsManager switch", () => {
 
     await waitFor(() => expect(mocks.updateNotificationTarget).toHaveBeenCalledTimes(2))
     expect(sentRequests()[1]).toMatchObject({ name: "New name", enabled: false })
+  })
+})
+
+describe("NotificationsManager delete", () => {
+  it("drops the target at once and brings it back when the server refuses", async () => {
+    mocks.listNotificationTargets.mockResolvedValueOnce([TARGET]).mockReturnValue(new Promise(() => {}))
+    let refuse: (error: Error) => void = () => {}
+    mocks.deleteNotificationTarget.mockReturnValue(new Promise((_resolve, reject) => { refuse = reject }))
+    renderManager()
+
+    fireEvent.click(await screen.findByRole("button", { name: "notifications.dialog.delete" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "notifications.dialog.deleteConfirm" }))
+
+    await waitFor(() => expect(screen.queryByText("Old name")).toBeNull())
+    await waitFor(() => expect(mocks.deleteNotificationTarget).toHaveBeenCalledWith(1))
+    refuse(new Error("refused"))
+    expect(await screen.findByText("Old name")).toBeTruthy()
   })
 })

@@ -6,7 +6,7 @@
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu"
 import { Link } from "@tanstack/react-router"
 import { Check, ChevronUp, Plus, Settings2 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
 import { markFeatureNoticeSeen } from "@/components/feature-notice/due-notice"
@@ -22,29 +22,23 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TruncatedText } from "@/components/ui/truncated-text"
-import { useMediaQuery } from "@/hooks/useMediaQuery"
 import { cn } from "@/lib/utils"
 
 import { useNamedDisplayProfiles } from "./display-profile-names"
 import { DisplayProfileGlyph, DisplayProfileTile } from "./DisplayProfileTile"
 import { NewDisplayProfileDialog } from "./NewDisplayProfileDialog"
 
-/** The Display profile of this browser in the status bar of the desktop torrent table, with a picker. */
-export function DisplayProfileChip() {
+interface DisplayProfileChipProps {
+  compact?: boolean
+}
+
+export function DisplayProfileChip({ compact = false }: DisplayProfileChipProps) {
   const { t } = useTranslation("torrents")
   const { profiles, active, settled, pick } = useNamedDisplayProfiles()
-  const wide = useMediaQuery("(min-width: 1024px)")
   const [menuOpen, setMenuOpen] = useState(false)
   const [newProfileOpen, setNewProfileOpen] = useState(false)
   const activeRowRef = useRef<HTMLDivElement>(null)
   const chipRef = useRef<HTMLButtonElement>(null)
-
-  useEffect(() => {
-    if (!menuOpen) return
-    // Radix focuses the menu, or its first row, when it opens. The row of this browser's profile comes after that.
-    const frame = requestAnimationFrame(() => activeRowRef.current?.focus())
-    return () => cancelAnimationFrame(frame)
-  }, [menuOpen])
 
   return (
     <>
@@ -52,12 +46,13 @@ export function DisplayProfileChip() {
         open={menuOpen}
         onOpenChange={(open) => {
           setMenuOpen(open)
-          if (open) markFeatureNoticeSeen("display-profiles")
+          if (!open) return
+          markFeatureNoticeSeen("display-profiles")
+          requestAnimationFrame(() => activeRowRef.current?.focus())
         }}
       >
         <Tooltip disableHoverableContent>
           <FeatureNotice id="display-profiles" side="top" onAction={() => setNewProfileOpen(true)}>
-            {/* Focus comes back to the chip after each pick, so only a hover shows the name. */}
             <TooltipTrigger asChild onFocus={(event) => event.preventDefault()}>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -66,18 +61,23 @@ export function DisplayProfileChip() {
                   size="sm"
                   aria-label={t("displayProfiles.chipAriaLabel", { name: active.name })}
                   className={cn(
-                    "hidden h-6 gap-1 rounded-full border px-1.5 text-xs md:inline-flex lg:px-2",
+                    "inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-full border text-xs",
+                    compact ? "w-6 px-0" : "px-2",
                     menuOpen ? "bg-accent text-foreground" : "text-muted-foreground hover:text-accent-foreground"
                   )}
                 >
                   <DisplayProfileGlyph profile={active} />
-                  <span className="hidden max-w-[8rem] truncate lg:inline">{active.name}</span>
-                  <ChevronUp aria-hidden="true" className="hidden size-3 opacity-60 lg:block" />
+                  {!compact && (
+                    <>
+                      <span className="max-w-[8rem] truncate">{active.name}</span>
+                      <ChevronUp aria-hidden="true" className="size-3 opacity-60" />
+                    </>
+                  )}
                 </Button>
               </DropdownMenuTrigger>
             </TooltipTrigger>
           </FeatureNotice>
-          {!wide && !menuOpen && <TooltipContent>{active.name}</TooltipContent>}
+          {compact && !menuOpen && <TooltipContent>{active.name}</TooltipContent>}
         </Tooltip>
         <DropdownMenuContent
           side="top"

@@ -5,12 +5,6 @@ const webRoot = path.resolve(import.meta.dirname, "..")
 const localesRoot = path.join(webRoot, "src", "i18n", "locales")
 const enRoot = path.join(localesRoot, "en")
 
-// Plural rules are written out per locale, never derived from CLDR: i18next resolves a category a
-// locale lacks against English instead of against another category, and the categories a locale
-// actually needs are narrower than CLDR lists. ko has no `one` at all; cs `many` covers decimals
-// only, which every count is floored past; fr/it/ca/pt-BR `many` fires at exact millions alone.
-// `hasOne: false` lets a locale omit `_one`; a required category is satisfied by an unsuffixed
-// catch-all key, which i18next answers every category with.
 const localeRules = {
   fr: {},
   de: {},
@@ -24,21 +18,11 @@ const localeRules = {
   "zh-TW": { hasOne: false, cjk: true },
 }
 
-const namespaces = [
-  "common",
-  "auth",
-  "settings",
-  "torrents",
-  "dashboard",
-  "crossseed",
-  "rss",
-  "search",
-  "instances",
-  "automations",
-  "spaceManagement",
-  "transfers",
-  "shares",
-]
+const namespaces = [...new Set(fs.readdirSync(localesRoot, { withFileTypes: true })
+  .filter(entry => entry.isDirectory())
+  .flatMap(entry => fs.readdirSync(path.join(localesRoot, entry.name)))
+  .filter(file => file.endsWith(".json"))
+  .map(file => path.basename(file, ".json")))].sort()
 
 const passthroughTerms = new Set([
   "qBittorrent", "BitTorrent", "libtorrent", "autobrr", "qui", "GitHub", "WebUI",
@@ -47,8 +31,9 @@ const passthroughTerms = new Set([
   "DHT", "PEX", "UPnP", "NAT-PMP", "RSS", "SSE", "PWA",
   "TMM", "AutoTMM", "IPv4", "IPv6", "TCP", "UDP", "UTP",
   "SSL", "TLS", "HTTP", "HTTPS", "SOCKS4", "SOCKS5", "SMTP", "SMTPS", "STARTTLS",
-  "API", "JSON", "CSV", "URL", "IMDb", "TVDb",
+  "API", "JSON", "TOML", "Shell", "CSV", "URL", "IMDb", "TVDb",
   "Torznab", "Gazelle", "OPS", "RED",
+  "MCP", "Claude Code", "Codex", "Grok Build", "VS Code", "T3 Code",
   "FLAC", "MP3", "MKV", "REPACK", "PROPER",
   "Freeleech", "cross-seed",
   "KB/s", "MB/s", "KiB", "MiB", "GiB", "TiB",
@@ -127,8 +112,6 @@ function hasBOM(buffer) {
     && buffer[2] === 0xBF
 }
 
-// Bases English pluralizes. Only these require plural forms from a locale, and only these make a
-// locale-only `_few`/`_many` key legitimate rather than a leftover.
 function englishPluralBases(enFlat) {
   const bases = new Set()
 
@@ -143,8 +126,6 @@ function englishPluralBases(enFlat) {
   return bases
 }
 
-// The English key a locale key is compared against: itself, or the `_other` form behind a category
-// English does not have, so a cs `_few` value is still checked for placeholders and markup.
 function comparableEnKey(key, enFlat, rule) {
   if (enFlat.has(key)) return key
 
@@ -190,8 +171,6 @@ function checkExtraKeys(enFlat, localeFlat, namespace, rule, pluralBases) {
   return errors
 }
 
-// Without its required categories a locale renders English at those counts, which reads as a working
-// translation. checkMissingKeys already covers the categories English itself has.
 function checkPluralForms(localeFlat, namespace, rule, pluralBases) {
   const errors = []
 
@@ -263,8 +242,6 @@ function classifyUntranslated(key, value) {
   if (/^[\w+.-]+:\/\//.test(value)) return "url"
   if (/^[*?[\]{}|\\^$.,;:!@#%&()=<>_+\-\w\s]+$/.test(value) && /[*?|\\]/.test(value)) return "pattern"
   if (/placeholder/i.test(key) || /example/i.test(key)) return "example"
-  // A rate suffix such as "{{unit}}/s" is the same string in most locales; a locale that does
-  // write its own (uk "{{unit}}/с") differs from English and never reaches this classifier.
   if (/^\s*\/\s*(s|min|h|d)\s*$/.test(value.replace(/\{\{[^}]*\}\}/g, ""))) return "rate"
   if (passthroughTerms.has(value)) return "technical"
 
@@ -447,7 +424,6 @@ function checkLocale(locale) {
   const rule = localeRules[locale]
   const localeRoot = path.join(localesRoot, locale)
 
-  // A configured locale without a directory is a misconfiguration, not a locale still being added.
   if (!fs.existsSync(localeRoot)) {
     console.error(`${locale} locale directory not found: ${localeRoot}`)
     return 1

@@ -8,11 +8,13 @@ import { useState } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import "@/i18n"
+import type { SearchType } from "@/lib/search-derived-params"
 import type { TorznabRecentSearch } from "@/types"
 
 import { SearchForm } from "./SearchForm"
 
-vi.mock("@/hooks/useMediaQuery", () => ({
+vi.mock("@/hooks/useMediaQuery", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/hooks/useMediaQuery")>(),
   useIsPhone: () => false,
   useIsMobile: () => false,
   useMediaQuery: () => false,
@@ -24,18 +26,20 @@ function recent(cacheKey: string, query: string): TorznabRecentSearch {
   return { cacheKey, scope: "general", query, categories: [2000], indexerIds: [1], totalResults: 2, cachedAt: "2026-11-20T09:00:00Z", expiresAt: "2026-11-22T09:00:00Z", hitCount: 1 }
 }
 
-function Form({ onRecent }: { onRecent: (search: TorznabRecentSearch) => void }) {
+function Form({ onRecent, type = "movies" }: { onRecent: (search: TorznabRecentSearch) => void; type?: SearchType }) {
   const [query, setQuery] = useState("")
   return (
     <SearchForm
       query={query}
       onQueryChange={setQuery}
-      type="movies"
+      type={type}
       onTypeChange={() => {}}
       typeReady
       params={{}}
       onParamsChange={() => {}}
       indexers={[]}
+      indexersPending={false}
+      cooldownEnds={new Map()}
       selectedIndexerIds={new Set()}
       onIndexersChange={() => {}}
       recent={[recent("a", "Other Film 2021"), recent("b", "Sample Beta 2023")]}
@@ -48,7 +52,6 @@ function Form({ onRecent }: { onRecent: (search: TorznabRecentSearch) => void })
 }
 
 describe("SearchForm", () => {
-  // regression: #4354
   it("highlights no recent search once the list is cleared or dismissed, so Enter runs none", () => {
     const onRecent = vi.fn()
     render(<Form onRecent={onRecent} />)
@@ -80,7 +83,6 @@ describe("SearchForm", () => {
     expectNoHighlight()
   })
 
-  // regression: #4354
   it("leaves the arrow keys and Enter to an input method while it composes", () => {
     const onRecent = vi.fn()
     render(<Form onRecent={onRecent} />)
@@ -94,5 +96,12 @@ describe("SearchForm", () => {
       fireEvent.keyDown(input, { key: "Enter", ...composing })
     }
     expect(onRecent).not.toHaveBeenCalled()
+  })
+
+  it("keeps Limit and Offset behind Advanced for a type that has only those two fields", () => {
+    render(<Form onRecent={vi.fn()} type="apps" />)
+
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }))
+    expect(screen.getByRole("group", { name: "Paging" })).toBeTruthy()
   })
 })

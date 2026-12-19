@@ -5,31 +5,38 @@
 
 import { EmptyTile } from "@/components/kit/EmptyTile"
 import { Facts, type Fact } from "@/components/kit/Facts"
+import { FactsPlaceholder, ListPlaceholder } from "@/components/kit/Placeholder"
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
 import { Badge } from "@/components/ui/badge"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { LoadingNote } from "@/components/ui/loading-note"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TruncatedText } from "@/components/ui/truncated-text"
-import { SIDEWAYS_PHONE_QUERY, useIsMobile, useMediaQuery } from "@/hooks/useMediaQuery"
+import { useIsPhone } from "@/hooks/useMediaQuery"
+import { useIncognito } from "@/lib/incognito"
 import { formatDateOnly, formatISOTimestamp, formatRelativeTime, formatTimeOnly } from "@/lib/dateTimeUtils"
-import { transfersApi, type TransferDetail, type TransferMember, type TransferState, type TransferStep } from "@/lib/transfers-api"
+import { transfersApi, type TransferDetail, type TransferMember, type TransferRow, type TransferState, type TransferStep } from "@/lib/transfers-api"
 import { cn, formatBytes } from "@/lib/utils"
 import * as TabsPrimitive from "@radix-ui/react-tabs"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { AlertTriangle, CircleX, FolderOpen, Server } from "lucide-react"
-import { Fragment, useState } from "react"
+import { Fragment, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { shownSteps, stepKey } from "./transfer-display"
+import { TransferDetailsActions } from "./TransferDetailsActions"
+import { cachedTransferRow } from "./transfer-row-cache"
 import { TransferHints } from "./TransferHints"
 import { StartedBy, StateDetail, StateLabel } from "./TransferState"
-import { useIncognitoDisplay } from "./use-incognito-display"
 import { useInstanceName } from "./use-instance-name"
 
 const tabs = ["overview", "torrents", "steps", "log"] as const
 type DetailsTab = (typeof tabs)[number]
 
+function isDetailsTab(value: string): value is DetailsTab {
+  return tabs.some(tab => tab === value)
+}
+
 interface TransferDetailsDialogProps {
-  /** The Transfer to show, or null while the dialog is closed. */
   transferId: number | null
   onClose: () => void
 }
@@ -37,12 +44,10 @@ interface TransferDetailsDialogProps {
 export function TransferDetailsDialog({ transferId, onClose }: TransferDetailsDialogProps) {
   const { t } = useTranslation("transfers")
   const instanceName = useInstanceName()
-  const display = useIncognitoDisplay()
-  const mobile = useIsMobile()
-  const sideways = useMediaQuery(SIDEWAYS_PHONE_QUERY)
-  const phone = mobile || sideways
+  const incognito = useIncognito()
+  const queryClient = useQueryClient()
+  const phone = useIsPhone()
 
-  // The Transfer stays while the dialog fades out, and each opening starts on Overview.
   const [shown, setShown] = useState<{ id: number | null; open: boolean; tab: DetailsTab }>({ id: transferId, open: transferId !== null, tab: "overview" })
   if (transferId !== null && (!shown.open || transferId !== shown.id)) setShown({ id: transferId, open: true, tab: "overview" })
   if (transferId === null && shown.open) setShown({ ...shown, open: false })
@@ -54,6 +59,7 @@ export function TransferDetailsDialog({ transferId, onClose }: TransferDetailsDi
     refetchInterval: query => (query.state.data?.finishedAt ? false : 3000),
   })
   const data = detail.data
+  const row: TransferRow | undefined = data ?? cachedTransferRow(queryClient, shown.id)
 
   const counts: Partial<Record<DetailsTab, number>> = data ? { torrents: data.members.length, log: data.log.length } : {}
   const label = (tab: DetailsTab) => (
@@ -64,124 +70,128 @@ export function TransferDetailsDialog({ transferId, onClose }: TransferDetailsDi
   )
 
   return (
-    <Dialog open={transferId !== null} onOpenChange={open => !open && onClose()}>
-      {/*
-        A fixed height, so that the dialog keeps its size while it loads and from tab to tab. The top stays in place, as
-        in the Add torrent dialog.
-      */}
-      <DialogContent className="flex h-[min(38rem,90dvh)] w-full max-w-[95vw] flex-col gap-0 p-0 !top-[5dvh] !translate-y-0 sm:!top-[7.5dvh] sm:h-[min(32rem,85dvh)] sm:max-w-2xl lg:max-w-4xl">
-        <DialogHeader className="space-y-0 border-b px-6 pt-5 pb-4 pr-12 text-left max-md:px-4 max-md:pr-12">
-          <DialogTitle>{t(data?.kind === "export" ? "details.exportTitle" : "details.title")}</DialogTitle>
-          <DialogDescription className="[overflow-wrap:anywhere]">
-            <TruncatedText wrap className="line-clamp-2">{data ? display.name(data) : t("details.loading")}</TruncatedText>
-          </DialogDescription>
-          {data && (
+    <ResponsiveDialog
+      kind="quick"
+      size="wide"
+      closeButton
+      bodyScroll="none"
+      open={transferId !== null}
+      onOpenChange={open => !open && onClose()}
+      title={t(row?.kind === "export" ? "details.exportTitle" : "details.title")}
+      description={(
+        <>
+          <TruncatedText wrap className="line-clamp-2">{row ? incognito.torrentName(row) : !detail.isError && <LoadingNote>{t("details.loading")}</LoadingNote>}</TruncatedText>
+          {row && (
             <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 pt-1 text-xs text-muted-foreground">
-              <StateLabel state={data.state} />
+              <StateLabel state={row.state} />
               <span aria-hidden="true">·</span>
-              <span>{t("row.route", { source: instanceName(data.sourceInstanceId), target: instanceName(data.targetInstanceId) })}</span>
+              <span>{t("row.route", { source: instanceName(row.sourceInstanceId), target: instanceName(row.targetInstanceId) })}</span>
             </div>
           )}
-        </DialogHeader>
+        </>
+      )}
+      pinned={data && detail.isRefetchError ? (
+        <p role="status" className="flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+          <AlertTriangle className="mt-px size-3.5 shrink-0" aria-hidden="true" />
+          <span className="[overflow-wrap:anywhere]">{t("details.stale", { message: incognito.reason(detail.error.message) })}</span>
+        </p>
+      ) : undefined}
+    >
+      {row && (data || !detail.isError) ? (
+        <Tabs
+          value={shown.tab}
+          onValueChange={tab => isDetailsTab(tab) && setShown(prev => ({ ...prev, tab }))}
+          orientation={phone ? "horizontal" : "vertical"}
+          className={phone ? "h-[min(30rem,70dvh)] min-h-0 flex-col border-t pt-3" : "h-[min(28rem,65dvh)] min-h-0 flex-row border-t pt-4"}
+        >
+          {phone ? (
+            <div className="shrink-0 overflow-x-auto pb-3">
+              <TabsList aria-label={t("details.sections")} className="w-max min-w-full">
+                {tabs.map(tab => <TabsTrigger key={tab} value={tab} className="px-2.5">{label(tab)}</TabsTrigger>)}
+              </TabsList>
+            </div>
+          ) : (
+            <TabsPrimitive.List aria-label={t("details.sections")} className="flex w-44 shrink-0 flex-col gap-1 border-r pr-3">
+              {tabs.map(tab => (
+                <TabsTrigger
+                  key={tab}
+                  value={tab}
+                  className="h-auto flex-none justify-between px-3 py-1.5 hover:bg-accent/50 data-[state=active]:bg-accent"
+                >
+                  {label(tab)}
+                </TabsTrigger>
+              ))}
+            </TabsPrimitive.List>
+          )}
 
-        {data && detail.isRefetchError && (
-          <p role="status" className="flex shrink-0 items-start gap-1.5 border-b bg-amber-500/10 px-6 py-2 text-xs text-amber-700 max-md:px-4 dark:text-amber-400">
-            <AlertTriangle className="mt-px size-3.5 shrink-0" aria-hidden="true" />
-            <span className="[overflow-wrap:anywhere]">{t("details.stale", { message: display.text(detail.error.message) })}</span>
-          </p>
-        )}
-
-        {data ? (
-          <Tabs
-            value={shown.tab}
-            onValueChange={tab => setShown(prev => ({ ...prev, tab: tab as DetailsTab }))}
-            orientation={phone ? "horizontal" : "vertical"}
-            className={cn("min-h-0 flex-1", phone ? "flex-col" : "flex-row")}
-          >
-            {phone ? (
-              <div className="shrink-0 overflow-x-auto border-b px-4 py-3">
-                <TabsList aria-label={t("details.sections")} className="w-max min-w-full">
-                  {tabs.map(tab => <TabsTrigger key={tab} value={tab} className="px-2.5">{label(tab)}</TabsTrigger>)}
-                </TabsList>
-              </div>
-            ) : (
-              <TabsPrimitive.List aria-label={t("details.sections")} className="flex w-44 shrink-0 flex-col gap-1 border-r p-3">
-                {tabs.map(tab => (
-                  <TabsTrigger
-                    key={tab}
-                    value={tab}
-                    className="h-auto flex-none justify-between px-3 py-1.5 hover:bg-accent/50 data-[state=active]:bg-accent"
-                  >
-                    {label(tab)}
-                  </TabsTrigger>
-                ))}
-              </TabsPrimitive.List>
-            )}
-
-            <TabsContent value="overview" className={panelClass}><Overview data={data} /></TabsContent>
-            <TabsContent value="torrents" className={panelClass}><Torrents data={data} /></TabsContent>
-            <TabsContent value="steps" className={panelClass}><Steps data={data} /></TabsContent>
-            <TabsContent value="log" className={panelClass}><Log data={data} /></TabsContent>
-          </Tabs>
-        ) : (
-          <div className="min-h-0 flex-1 px-6 py-5 max-md:px-4">
-            {detail.isError ? (
-              <p role="alert" className="text-sm text-destructive">{t("details.error", { message: display.text(detail.error.message) })}</p>
-            ) : (
-              <div className="space-y-3" aria-hidden="true">
-                <span className="block h-4 w-2/3 animate-pulse rounded bg-muted" />
-                <span className="block h-4 w-1/2 animate-pulse rounded bg-muted" />
-                <span className="block h-4 w-3/5 animate-pulse rounded bg-muted" />
-              </div>
-            )}
-          </div>
-        )}
-      </DialogContent>
-    </Dialog>
+          <TabPanel value="overview" phone={phone}><Overview row={row} /></TabPanel>
+          <TabPanel value="torrents" phone={phone}>{data ? <Torrents data={data} /> : <ListPlaceholder />}</TabPanel>
+          <TabPanel value="steps" phone={phone}>{data ? <Steps data={data} /> : <FactsPlaceholder />}</TabPanel>
+          <TabPanel value="log" phone={phone}>{data ? <Log data={data} /> : <FactsPlaceholder />}</TabPanel>
+        </Tabs>
+      ) : (
+        <div className="min-h-0 flex-1 border-t pt-4">
+          {detail.isError ? (
+            <p role="alert" className="text-sm text-destructive">{t("details.error", { message: incognito.reason(detail.error.message) })}</p>
+          ) : (
+            <FactsPlaceholder />
+          )}
+        </div>
+      )}
+    </ResponsiveDialog>
   )
 }
 
-const panelClass = "min-h-0 min-w-0 overflow-y-auto px-6 py-5 max-md:px-4 max-md:py-4"
+function TabPanel({ value, phone, children }: { value: DetailsTab; phone: boolean; children: ReactNode }) {
+  return (
+    <TabsContent
+      value={value}
+      className={phone ? "m-0 min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain" : "m-0 min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain pl-5"}
+    >
+      {children}
+    </TabsContent>
+  )
+}
 
-function Overview({ data }: { data: TransferDetail }) {
+function Overview({ row }: { row: TransferRow }) {
   const { t } = useTranslation("transfers")
-  const display = useIncognitoDisplay()
+  const incognito = useIncognito()
   const facts: Fact[] = []
-  // StateDetail shows the progress while the files pass, and the time of the retry of a failure that waits.
-  if (data.progress || (data.state === "failed" && data.finishedAt === null && data.retryAt)) {
-    facts.push({ label: t("columns.progress"), value: <StateDetail row={data} /> })
+  if (row.progress || (row.state === "failed" && row.finishedAt === null && row.retryAt)) {
+    facts.push({ label: t("columns.progress"), value: <StateDetail row={row} /> })
   }
-  if (data.size > 0) facts.push({ label: t("summary.size"), value: formatBytes(data.size) })
-  if (data.way !== "") facts.push({ label: t("summary.way"), value: t([`ways.${data.way}`, "ways.fallback"]) })
-  if (data.kind === "transfer") {
+  if (row.size > 0) facts.push({ label: t("summary.size"), value: formatBytes(row.size) })
+  if (row.way !== "") facts.push({ label: t("summary.way"), value: t([`ways.${row.way}`, "ways.fallback"]) })
+  if (row.kind === "transfer") {
     facts.push({
       label: t("form.after"),
-      value: t(`form.afterOptions.${data.after}`),
-      hint: data.leaveStopped ? t("details.leftStopped") : undefined,
+      value: t(`form.afterOptions.${row.after}`),
+      hint: row.leaveStopped ? t("details.leftStopped") : undefined,
     })
   }
   facts.push({
     label: t("columns.started"),
-    value: formatISOTimestamp(data.createdAt),
-    hint: <>{formatRelativeTime(data.createdAt)} · <StartedBy row={data} /></>,
+    value: formatISOTimestamp(row.createdAt),
+    hint: <>{formatRelativeTime(row.createdAt)} · <StartedBy row={row} /></>,
   })
-  if (data.finishedAt) {
-    facts.push({ label: t("details.finished"), value: formatISOTimestamp(data.finishedAt), hint: formatRelativeTime(data.finishedAt) })
+  if (row.finishedAt) {
+    facts.push({ label: t("details.finished"), value: formatISOTimestamp(row.finishedAt), hint: formatRelativeTime(row.finishedAt) })
   }
 
   return (
     <div className="space-y-5">
-      {data.failureReason && (
+      {row.failureReason && (
         <div role="alert" className="flex gap-2.5 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm">
           <CircleX className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
           <div className="min-w-0 space-y-0.5">
             <p className="font-medium">{t("details.failure")}</p>
-            <p className="text-muted-foreground [overflow-wrap:anywhere]">{display.text(data.failureReason)}</p>
+            <p className="text-muted-foreground [overflow-wrap:anywhere]">{incognito.reason(row.failureReason)}</p>
           </div>
         </div>
       )}
+      <TransferDetailsActions key={row.id} row={row} />
       <Facts items={facts} />
-      <TransferHints hints={data.hints} />
+      <TransferHints hints={row.hints} />
     </div>
   )
 }
@@ -197,11 +207,10 @@ function Torrents({ data }: { data: TransferDetail }) {
 function TorrentRow({ member, crossSeed }: { member: TransferMember; crossSeed: boolean }) {
   const { t } = useTranslation("transfers")
   const instanceName = useInstanceName()
-  const display = useIncognitoDisplay()
-  const name = display.name(member)
-  const path = display.savePath(member.hash, member.savePath)
-  // Incognito mode hides the category and the tags, as it hides the other data of the client.
-  const labels = display.incognito ? [] : [member.category, ...member.tags].filter(Boolean)
+  const incognito = useIncognito()
+  const name = incognito.torrentName(member)
+  const path = incognito.savePath(member.savePath)
+  const labels = incognito.on ? [] : [member.category, ...member.tags].filter(Boolean)
 
   return (
     <li className="space-y-1.5 px-4 py-3">
@@ -237,7 +246,7 @@ function TorrentRow({ member, crossSeed }: { member: TransferMember; crossSeed: 
 
 const lastDots: Partial<Record<TransferState, string>> = {
   waiting: "bg-muted-foreground",
-  done: "bg-emerald-500",
+  done: "bg-success",
   failed: "bg-destructive",
   cancelled: "bg-muted-foreground",
 }
@@ -246,13 +255,12 @@ const torrentSteps = new Set(["add", "added"])
 
 function Steps({ data }: { data: TransferDetail }) {
   const { t } = useTranslation("transfers")
-  const display = useIncognitoDisplay()
+  const incognito = useIncognito()
   const steps = shownSteps(data.steps)
-  // The data of a step is for the resume of qui. The dialog names only the torrent of a step that adds one.
   const subject = (step: TransferStep) => {
     if (!torrentSteps.has(step.name)) return null
     const member = data.members.find(m => m.hash === step.detail)
-    return member ? display.name(member) : null
+    return member ? incognito.torrentName(member) : null
   }
   const lastDot = lastDots[data.state] ?? "bg-primary motion-safe:animate-pulse"
   const days = dayBreaks(steps.map(step => step.at))
@@ -280,9 +288,9 @@ function Steps({ data }: { data: TransferDetail }) {
 
 function Log({ data }: { data: TransferDetail }) {
   const { t } = useTranslation("transfers")
-  const display = useIncognitoDisplay()
+  const incognito = useIncognito()
   if (data.log.length === 0) return <EmptyTile title={t("details.noLog")} />
-  if (display.incognito) return <EmptyTile title={t("incognitoHidden")} />
+  if (incognito.on) return <EmptyTile title={t("incognitoHidden")} />
   const days = dayBreaks(data.log.map(line => line.at))
   return (
     <ol className="divide-y overflow-hidden rounded-lg border bg-muted/20 font-mono text-xs">
@@ -299,10 +307,6 @@ function Log({ data }: { data: TransferDetail }) {
   )
 }
 
-/**
- * The date of each entry where a new day starts. A touch screen shows no title, so the date must be in the text. When
- * all the entries are of one day, no entry names its date.
- */
 function dayBreaks(times: readonly string[]): (string | null)[] {
   const days = times.map(at => formatDateOnly(Date.parse(at) / 1000))
   if (new Set(days).size < 2) return days.map(() => null)

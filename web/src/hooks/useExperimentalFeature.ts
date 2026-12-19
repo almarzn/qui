@@ -6,16 +6,17 @@
 import { useQuery } from "@tanstack/react-query"
 
 import { api } from "@/lib/api"
+import { useBootDeferred } from "@/lib/boot-defer"
 import { isDemo } from "@/lib/demo"
 import type { ExperimentalFeature } from "@/types"
 
-/** Answers whether the Experimental feature is on. It answers off while the application info loads, when it fails, and in the demo. */
 export function useExperimentalFeature(feature: ExperimentalFeature): boolean {
+  const ready = useBootDeferred()
   const { data, isError } = useQuery({
     queryKey: ["application-info"],
     queryFn: () => api.getApplicationInfo(),
     staleTime: 30 * 1000,
-    enabled: !isDemo,
+    enabled: !isDemo && ready,
   })
   return !isDemo && !isError && (data?.experimentalFeatures.includes(feature) ?? false)
 }

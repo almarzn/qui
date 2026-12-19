@@ -82,7 +82,6 @@ func TestReport(t *testing.T) {
 	})
 }
 
-// regression: #4109
 func TestAShrinkThatAnotherProgramBlocksOpensShrinkFailed(t *testing.T) {
 	service, db, notices := newService(t, nil, plenty)
 	require.NoError(t, db.RequestShrink(t.Context()))
@@ -109,14 +108,13 @@ func TestAShrinkThatAnotherProgramBlocksOpensShrinkFailed(t *testing.T) {
 	require.Nil(t, status.Result)
 }
 
-// regression: #4109
 func TestStatusReadsTheFreeSpaceOfTheDiskThatHoldsTheData(t *testing.T) {
 	root := t.TempDir()
 	dataDir := filepath.Join(root, "data")
 	linkDir := filepath.Join(root, "link")
 	require.NoError(t, os.Mkdir(dataDir, 0o750))
 	require.NoError(t, os.Mkdir(linkDir, 0o750))
-	db, err := database.New(filepath.Join(dataDir, "qui.db"))
+	db, err := database.New(filepath.Join(dataDir, "qui.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 	linkPath := filepath.Join(linkDir, "qui.db")
@@ -125,7 +123,7 @@ func TestStatusReadsTheFreeSpaceOfTheDiskThatHoldsTheData(t *testing.T) {
 		t.Skipf("symlink creation needs Developer Mode or SeCreateSymbolicLinkPrivilege: %v", err)
 	}
 	require.NoError(t, err)
-	db, err = database.New(linkPath)
+	db, err = database.New(linkPath, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	service := New(db, systemnotice.New(nil), nil)

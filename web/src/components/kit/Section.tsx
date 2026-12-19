@@ -4,7 +4,7 @@
  */
 
 import type { UseQueryResult } from "@tanstack/react-query"
-import { Loader2, RefreshCw } from "lucide-react"
+import { RefreshCw } from "lucide-react"
 import type { FormEvent, ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 
@@ -12,67 +12,64 @@ import { useShownSectionTitle } from "@/components/layout/shown-section"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { FieldHelp } from "@/components/ui/field-help"
+import { cn } from "@/lib/utils"
 
-type SectionQuery = Pick<UseQueryResult, "isLoading" | "isLoadingError" | "error" | "refetch">
+import { Placeholder, type PlaceholderShape } from "./Placeholder"
+
+type SectionQuery = Pick<UseQueryResult, "isLoading" | "isLoadingError" | "error" | "refetch"> & Partial<Pick<UseQueryResult, "isRefetchError">>
 
 export interface SectionSubmit {
-  /** The label of the button, for example "Save" or "Change password". */
   label: string
-  /** Runs on the button and on Enter in a text field of the section. */
   onSubmit: () => void
-  /** A save runs: the button shows a spinner and takes no second submit. */
   pending?: boolean
+  pendingLabel?: string
   disabled?: boolean
+  dirty?: boolean
 }
 
 interface SectionProps {
   title: ReactNode
   description?: ReactNode
-  /** Field help for the whole section, in a tooltip after the description. */
   help?: ReactNode
-  /**
-   * Controls for the whole section, for example an Add button. Beside the title on a wide screen, a full-width row
-   * under the description on a phone. A section with actions and no content is a one-row setting.
-   */
   actions?: ReactNode
-  /** Makes the section a form, with its submit button at the end of the footer. */
   submit?: SectionSubmit
-  /** A note at the bottom of the section, for example a link to a related setting. It sits before the submit button. */
   footer?: ReactNode
-  /**
-   * The queries that the content needs. While one of them loads for the first time, the section shows a placeholder.
-   * When a first load fails, it shows the error and a retry button. A failed refetch keeps the content that loaded.
-   * A query that is turned off does not hold the content back, so the children must handle its missing data.
-   */
   queries?: readonly SectionQuery[]
-  /** The anchor for a link with a hash. */
+  loadingShape?: PlaceholderShape
+  placeholder?: ReactNode
   id?: string
   children?: ReactNode
 }
 
-// A phone gets 16 px of padding in place of 24 px, so a row in the card keeps room for its text.
 const PAD = "px-6 max-sm:px-4"
 
-/** One card of a page: the title, the description, the actions, and the content of one topic. */
-export function Section({ title, description, help, actions, submit, footer, queries = [], id, children }: SectionProps) {
-  // On a phone, the page title can already name this section. The title then stays for screen readers only.
+export function Section({ title, description, help, actions, submit, footer, queries = [], loadingShape = "list", placeholder, id, children }: SectionProps) {
+  const { t } = useTranslation("common")
   const repeatsPageTitle = title === useShownSectionTitle()
   const failed = queries.filter((query) => query.isLoadingError)
   const loading = failed.length === 0 && queries.some((query) => query.isLoading)
   const ready = failed.length === 0 && !loading
+  const stale = ready ? queries.filter((query) => query.isRefetchError) : []
+  const blocked = !ready || submit?.disabled === true || submit?.dirty === false
 
   const content = (children || queries.length > 0) && (
     <CardContent className={`space-y-6 ${PAD}`}>
-      {failed.length > 0 ? <SectionError queries={failed} /> : loading ? <SectionPlaceholder /> : children}
+      {failed.length > 0 ? <SectionError queries={failed} /> : loading ? (placeholder ?? <Placeholder shape={loadingShape} />) : children}
+      {stale.length > 0 && <SectionStale queries={stale} />}
     </CardContent>
   )
   const bottom = (footer || submit) && (
     <CardFooter className={`gap-3 ${PAD} max-sm:flex-col max-sm:items-stretch`}>
       {footer && <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">{footer}</div>}
+      {submit?.dirty && (
+        <span role="status" className={cn("flex items-center gap-1.5 text-xs text-muted-foreground", !footer && "ml-auto")}>
+          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-warning" />
+          {t("kit.unsaved")}
+        </span>
+      )}
       {submit && (
-        <Button type="submit" className="ml-auto max-sm:h-11 max-sm:w-full" disabled={!ready || submit.pending || submit.disabled}>
-          {submit.pending && <Loader2 className="animate-spin" />}
-          {submit.label}
+        <Button type="submit" className={cn("max-sm:h-11 max-sm:w-full", !submit.dirty && "ml-auto")} pending={submit.pending} disabled={blocked}>
+          {submit.pending && submit.pendingLabel ? submit.pendingLabel : submit.label}
         </Button>
       )}
     </CardFooter>
@@ -80,7 +77,7 @@ export function Section({ title, description, help, actions, submit, footer, que
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
-    if (submit && ready && !submit.pending && !submit.disabled) submit.onSubmit()
+    if (submit && !blocked && !submit.pending) submit.onSubmit()
   }
 
   return (
@@ -100,7 +97,6 @@ export function Section({ title, description, help, actions, submit, footer, que
         )}
       </CardHeader>
       {submit ? (
-        // display: contents keeps the gap of the card between the content and the footer.
         <form onSubmit={handleSubmit} className="contents" noValidate>
           {content}
           {bottom}
@@ -115,15 +111,24 @@ export function Section({ title, description, help, actions, submit, footer, que
   )
 }
 
-function SectionPlaceholder() {
+function SectionStale({ queries }: { queries: readonly SectionQuery[] }) {
+  const { t } = useTranslation("common")
+
   return (
-    <div aria-busy="true" className="space-y-1.5">
-      {[0, 1, 2].map((row) => <div key={row} className="h-14 animate-pulse rounded-lg bg-muted/50" />)}
+    <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-warning" />
+        {t("kit.refreshFailed")}
+      </span>
+      <Button type="button" variant="outline" size="xs" className="max-sm:h-9" onClick={() => queries.forEach((query) => void query.refetch())}>
+        <RefreshCw />
+        {t("kit.retry")}
+      </Button>
     </div>
   )
 }
 
-function SectionError({ queries }: { queries: readonly SectionQuery[] }) {
+export function SectionError({ queries }: { queries: readonly SectionQuery[] }) {
   const { t } = useTranslation("common")
   const detail = queries.map((query) => query.error).find((error) => error instanceof Error && error.message) as Error | undefined
 

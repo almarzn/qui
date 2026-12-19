@@ -28,9 +28,6 @@ func (stubInstanceGetter) Get(_ context.Context, id int) (*models.Instance, erro
 	return &models.Instance{ID: id, Name: "test", IsActive: true, HasLocalFilesystemAccess: true}, nil
 }
 
-// newScanTestService wires a service that scans one instance holding two
-// torrents: one in an existing save path, one in a save path that does not
-// exist on this host (issue #2483).
 func newScanTestService(t *testing.T) (*Service, *models.OrphanScanStore, string, string) {
 	t.Helper()
 
@@ -58,14 +55,14 @@ func newScanTestService(t *testing.T) (*Service, *models.OrphanScanStore, string
 	}
 	stubSync(svc).getAllTorrents = func(_ context.Context, _ int) ([]qbt.Torrent, error) {
 		return []qbt.Torrent{
-			{Hash: "present", SavePath: presentRoot, State: qbt.TorrentStatePausedUp},
-			{Hash: "missing", SavePath: missingRoot, State: qbt.TorrentStatePausedUp},
+			{Hash: hPresent, SavePath: presentRoot, State: qbt.TorrentStatePausedUp},
+			{Hash: hMissing, SavePath: missingRoot, State: qbt.TorrentStatePausedUp},
 		}, nil
 	}
 	stubSync(svc).getTorrentFilesBatch = func(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
 		return map[string]qbt.TorrentFiles{
-			"present": {{Name: "owned.mkv", Size: 1}},
-			"missing": {{Name: "unreachable.mkv", Size: 1}},
+			hPresent: {{Name: "owned.mkv", Size: 1}},
+			hMissing: {{Name: "unreachable.mkv", Size: 1}},
 		}, nil
 	}
 	stubSync(svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: base})
@@ -104,28 +101,25 @@ func runScanForTest(t *testing.T, svc *Service, store *models.OrphanScanStore) *
 	return run
 }
 
-// Ignoring an unavailable path excludes it from scan coverage (issue #2483).
 func TestExecuteScan_IgnorePathDropsUnreachableScanRoot(t *testing.T) {
 	t.Parallel()
 
 	svc, store, presentRoot, missingRoot := newScanTestService(t)
 
 	partial := runScanForTest(t, svc, store)
-	assert.Equal(t, "completed", partial.Status)
+	assert.Equal(t, "completed", string(partial.Status))
 	assert.True(t, partial.Partial)
 	assert.Contains(t, partial.ErrorMessage, missingRoot)
 	assert.Contains(t, partial.ScanPaths, filepath.Clean(missingRoot))
 
 	setIgnorePaths(t, store, []string{missingRoot})
 	run := runScanForTest(t, svc, store)
-	assert.Equal(t, "completed", run.Status)
+	assert.Equal(t, "completed", string(run.Status))
 	assert.Empty(t, run.ErrorMessage)
 	assert.False(t, run.Partial)
 	assert.Equal(t, []string{filepath.Clean(presentRoot)}, run.ScanPaths)
 }
 
-// Ignoring a parent of every save path leaves nothing to walk, and the run must
-// say so instead of reporting that no torrent has an absolute save path.
 func TestExecuteScan_IgnorePathsCoverEveryScanRoot(t *testing.T) {
 	t.Parallel()
 
@@ -133,12 +127,10 @@ func TestExecuteScan_IgnorePathsCoverEveryScanRoot(t *testing.T) {
 	setIgnorePaths(t, store, []string{filepath.Dir(presentRoot)})
 
 	run := runScanForTest(t, svc, store)
-	assert.Equal(t, "failed", run.Status)
+	assert.Equal(t, "failed", string(run.Status))
 	assert.Equal(t, "no scan roots left: ignore paths cover every scan path", run.ErrorMessage)
 }
 
-// Ignoring "/" keeps the scan roots. The walk then ignores every file, so the
-// run completes with zero orphans instead of failing with "no scan roots left".
 func TestExecuteScan_RootIgnorePathKeepsScanRoots(t *testing.T) {
 	t.Parallel()
 
@@ -151,7 +143,7 @@ func TestExecuteScan_RootIgnorePathKeepsScanRoots(t *testing.T) {
 	setIgnorePaths(t, store, []string{"/"})
 
 	run := runScanForTest(t, svc, store)
-	assert.Equal(t, "completed", run.Status)
+	assert.Equal(t, "completed", string(run.Status))
 	assert.Empty(t, run.ErrorMessage)
 	assert.False(t, run.Partial)
 	assert.Equal(t, 0, run.FilesFound)
@@ -190,7 +182,6 @@ func TestExecuteScan_PathDisappearsDuringScan(t *testing.T) {
 			require.NoError(t, os.MkdirAll(missingRoot, 0o755))
 			filesProvider := stubSync(svc).getTorrentFilesBatch
 			stubSync(svc).getTorrentFilesBatch = func(ctx context.Context, instanceID int, hashes []string) (map[string]qbt.TorrentFiles, error) {
-				// The torrent snapshot still contains this path when its directory disappears.
 				if err := os.RemoveAll(missingRoot); err != nil {
 					return nil, err
 				}
@@ -218,15 +209,13 @@ func TestExecuteScan_PathDisappearsDuringScan(t *testing.T) {
 			}
 
 			if !withOrphan {
-				require.Equal(t, "completed", run.Status)
+				require.Equal(t, "completed", string(run.Status))
 				require.Zero(t, run.FilesFound)
 				return
 			}
-			require.Equal(t, "preview_ready", run.Status)
+			require.Equal(t, "preview_ready", string(run.Status))
 			require.Equal(t, 1, run.FilesFound)
 			require.FileExists(t, orphanPath)
-			// Automatic cleanup would hold the deletion lock or finish the run,
-			// so a successful manual confirmation also checks that it did not start.
 			require.NoError(t, svc.ConfirmDeletion(t.Context(), 1, runID))
 			select {
 			case event := <-events:
@@ -241,7 +230,7 @@ func TestExecuteScan_PathDisappearsDuringScan(t *testing.T) {
 			runs, err := store.ListRuns(t.Context(), 1, 10)
 			require.NoError(t, err)
 			require.Len(t, runs, 1)
-			require.Equal(t, "completed", runs[0].Status)
+			require.Equal(t, "completed", string(runs[0].Status))
 			require.True(t, runs[0].Partial)
 			require.Contains(t, runs[0].ErrorMessage, missingRoot)
 		})
@@ -253,7 +242,7 @@ func TestExecuteScan_AllPathsUnavailableFails(t *testing.T) {
 	svc, store, presentRoot, missingRoot := newScanTestService(t)
 	require.NoError(t, os.RemoveAll(presentRoot))
 	run := runScanForTest(t, svc, store)
-	require.Equal(t, "failed", run.Status)
+	require.Equal(t, "failed", string(run.Status))
 	require.False(t, run.Partial)
 	require.Contains(t, run.ErrorMessage, "No scan paths completed")
 	require.Contains(t, run.ErrorMessage, presentRoot)
@@ -275,7 +264,7 @@ func TestExecuteDeletion_AllFailuresPreservePartialWarning(t *testing.T) {
 	orphanPath := filepath.Join(presentRoot, "orphan.mkv")
 	require.NoError(t, os.WriteFile(orphanPath, []byte("orphan"), 0o600))
 	run := runScanForTest(t, svc, store)
-	require.Equal(t, "preview_ready", run.Status)
+	require.Equal(t, "preview_ready", string(run.Status))
 	require.True(t, run.Partial)
 	require.Contains(t, run.ErrorMessage, missingRoot)
 
@@ -286,7 +275,7 @@ func TestExecuteDeletion_AllFailuresPreservePartialWarning(t *testing.T) {
 
 	failed, err := store.GetRun(t.Context(), run.ID)
 	require.NoError(t, err)
-	require.Equal(t, "failed", failed.Status)
+	require.Equal(t, "failed", string(failed.Status))
 	require.True(t, failed.Partial)
 	require.Contains(t, failed.ErrorMessage, run.ErrorMessage)
 	require.Contains(t, failed.ErrorMessage, "Deletion failed for 1 item(s)")
@@ -321,7 +310,7 @@ func TestExecuteScan_PrunedRootsWithFailedWalk(t *testing.T) {
 
 	run := runScanForTest(t, svc, store)
 	require.Len(t, run.ScanPaths, 2)
-	require.Equal(t, "failed", run.Status)
+	require.Equal(t, "failed", string(run.Status))
 	require.False(t, run.Partial)
 	require.Contains(t, run.ErrorMessage, presentRoot)
 }
@@ -339,7 +328,7 @@ func TestExecuteScan_AbsentDeclaredRoot(t *testing.T) {
 			stubSync(svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: declaredRoot})
 			stubSync(svc).getAllTorrents = func(context.Context, int) ([]qbt.Torrent, error) {
 				if skippedTorrent {
-					return []qbt.Torrent{{Hash: "missing", SavePath: missingRoot, State: qbt.TorrentStateCheckingResumeData}}, nil
+					return []qbt.Torrent{{Hash: hMissing, SavePath: missingRoot, State: qbt.TorrentStateCheckingResumeData}}, nil
 				}
 				return nil, nil
 			}
@@ -356,10 +345,10 @@ func TestExecuteScan_AbsentDeclaredRoot(t *testing.T) {
 			run := runScanForTest(t, svc, store)
 			require.False(t, run.Partial)
 			if skippedTorrent {
-				require.Equal(t, "failed", run.Status)
+				require.Equal(t, "failed", string(run.Status))
 				require.Contains(t, run.ErrorMessage, missingRoot)
 			} else {
-				require.Equal(t, "completed", run.Status)
+				require.Equal(t, "completed", string(run.Status))
 				require.Empty(t, run.ErrorMessage)
 			}
 		})
@@ -374,7 +363,7 @@ func TestExecuteScan_IgnoredTransitionalPathDoesNotMakeScanPartial(t *testing.T)
 	stubSync(svc).getAllTorrents = func(ctx context.Context, instanceID int) ([]qbt.Torrent, error) {
 		torrents, err := torrentsProvider(ctx, instanceID)
 		for i := range torrents {
-			if torrents[i].Hash == "missing" {
+			if torrents[i].Hash == hMissing {
 				torrents[i].State = qbt.TorrentStateCheckingResumeData
 			}
 		}
@@ -383,18 +372,15 @@ func TestExecuteScan_IgnoredTransitionalPathDoesNotMakeScanPartial(t *testing.T)
 	filesProvider := stubSync(svc).getTorrentFilesBatch
 	stubSync(svc).getTorrentFilesBatch = func(ctx context.Context, instanceID int, hashes []string) (map[string]qbt.TorrentFiles, error) {
 		files, err := filesProvider(ctx, instanceID, hashes)
-		delete(files, "missing")
+		delete(files, hMissing)
 		return files, err
 	}
 	run := runScanForTest(t, svc, store)
-	require.Equal(t, "completed", run.Status)
+	require.Equal(t, "completed", string(run.Status))
 	require.False(t, run.Partial)
 	require.Empty(t, run.ErrorMessage)
 }
 
-// A category destination qBittorrent has not created yet is absent by design,
-// so it must not raise a partial-scan warning. A save path a torrent points at
-// is a different story and still gets reported.
 func TestExecuteScan_AbsentCategoryPathStaysQuiet(t *testing.T) {
 	t.Parallel()
 
@@ -414,21 +400,17 @@ func TestExecuteScan_AbsentCategoryPathStaysQuiet(t *testing.T) {
 
 	run := runScanForTest(t, svc, store)
 
-	assert.Equal(t, "completed", run.Status)
+	assert.Equal(t, "completed", string(run.Status))
 	assert.Contains(t, run.ScanPaths, filepath.Clean(unusedCategory))
 	assert.NotContains(t, run.ErrorMessage, unusedCategory)
 	assert.Contains(t, run.ErrorMessage, missingRoot)
 }
 
-// A category destination a torrent actually saves into is not expected to be
-// absent: it went missing after the fact, which is the unmounted-volume case
-// discussion #2483 is about, so the warning must survive.
 func TestExecuteScan_AbsentCategoryPathWithTorrentStillWarns(t *testing.T) {
 	t.Parallel()
 
 	svc, store, _, missingRoot := newScanTestService(t)
 
-	// The same path the "missing" torrent saves into.
 	stubSync(svc).folders(qbittorrent.InstanceFolders{DefaultSavePath: filepath.Dir(missingRoot), CategorySaveFolders: []string{missingRoot}})
 
 	defaults := DefaultSettings()
@@ -442,6 +424,6 @@ func TestExecuteScan_AbsentCategoryPathWithTorrentStillWarns(t *testing.T) {
 
 	run := runScanForTest(t, svc, store)
 
-	assert.Equal(t, "completed", run.Status)
+	assert.Equal(t, "completed", string(run.Status))
 	assert.Contains(t, run.ErrorMessage, missingRoot)
 }

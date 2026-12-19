@@ -5,111 +5,149 @@ package automations
 
 import (
 	"context"
-	"fmt"
-	"regexp"
-	"strconv"
-	"strings"
+	"slices"
 
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/autobrr/rls"
 	"github.com/rs/zerolog/log"
 
+	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/pkg/infohash"
 	"github.com/autobrr/qui/pkg/releases"
-	"github.com/autobrr/qui/pkg/stringutils"
 )
 
-// explicitSeasonTag matches the original capture of a series tag that names a
-// season zero, such as S00 or S00E02. An absolute-numbered anime episode ("01")
-// also parses with season 0 but names no season, so it has no pack.
-var explicitSeasonTag = regexp.MustCompile(`(?i)^s\d`)
+type seasonStatuses map[infohash.Hash]string
 
-// hasSingleSeason reports whether the release names exactly one season. A name
-// with more than one, such as S01-S03, is neither a pack nor an episode.
-func hasSingleSeason(r *rls.Release) bool {
-	count := 0
-	for _, tag := range r.Tags() {
-		if !tag.Is(rls.TagTypeSeries) {
-			continue
-		}
-		season, _ := tag.Series()
-		if season == 0 && !explicitSeasonTag.MatchString(fmt.Sprintf("%o", tag)) {
-			continue
-		}
-		count++
+func (statuses seasonStatuses) lookup(hash string) (string, bool) {
+	h, err := infohash.Parse(hash)
+	if err != nil {
+		return "", false
 	}
-	return count == 1
+	status, known := statuses[h]
+	return status, known
 }
 
-// seasonPackKey identifies the season of one release in pack form. The field
-// list is deliberate: Subtitle stays out because an episode title lands there,
-// and REPACK, PROPER, and RERIP stay in through Other, so a repacked episode is
-// not covered by a plain pack. The key has to be safe under a delete action.
-func seasonPackKey(r *rls.Release) string {
-	return strings.Join([]string{
-		stringutils.NormalizeForMatching(r.Title),
-		strconv.Itoa(r.Series),
-		joinUpperSortedUnique(r.Cut),
-		joinUpperSortedUnique(r.Other),
-		joinUpperSortedUnique(r.Language),
-		strings.ToUpper(strings.TrimSpace(r.Resolution)),
-		releases.NormalizeSource(r.Source),
-		releases.JoinNormalizedCodecSlice(r.Codec),
-		joinUpperSortedUnique(r.Audio),
-		strings.ToUpper(strings.TrimSpace(r.Channels)),
-		joinUpperSortedUnique(r.HDR),
-		strings.ToUpper(strings.TrimSpace(r.Group)),
-	}, "|")
+func (statuses seasonStatuses) unknown(hash string) bool {
+	_, known := statuses.lookup(hash)
+	return !known
 }
 
-func isSeasonPack(r *rls.Release) bool {
-	return r.Episode == 0 && !releases.IsEpisodeRange(r)
+type packCoverage struct {
+	whole   bool
+	unknown bool
+	partial []releases.SeasonRead
 }
 
-// addSeasonPack records the season a pack release covers. Episodes, episode
-// ranges, and names without a single season are ignored.
-func addSeasonPack(packs map[string]struct{}, r *rls.Release) {
-	if !isSeasonPack(r) || !hasSingleSeason(r) {
+type seasonPackSet map[string]packCoverage
+
+func (packs seasonPackSet) status(r *rls.Release) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	if !r.HasSeason() || len(r.Seasons()) != 1 {
+		return "", true
+	}
+	if !r.HasEpisode() {
+		return SeasonPackStatusPack, true
+	}
+	coverage := packs[releases.SeasonPackKey(r)]
+	if coverage.whole || slices.ContainsFunc(coverage.partial, func(pack releases.SeasonRead) bool { return pack.Covers(r) }) {
+		return SeasonPackStatusPacked, true
+	}
+	if coverage.unknown {
+		return "", false
+	}
+	return SeasonPackStatusUnpacked, true
+}
+
+func (packs seasonPackSet) statuses(local map[infohash.Hash]*rls.Release) seasonStatuses {
+	statuses := make(seasonStatuses, len(local))
+	for hash, r := range local {
+		if status, known := packs.status(r); known {
+			statuses[hash] = status
+		}
+	}
+	return statuses
+}
+
+func (packs seasonPackSet) add(r *rls.Release, read releases.SeasonRead) {
+	if read.Release != nil && (!read.Release.HasSeason() || read.Release.HasEpisode() || len(read.Release.Seasons()) != 1) {
 		return
 	}
-	packs[seasonPackKey(r)] = struct{}{}
+	key := releases.SeasonPackKey(r)
+	coverage := packs[key]
+	switch {
+	case read.Release == nil || read.Absolute:
+		coverage.unknown = true
+	case read.ConfirmedPack():
+		coverage.partial = append(coverage.partial, read)
+	default:
+		coverage.whole = true
+	}
+	packs[key] = coverage
 }
 
-// seasonPackStatus reports pack, packed, unpacked, or "" for a release without
-// a season. An episode range counts as an episode.
-func seasonPackStatus(r *rls.Release, packs map[string]struct{}) string {
-	if !hasSingleSeason(r) {
-		return ""
+func (s *Service) readSeasonPacks(ctx context.Context, instanceID int, torrents []*qbt.Torrent, packs seasonPackSet, local map[infohash.Hash]*rls.Release) {
+	var pending []*rls.Release
+	var hashes []string
+	for _, t := range torrents {
+		r := s.releaseParser.Parse(t.Name)
+		if releases.SeasonNeedsFiles(r) {
+			pending = append(pending, r)
+			hashes = append(hashes, t.Hash)
+			continue
+		}
+		packs.add(r, releases.SeasonRead{Release: r})
+		if local != nil {
+			h, _ := infohash.Parse(t.Hash)
+			local[h] = r
+		}
 	}
-	if isSeasonPack(r) {
-		return SeasonPackStatusPack
+	if len(pending) == 0 {
+		return
 	}
-	if _, ok := packs[seasonPackKey(r)]; ok {
-		return SeasonPackStatusPacked
+	var stale []string
+	files, err := s.filesReader.GetTorrentFilesBatch(ctx, instanceID, hashes, qbittorrent.FileListRead{
+		Freshness: qbittorrent.FilesUntilChangedOrStale(),
+		OnStale:   func(_ int, hash string) { stale = append(stale, hash) },
+	})
+	if err != nil {
+		log.Debug().Err(err).Int("instanceID", instanceID).Msg("automations: some season pack file lists are unavailable")
 	}
-	return SeasonPackStatusUnpacked
+	for _, hash := range stale {
+		delete(files, hash)
+	}
+	for i, r := range pending {
+		read := s.releaseParser.ResolveSeason(r, qbittorrent.FileNames(files[hashes[i]]))
+		packs.add(r, read)
+		if local != nil {
+			h, _ := infohash.Parse(hashes[i])
+			local[h] = read.Release
+		}
+	}
 }
 
-// buildSeasonPackSet indexes the season packs among torrents.
-func buildSeasonPackSet(parser *releases.Parser, torrents []*qbt.Torrent) map[string]struct{} {
-	packs := make(map[string]struct{})
-	for i := range torrents {
-		addSeasonPack(packs, parser.Parse(torrents[i].Name))
+func (s *Service) buildSeasonPackStatuses(ctx context.Context, instanceID int, torrents []*qbt.Torrent, needs RuleNeeds, claimed ...*qbt.Torrent) (same, anyInstance seasonStatuses) {
+	packs := make(seasonPackSet)
+	local := make(map[infohash.Hash]*rls.Release, len(torrents))
+	s.readSeasonPacks(ctx, instanceID, torrents, packs, local)
+	if needs.SeasonPack {
+		same = packs.statuses(local)
 	}
-	return packs
-}
-
-// buildAnyInstanceSeasonPackSet indexes the season packs cached for every active
-// instance. Zero qBittorrent requests. An unreadable instance is skipped, as in
-// the hardlink cross-scope and cross-match builders.
-func (s *Service) buildAnyInstanceSeasonPackSet(ctx context.Context) map[string]struct{} {
+	if !needs.SeasonPackAnyInstance {
+		return same, nil
+	}
 	instances, err := s.instanceStore.List(ctx)
 	if err != nil {
 		log.Warn().Err(err).Msg("automations: failed to list instances for season pack status")
-		return nil
+		return same, nil
 	}
-	packs := make(map[string]struct{})
 	for _, inst := range instances {
 		if !inst.IsActive {
+			continue
+		}
+		if inst.ID == instanceID {
+			s.readSeasonPacks(ctx, instanceID, claimed, packs, nil)
 			continue
 		}
 		views, err := s.filesReader.GetCachedInstanceTorrents(ctx, inst.ID)
@@ -117,9 +155,11 @@ func (s *Service) buildAnyInstanceSeasonPackSet(ctx context.Context) map[string]
 			log.Debug().Err(err).Int("instanceID", inst.ID).Msg("automations: failed to read cached torrents for season pack status, skipping instance")
 			continue
 		}
+		others := make([]*qbt.Torrent, len(views))
 		for i := range views {
-			addSeasonPack(packs, s.releaseParser.Parse(views[i].Name))
+			others[i] = views[i].Torrent
 		}
+		s.readSeasonPacks(ctx, inst.ID, others, packs, nil)
 	}
-	return packs
+	return same, packs.statuses(local)
 }

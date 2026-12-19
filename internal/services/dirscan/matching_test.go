@@ -29,8 +29,6 @@ func buildTorrentBytes(t *testing.T, info *metainfo.Info) []byte {
 	return buf.Bytes()
 }
 
-// Discussion #2262: announce-list encoded as a bencode string must not fail
-// the parse. Pins the leniency contract across go-torrent bumps.
 func TestParseTorrentBytes_MalformedAnnounceList(t *testing.T) {
 	info := "d6:lengthi1e4:name8:Test.Rel12:piece lengthi16384e6:pieces20:" + strings.Repeat("a", 20) + "e"
 	data := []byte("d13:announce-list0:4:info" + info + "e")
@@ -58,7 +56,6 @@ func TestParseTorrentBytes_MultiFilePrefixesRootFolder(t *testing.T) {
 	require.Equal(t, "Example.Show.S01.1080p.WEB-DL.DDP5.1.x264-GROUP/Example.Show.S01E02.mkv", parsed.Files[1].Path)
 }
 
-// regression: #4220
 func TestParseTorrentBytes_MultiFilePreservesMatchingChildFolder(t *testing.T) {
 	torrentBytes := buildTorrentBytes(t, &metainfo.Info{
 		Name:        "Example.Show.S02.1080p.WEB-DL.x264-GROUP",
@@ -75,8 +72,6 @@ func TestParseTorrentBytes_MultiFilePreservesMatchingChildFolder(t *testing.T) {
 }
 
 func TestParseTorrentBytes_SanitizesInvalidUTF8(t *testing.T) {
-	// "á" encoded as Latin-1 (0xe1) rather than UTF-8 is malformed. Torrent fields must
-	// be UTF-8 per spec, so the bad byte is replaced with U+FFFD rather than passed downstream.
 	torrentBytes := buildTorrentBytes(t, &metainfo.Info{
 		Name:        "Movie.\xe1.2024.1080p-GROUP",
 		PieceLength: 262144,
@@ -92,7 +87,6 @@ func TestParseTorrentBytes_SanitizesInvalidUTF8(t *testing.T) {
 	require.Equal(t, "Movie.\uFFFD.2024.1080p-GROUP/Movie.\uFFFD.2024.1080p-GROUP.mkv", parsed.Files[0].Path)
 }
 
-// regression: #4220
 func TestParseTorrentBytes_InvalidUTF8PreservesMatchingChildFolder(t *testing.T) {
 	torrentBytes := buildTorrentBytes(t, &metainfo.Info{
 		Name:        "Movie.\xe1.2024.1080p-GROUP",
@@ -108,7 +102,6 @@ func TestParseTorrentBytes_InvalidUTF8PreservesMatchingChildFolder(t *testing.T)
 	require.Equal(t, "Movie.\uFFFD.2024.1080p-GROUP/Movie.\uFFFD.2024.1080p-GROUP/file.mkv", parsed.Files[0].Path)
 }
 
-// regression: #4211
 func TestParseTorrentBytes_DirectionalControls(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -175,10 +168,6 @@ func TestParseTorrentBytes_MultiFileNormalizesEmptyPathComponents(t *testing.T) 
 }
 
 func TestParseTorrentBytes_MultiFileKeepsDuplicatePadFiles(t *testing.T) {
-	// libtorrent 2.0 names canonical pad files after their size, so equally sized payload
-	// files produce two identical ".pad/<size>" entries. libtorrent allows that collision
-	// (torrent_info.cpp: "pad files are allowed to collide with each-other, as long as they
-	// have the same size"), so parsing must not reject the torrent either.
 	torrentBytes := buildTorrentBytes(t, &metainfo.Info{
 		Name:        "Pack",
 		PieceLength: 262144,
@@ -265,4 +254,50 @@ func TestMatcher_Flexible_RequiresExactFileSize(t *testing.T) {
 	require.Empty(t, res.MatchedFiles)
 	require.Len(t, res.UnmatchedSearcheeFiles, 1)
 	require.Len(t, res.UnmatchedTorrentFiles, 1)
+}
+
+func TestMatcher_Flexible_SameSizeTieBreakByNameAndOrder(t *testing.T) {
+	matcher := NewMatcher(MatchModeFlexible, 0)
+
+	searchee := &Searchee{
+		Name: "Pack",
+		Files: []*ScannedFile{
+			{RelPath: "ep.02.mkv", Size: 1000},
+			{RelPath: "unrelated.mkv", Size: 1000},
+			{RelPath: "ep.03.mkv", Size: 1000},
+		},
+	}
+	torrentFiles := []TorrentFile{
+		{Path: "Pack/ep.01.mkv", Size: 1000},
+		{Path: "Pack/ep.02.mkv", Size: 1000},
+		{Path: "Pack/ep.03.mkv", Size: 1000},
+	}
+
+	res := matcher.Match(searchee, torrentFiles)
+	require.True(t, res.IsPerfectMatch)
+	require.Len(t, res.MatchedFiles, 3)
+	require.Equal(t, "Pack/ep.02.mkv", res.MatchedFiles[0].TorrentFile.Path)
+	require.Equal(t, "Pack/ep.01.mkv", res.MatchedFiles[1].TorrentFile.Path)
+	require.Equal(t, "Pack/ep.03.mkv", res.MatchedFiles[2].TorrentFile.Path)
+}
+
+func TestMatcher_Strict_DuplicatePathsSameNameAndSize(t *testing.T) {
+	matcher := NewMatcher(MatchModeStrict, 0)
+
+	searchee := &Searchee{
+		Name: "Pack",
+		Files: []*ScannedFile{
+			{RelPath: "a/162144", Size: 162144},
+			{RelPath: "b/162144", Size: 162144},
+		},
+	}
+	torrentFiles := []TorrentFile{
+		{Path: "Pack/.pad/162144", Size: 162144},
+		{Path: "Pack/.pad/162144", Size: 162144},
+	}
+
+	res := matcher.Match(searchee, torrentFiles)
+	require.True(t, res.IsPerfectMatch)
+	require.Len(t, res.MatchedFiles, 2)
+	require.Empty(t, res.UnmatchedTorrentFiles)
 }

@@ -25,11 +25,6 @@ function query(state: Partial<Query> = {}): Query {
   return { isLoading: false, isLoadingError: false, error: null, refetch: vi.fn(), ...state }
 }
 
-vi.stubGlobal("ResizeObserver", class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-})
 
 describe("Section", () => {
   it("holds the content and Save back while a query loads for the first time", () => {
@@ -43,6 +38,23 @@ describe("Section", () => {
     expect(screen.queryByText("the fields")).toBeNull()
     const save = screen.getByRole("button", { name: "Save settings" }) as HTMLButtonElement
     expect(save.disabled).toBe(true)
+  })
+
+  it("shows a placeholder of its own while a query loads, and the content after the load", () => {
+    const section = (loading: boolean) => (
+      <Section title="Shares" queries={[query({ isLoading: loading })]} placeholder={<p>the shape of the list</p>}>
+        <p>the list</p>
+      </Section>
+    )
+    const { rerender } = render(section(true))
+
+    expect(screen.getByText("the shape of the list")).toBeTruthy()
+    expect(screen.queryByText("the list")).toBeNull()
+
+    rerender(section(false))
+
+    expect(screen.queryByText("the shape of the list")).toBeNull()
+    expect(screen.getByText("the list")).toBeTruthy()
   })
 
   it("shows the error of a failed first load and loads again on Try again", () => {
@@ -60,7 +72,6 @@ describe("Section", () => {
     expect(failed.refetch).toHaveBeenCalledOnce()
   })
 
-  // regression: #4233
   it("saves on its submit button and not on a copy button in its facts", () => {
     const onSubmit = vi.fn()
     render(
@@ -75,5 +86,54 @@ describe("Section", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Save settings" }))
     expect(onSubmit).toHaveBeenCalledOnce()
+  })
+
+  it("names the step on its Save button while the save runs, when the caller gives a pending label", () => {
+    render(
+      <Section title="Arr" submit={{ label: "Save", pendingLabel: "Testing the connection…", onSubmit: vi.fn(), pending: true }}>
+        <p>the fields</p>
+      </Section>
+    )
+
+    const save = screen.getByRole("button", { name: "Testing the connection…" })
+    expect(save.hasAttribute("disabled")).toBe(true)
+    expect(save.getAttribute("aria-busy")).toBe("true")
+  })
+
+  it("holds Save back while nothing changed, and marks unsaved changes beside it", () => {
+    const onSubmit = vi.fn()
+    const { rerender } = render(
+      <Section title="Log settings" submit={{ label: "Save settings", onSubmit, dirty: false }}>
+        <p>the fields</p>
+      </Section>
+    )
+
+    const save = () => screen.getByRole("button", { name: "Save settings" }) as HTMLButtonElement
+    expect(save().disabled).toBe(true)
+    expect(screen.queryByText("Unsaved changes")).toBeNull()
+
+    rerender(
+      <Section title="Log settings" submit={{ label: "Save settings", onSubmit, dirty: true }}>
+        <p>the fields</p>
+      </Section>
+    )
+    expect(save().disabled).toBe(false)
+    expect(screen.getByRole("status").textContent).toBe("Unsaved changes")
+    fireEvent.click(save())
+    expect(onSubmit).toHaveBeenCalledOnce()
+  })
+
+  it("keeps the content when a refresh fails, says that it may be out of date, and loads again on Try again", () => {
+    const stale = query({ isRefetchError: true, error: new Error("timeout") })
+    render(
+      <Section title="Log settings" queries={[stale]}>
+        <p>the fields</p>
+      </Section>
+    )
+
+    expect(screen.getByText("the fields")).not.toBeNull()
+    expect(screen.getByRole("status").textContent).toContain("Could not refresh.")
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+    expect(stale.refetch).toHaveBeenCalledOnce()
   })
 })

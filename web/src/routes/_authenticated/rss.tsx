@@ -3,54 +3,39 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { RSSPage } from "@/pages/RSSPage"
+import { RssPending } from "@/components/layout/PendingPages"
+import { lazyPage } from "@/lib/lazy-route"
+import { warmWhenSignedIn } from "@/lib/query-client"
+import { pickEnum, pickString } from "@/lib/search-params"
 import { createFileRoute } from "@tanstack/react-router"
-import { z } from "zod"
 
-const rssSearchSchema = z.object({
-  tab: z.enum(["feeds", "rules"]).optional().catch(undefined),
-  feedPath: z.string().optional().catch(undefined),
-  ruleName: z.string().optional().catch(undefined),
-})
+const RSS_TABS = ["feeds", "rules"] as const
+
+interface RssSearch {
+  tab?: (typeof RSS_TABS)[number]
+  feedPath?: string
+  ruleName?: string
+}
+
+function validateRssSearch(search: Record<string, unknown>): RssSearch {
+  const out: RssSearch = {}
+  const tab = pickEnum(search.tab, RSS_TABS)
+  const feedPath = pickString(search.feedPath)
+  const ruleName = pickString(search.ruleName)
+  if (tab !== undefined) out.tab = tab
+  if (feedPath !== undefined) out.feedPath = feedPath
+  if (ruleName !== undefined) out.ruleName = ruleName
+  return out
+}
 
 export const Route = createFileRoute("/_authenticated/rss")({
-  validateSearch: rssSearchSchema,
-  component: RSSRoute,
+  staticData: {
+    title: { titleKey: "nav.rss", titleNs: "common" },
+  },
+  validateSearch: validateRssSearch,
+  loader: ({ context }) => warmWhenSignedIn(context.queryClient, (client) => {
+    void import("@/components/layout/page-warm").then(m => m.warmRss(client))
+  }),
+  component: lazyPage(() => import("@/pages/RSSPage"), "RSSRoute", ["rss", "torrents"]),
+  pendingComponent: RssPending,
 })
-
-function RSSRoute() {
-  const search = Route.useSearch()
-  const navigate = Route.useNavigate()
-
-  const handleTabChange = (tab: "feeds" | "rules") => {
-    navigate({
-      search: (prev) => ({ ...prev, tab }),
-      replace: true,
-    })
-  }
-
-  const handleFeedSelect = (feedPath: string | undefined) => {
-    navigate({
-      search: (prev) => ({ ...prev, feedPath }),
-      replace: true,
-    })
-  }
-
-  const handleRuleSelect = (ruleName: string | undefined) => {
-    navigate({
-      search: (prev) => ({ ...prev, ruleName }),
-      replace: true,
-    })
-  }
-
-  return (
-    <RSSPage
-      activeTab={search.tab ?? "feeds"}
-      selectedFeedPath={search.feedPath}
-      selectedRuleName={search.ruleName}
-      onTabChange={handleTabChange}
-      onFeedSelect={handleFeedSelect}
-      onRuleSelect={handleRuleSelect}
-    />
-  )
-}

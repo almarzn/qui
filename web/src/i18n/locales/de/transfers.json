@@ -1,15 +1,15 @@
 {
   "page": {
-    "title": "Transfers",
-    "description": "Verfolge, was qui zwischen Instanzen verschiebt und was du mit anderen teilst."
+    "title": "Transfers"
   },
   "tabs": {
     "transfers": "Transfers",
-    "shares": "Freigaben"
+    "shares": "Freigaben",
+    "running_one": "{{count}} läuft",
+    "running_other": "{{count}} laufen"
   },
   "chips": {
     "label": "Anzeigen",
-    "all": "Alle",
     "active": "Aktiv",
     "waiting": "Wartend",
     "finished": "Beendet",
@@ -33,11 +33,12 @@
     "byDeletedRule": "Durch eine gelöschte Regel",
     "retryAt": "Neuer Versuch {{time}}",
     "timeLeft": "Noch {{time}}",
-    "unknownInstance": "Instanz {{id}}"
+    "unknownInstance": "Instanz {{id}}",
+    "bytes": "{{done}} von {{total}}"
   },
   "ways": {
     "sftp": "Kopie über SFTP",
-    "local": "Kopie auf dem Datenträger von qui",
+    "local": "Link oder Kopie auf dem Datenträger von qui",
     "none": "Keine Kopie",
     "bittorrent": "BitTorrent",
     "fallback": "Unbekannte Methode"
@@ -50,7 +51,8 @@
     "done": "Fertig",
     "failed": "Fehlgeschlagen",
     "cancelled": "Abgebrochen",
-    "fallback": "Unbekannter Status"
+    "fallback": "Unbekannter Status",
+    "cancelling": "Wird abgebrochen…"
   },
   "hints": {
     "tcpAndUtp": "{{instance}} nutzt die qBittorrent-Standardeinstellung „TCP und μTP“. In den Tests von qui war „nur TCP“ etwa dreimal schneller. Ändere das in den BitTorrent-Einstellungen von {{instance}}."
@@ -62,7 +64,6 @@
     "remove": "Entfernen",
     "retried": "Der Transfer läuft erneut.",
     "cancelled": "qui bricht den Transfer ab und macht seine Schritte rückgängig.",
-    "removed": "Die Zeile ist entfernt.",
     "failed": "Fehlgeschlagen: {{message}}"
   },
   "cancelDialog": {
@@ -73,11 +74,18 @@
   },
   "list": {
     "description": "Torrents, die qui auf eine andere Instanz verschiebt, und die Läufe der Regeln „In Instanz exportieren“.",
-    "empty": "Hier gibt es noch keinen Transfer.",
     "pages": "Seiten der Liste",
     "range": "{{from}}–{{to}} von {{total}}",
     "previous": "Zurück",
-    "next": "Weiter"
+    "next": "Weiter",
+    "nothing": {
+      "all": "Noch kein Transfer",
+      "active": "Nichts wird übertragen",
+      "waiting": "Nichts wartet",
+      "finished": "Noch nichts beendet",
+      "failed": "Nichts ist fehlgeschlagen"
+    },
+    "nothingHint": "Starte einen mit „An Instanz übertragen…“ im Menü eines Torrents oder mit einer Regel „In Instanz exportieren“."
   },
   "bulk": {
     "label": "Ausgewählte Zeilen",
@@ -161,40 +169,54 @@
   "form": {
     "target": "Ziel-Instanz",
     "targetPlaceholder": "Instanz auswählen",
+    "noTarget": "Keine Instanz",
     "noTargets": "Füge eine weitere Instanz hinzu, um Torrents dorthin zu übertragen.",
     "savePath": "Speicherpfad",
     "savePathHelp": "Der Ordner auf dem Ziel. qui behält die Ordner des Torrents und seiner Cross-Seeds darunter bei. Leer nutzt den Speicherpfad der Kategorie auf dem Ziel, ohne Kategorie den Standard-Speicherpfad des Ziels. Bei leerem Speicherpfad erhält der Torrent außerdem die Automatische Torrent-Verwaltung, wenn sie auf dem Ziel der Standardmodus ist.",
     "savePathPlaceholder": "Standard-Speicherpfad des Ziels",
     "savePathPlaceholderCategory": "Speicherpfad der Kategorie",
+    "savePathFromSource": "Speicherpfad der Quelle behalten",
+    "savePathFromSourceHelp": "Jeder Torrent behält seinen Ordner. Wenn beide Instanzen diesen Ordner unter demselben Pfad sehen, wird nichts kopiert. Ein Cross-Seed, der auf die Cross-Seed-Instanz des Ziels geht, bekommt den Ordner aus deinen Cross-Seed-Einstellungen.",
     "category": "Kategorie",
     "noCategory": "Keine Kategorie",
+    "sameAsSource": "Wie auf der Quelle",
     "tags": "Tags",
     "tagsPlaceholder": "tag1, tag2",
+    "extraTags": "Zusätzliche Tags",
+    "tagsFromSource": "Tags der Quelle behalten",
     "after": "Nach dem Transfer",
     "afterHelp": "Was qui mit dem Torrent auf der Quelle macht, sobald das Ziel ihn seedet.",
     "afterOptions": {
       "removeWithFiles": "Torrent und seine Dateien von der Quelle entfernen",
       "keepFiles": "Torrent von der Quelle entfernen und seine Dateien behalten",
-      "keepSeeding": "Auf der Quelle weiter seeden"
+      "keepSeeding": "Auf der Quelle weiter seeden",
+      "keepStopped": "Torrent auf der Quelle stoppen und behalten"
     },
     "leaveStopped": "Torrent auf dem Ziel gestoppt lassen",
+    "moveCrossSeeds": "Auch seine Cross-Seeds übertragen",
+    "moveCrossSeedsHelp": "Wenn aus, bleiben seine Cross-Seeds mit ihren Dateien auf der Quelle, außer du überträgst sie mit.",
     "way": "Methode",
     "wayHelp": "Auto kopiert über qui, wenn qui die Dateien einer Seite auf dem eigenen Datenträger erreicht, und übergibt die Dateien sonst per Transfer-Torrent zwischen den beiden qBittorrents.",
     "wayOptions": {
       "auto": "Auto",
       "copy": "Über qui kopieren",
       "bittorrent": "Transfer-Torrent"
-    }
+    },
+    "moreOptions": "Weitere Optionen",
+    "moreOptionsHint": "Speicherpfad, Kategorie, Tags, Cross-Seeds, Methode, gestoppt auf dem Ziel",
+    "changedCount_one": "{{count}} geändert",
+    "changedCount_other": "{{count}} geändert"
   },
   "dialog": {
     "title": "Auf eine andere Instanz übertragen",
-    "verified": "qui prüft jedes Piece auf dem Ziel, bevor es die Quelle ändert.",
+    "verified": "qui ändert den Torrent und seine Dateien auf der Quelle erst, wenn das Ziel jedes Piece hat.",
     "warningsMore": "Warnungen vollständig anzeigen",
     "warningsLess": "Eine Zeile je Warnung anzeigen",
     "start": "Transfer starten",
     "starting": "Wird gestartet…",
     "started": "Der Transfer von {{name}} wartet, bis er an der Reihe ist.",
-    "cancel": "Schließen"
+    "cancel": "Schließen",
+    "showTransfers": "Transfers anzeigen"
   },
   "summary": {
     "title": "Zusammenfassung",
@@ -207,13 +229,71 @@
     "free": "Frei auf dem Ziel",
     "unknown": "Unbekannt",
     "freeUnknown": "Freier Speicher unbekannt: Vor qBittorrent 5.3 meldet qBittorrent ihn nur für seinen Standard-Speicherpfad.",
+    "newCategories_one": "Neue Kategorie auf {{instance}}: {{categories}}",
+    "newCategories_other": "Neue Kategorien auf {{instance}}: {{categories}}",
+    "pathOnBoth": "Auf der Quelle und dem Ziel:",
+    "pathOnSource": "Auf der Quelle:",
+    "pathOnTarget": "Auf dem Ziel:",
     "notEnoughSpace": "Das Ziel hat weniger freien Speicher, als der Transfer braucht.",
     "noFileAccess": "qui sieht die Dateien auf {{instance}} nicht, daher kann eine Datei mit anderem Inhalt am selben Pfad ersetzt werden.",
-    "crossSeedsStay_one": "{{count}} Cross-Seed bleibt auf {{source}}. Er liest diese Dateien über Hardlinks, und qui kann auf {{target}} ohne Dateizugriff keine Hardlinks anlegen. Um ihn mit zu übertragen, gib qui Dateizugriff auf {{target}}, auf dem eigenen Datenträger von qui oder über SSH, oder führe Cross-Seed auf {{target}} erneut aus.",
-    "crossSeedsStay_other": "{{count}} Cross-Seeds bleiben auf {{source}}. Sie lesen diese Dateien über Hardlinks, und qui kann auf {{target}} ohne Dateizugriff keine Hardlinks anlegen. Um sie mit zu übertragen, gib qui Dateizugriff auf {{target}}, auf dem eigenen Datenträger von qui oder über SSH, oder führe Cross-Seed auf {{target}} erneut aus.",
-    "crossSeedsStayForced_one": "{{count}} Cross-Seed bleibt auf {{source}}. Er liest diese Dateien über Hardlinks, und ein Transfer-Torrent kann keine Hardlinks anlegen. Um ihn mit zu übertragen, wähle die Methode „Auto“ oder „Über qui kopieren“.",
-    "crossSeedsStayForced_other": "{{count}} Cross-Seeds bleiben auf {{source}}. Sie lesen diese Dateien über Hardlinks, und ein Transfer-Torrent kann keine Hardlinks anlegen. Um sie mit zu übertragen, wähle die Methode „Auto“ oder „Über qui kopieren“.",
+    "crossSeedsStay_one": "{{count}} Cross-Seed bleibt auf {{source}}. Er behält seine eigenen Dateien über Hardlinks, und qui kann auf {{target}} ohne Dateizugriff keine Hardlinks anlegen. Um ihn mit zu übertragen, gib qui Dateizugriff auf {{target}}, auf dem eigenen Datenträger von qui oder über SSH, oder führe Cross-Seed auf {{target}} erneut aus.",
+    "crossSeedsStay_other": "{{count}} Cross-Seeds bleiben auf {{source}}. Sie behalten ihre eigenen Dateien über Hardlinks, und qui kann auf {{target}} ohne Dateizugriff keine Hardlinks anlegen. Um sie mit zu übertragen, gib qui Dateizugriff auf {{target}}, auf dem eigenen Datenträger von qui oder über SSH, oder führe Cross-Seed auf {{target}} erneut aus.",
+    "crossSeedsStayForced_one": "{{count}} Cross-Seed bleibt auf {{source}}. Er behält seine eigenen Dateien über Hardlinks, und ein Transfer-Torrent kann keine Hardlinks anlegen. Um ihn mit zu übertragen, wähle die Methode „Auto“ oder „Über qui kopieren“.",
+    "crossSeedsStayForced_other": "{{count}} Cross-Seeds bleiben auf {{source}}. Sie behalten ihre eigenen Dateien über Hardlinks, und ein Transfer-Torrent kann keine Hardlinks anlegen. Um sie mit zu übertragen, wähle die Methode „Auto“ oder „Über qui kopieren“.",
+    "crossSeedsLeft_one": "{{count}} Cross-Seed bleibt auf {{source}}, weil „Auch seine Cross-Seeds übertragen“ aus ist.",
+    "crossSeedsLeft_other": "{{count}} Cross-Seeds bleiben auf {{source}}, weil „Auch seine Cross-Seeds übertragen“ aus ist.",
+    "crossSeedsLeftLinked_one": "{{count}} Cross-Seed bleibt auf {{source}}, weil „Auch seine Cross-Seeds übertragen“ aus ist. Er behält seine eigenen Dateien über Hardlinks.",
+    "crossSeedsLeftLinked_other": "{{count}} Cross-Seeds bleiben auf {{source}}, weil „Auch seine Cross-Seeds übertragen“ aus ist. Sie behalten ihre eigenen Dateien über Hardlinks.",
+    "crossSeedsLeftAtPath_one": "{{count}} Cross-Seed bleibt auf {{source}}, weil „Auch seine Cross-Seeds übertragen“ aus ist. Er teilt Dateien am selben Pfad, daher bleiben sie auf {{source}}, und qui entfernt sie auch nicht, wenn er geht. Ein Cross-Seed über Hardlinks oder Reflinks vermeidet das.",
+    "crossSeedsLeftAtPath_other": "{{count}} Cross-Seeds bleiben auf {{source}}, weil „Auch seine Cross-Seeds übertragen“ aus ist. Sie teilen Dateien am selben Pfad, daher bleiben die Dateien auf {{source}}, und qui entfernt sie auch nicht, wenn die Cross-Seeds gehen. Cross-Seeds über Hardlinks oder Reflinks vermeiden das.",
+    "linkedFiles_one": "{{count}} Datei liegt schon aus einem früheren Transfer auf {{target}}. qui verlinkt sie dort oder kopiert sie, wenn der Link fehlschlägt.",
+    "linkedFiles_other": "{{count}} Dateien liegen schon aus einem früheren Transfer auf {{target}}. qui verlinkt sie dort oder kopiert eine Datei, deren Link fehlschlägt.",
     "crossSeed": "Cross-Seed",
     "crossSeedInstance": "Auf {{instance}}"
+  },
+  "currentSteps": {
+    "prepare": "Beide Seiten werden vorbereitet",
+    "copyHardlink": "Hardlink wird kopiert",
+    "check": "Wird auf dem Ziel geprüft",
+    "checkFiles": "Dateien auf dem Ziel werden geprüft",
+    "checkPartials": "Unvollständige Dateien auf dem Ziel werden geprüft",
+    "place": "Dateien werden abgelegt",
+    "after": "Quelle wird bearbeitet",
+    "removePlaced": "Abgelegte Dateien werden entfernt",
+    "fallBackToSftp": "Stattdessen wird über SFTP kopiert"
+  },
+  "batch": {
+    "from": "Von {{instance}}",
+    "plan": "qui startet einen Transfer für jeden Torrent oder für jede Gruppe von Torrents mit gemeinsamen Dateien. Eine Meldung zeigt den Fortschritt.",
+    "newCategories": "{{instance}} legt jede fehlende Kategorie an.",
+    "planning": "{{planned, number}} von {{total, number}} geplant",
+    "route": "Von {{source}} nach {{target}}",
+    "stop": "Stoppen",
+    "done_one": "{{count, number}} Torrent gestartet",
+    "done_other": "{{count, number}} Torrents gestartet",
+    "transfers_one": "In {{count, number}} Transfer",
+    "transfers_other": "In {{count, number}} Transfers",
+    "skipped_one": "{{count, number}} übersprungen: {{reason}}",
+    "skipped_other": "{{count, number}} übersprungen: {{reason}}",
+    "stopped_one": "Gestoppt vor {{count, number}} Torrent",
+    "stopped_other": "Gestoppt vor {{count, number}} Torrents",
+    "lost": "qui wurde neu gestartet, während es die Transfers plante",
+    "lostHint": "Markiere die Torrents erneut, um ihre Transfers zu starten.",
+    "reasons": {
+      "held": "Ein anderer Transfer hält den Torrent.",
+      "moving": "qBittorrent verschiebt den Torrent.",
+      "incomplete": "Der Torrent ist nicht vollständig.",
+      "other": "Andere Gründe. Das qui-Log nennt jeden Torrent."
+    },
+    "uniqueSize": "Eindeutige Größe",
+    "freeAt": "Freier Speicher in {{folder}}. Manche Torrents können in anderen Ordnern landen. Wenn er an der Reihe ist, prüft jeder Transfer den freien Speicher im obersten gemeinsamen Ordner seiner Torrents, sofern qui ihn lesen kann. Ein Laufwerk, das unterhalb dieses Ordners eingehängt ist, wird nicht geprüft.",
+    "linkedTorrents_one": "Ein früherer Transfer hat die Dateien von {{count}} Torrent auf {{target}} gelegt, daher verlinkt qui die Dateien, die noch dort sind, wo es geht, und kopiert den Rest.",
+    "linkedTorrents_other": "Ein früherer Transfer hat die Dateien von {{count}} Torrents auf {{target}} gelegt, daher verlinkt qui die Dateien, die noch dort sind, wo es geht, und kopiert den Rest."
+  },
+  "settings": {
+    "title": "Transfers",
+    "description": "Ein neuer Transfer und eine neue Aktion „An Instanz übertragen“ beginnen mit diesen Werten. Ein gespeicherter Workflow behält seine eigenen Werte.",
+    "save": "Speichern",
+    "saved": "Transfer-Standardwerte gespeichert"
   }
 }

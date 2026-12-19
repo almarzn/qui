@@ -5,19 +5,21 @@
 
 import { useSyncExternalStore } from "react"
 
-import type { ProblemReportStartedFrom } from "@/types"
+import { markFeatureNoticeSeen } from "@/components/feature-notice/due-notice"
+import { updateProblemReportDraft } from "@/components/problem-reports/draft"
+import { recentBrowserErrors } from "@/lib/browser-errors"
+import type { BrowserErrorEntry, ProblemReportSubject } from "@/types"
 
-/** The view of the dialog: the report form, or Sent reports. */
-export type ProblemReportView = "compose" | "sent"
+export type ProblemReportView = "compose" | "preview" | "sent"
 
-/** The starting point and the view stay after a close, so the dialog keeps its content while it fades out. */
 export interface ProblemReportOpenState {
   open: boolean
-  startedFrom: ProblemReportStartedFrom
+  subject: ProblemReportSubject
+  recentErrors?: BrowserErrorEntry[]
   view: ProblemReportView
 }
 
-let state: ProblemReportOpenState = { open: false, startedFrom: "menu", view: "compose" }
+let state: ProblemReportOpenState = { open: false, subject: { startedFrom: "menu" }, view: "compose" }
 const listeners = new Set<() => void>()
 
 function setState(next: ProblemReportOpenState) {
@@ -25,25 +27,42 @@ function setState(next: ProblemReportOpenState) {
   for (const listener of listeners) listener()
 }
 
-/** Opens the one report dialog of the app, from any entry point. */
-export function openProblemReport(startedFrom: ProblemReportStartedFrom) {
-  setState({ open: true, startedFrom, view: "compose" })
+export function openProblemReport(subject: ProblemReportSubject = { startedFrom: "menu" }) {
+  if (subject.startedFrom === "search") updateProblemReportDraft({ logScope: "all" })
+  markFeatureNoticeSeen("problem-reports")
+  const recent = recentBrowserErrors(subject.startedFrom === "menu" ? subject.error : undefined)
+  setState({ open: true, subject, view: "compose", recentErrors: recent.length ? recent : undefined })
 }
 
-/** Switches the open dialog between the report form and Sent reports. The form keeps its text. */
+export function openSentProblemReports() {
+  setState({ open: true, subject: { startedFrom: "menu" }, view: "sent" })
+}
+
+export function clearRecentReportErrors() {
+  if (state.recentErrors) setState({ ...state, recentErrors: undefined })
+}
+
 export function showProblemReportView(view: ProblemReportView) {
   setState({ ...state, view })
 }
 
 export function closeProblemReport() {
-  setState({ ...state, open: false })
+  const subject: ProblemReportSubject = state.subject.startedFrom === "menu" ? { startedFrom: "menu" } : state.subject
+  setState({ open: false, view: state.view, subject })
 }
 
 function subscribe(listener: () => void) {
   listeners.add(listener)
-  return () => listeners.delete(listener)
+  return () => {
+    listeners.delete(listener)
+    if (state.open && listeners.size === 0) closeProblemReport()
+  }
+}
+
+export function readProblemReportOpenState(): ProblemReportOpenState {
+  return state
 }
 
 export function useProblemReportOpenState(): ProblemReportOpenState {
-  return useSyncExternalStore(subscribe, () => state)
+  return useSyncExternalStore(subscribe, readProblemReportOpenState)
 }

@@ -4,6 +4,7 @@
  */
 
 import { act, cleanup, renderHook } from "@testing-library/react"
+import { toast } from "sonner"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
@@ -24,11 +25,13 @@ import {
   setDisplayProfileIcon,
   setDisplayProfileSameColumns,
   setDisplayProfileOwnSortAndFilters,
+  subscribeClientSettingsPrefix,
   useClientSetting,
   useDisplayProfiles,
   useDisplayProfileSetting,
   useLastColumnSetupInstance,
   writeClientSetting,
+  writeClientSettingsTogether,
   writeRaw
 } from "@/lib/client-settings"
 import { DEFAULT_DISPLAY_PROFILE_ID } from "@/lib/display-profiles"
@@ -145,9 +148,6 @@ describe("push queue", () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  // REGRESSION: only visibilitychange flushed the queue, and a same-tab
-  // reload does not fire it, so a write inside the debounce window was lost
-  // and the stale server snapshot reverted it at next boot.
   it("flushes pending writes on pagehide without waiting for the debounce", () => {
     seedAndMarkReady({})
     writeRaw("qui-test-bool", "true")
@@ -159,8 +159,6 @@ describe("push queue", () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ "qui-test-bool": "true" })
   })
 
-  // REGRESSION: pending was cleared before the PUT resolved, so a server
-  // apply during the in-flight window clobbered the newer value.
   it("keeps in-flight keys guarded against a concurrent server apply", async () => {
     let resolvePut: (value: unknown) => void = () => {}
     fetchMock.mockReturnValueOnce(new Promise((resolve) => { resolvePut = resolve }))
@@ -169,7 +167,6 @@ describe("push queue", () => {
     await vi.advanceTimersByTimeAsync(1_000)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    // PUT is in flight; a stale snapshot must not overwrite the newer value.
     const changed = applyServerSettings({ "qui-test-bool": "false" })
     expect(changed).toEqual([])
     expect(localStorage.getItem("qui-test-bool")).toBe("true")
@@ -187,7 +184,6 @@ describe("push queue", () => {
     await vi.advanceTimersByTimeAsync(1_000)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    // Newer write lands mid-flight; it must survive the first PUT's cleanup.
     writeRaw("qui-test-bool", "false")
     resolvePut({ ok: true, status: 200 })
     await vi.runAllTimersAsync()
@@ -204,7 +200,6 @@ describe("push queue", () => {
     await vi.advanceTimersByTimeAsync(1_000)
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ "qui-test-bool": "true" })
 
-    // Another tab writes the shared cache while this tab's older PUT is slow.
     localStorage.setItem("qui-test-bool", "false")
     resolvePut({ ok: true, status: 200 })
     await vi.runAllTimersAsync()
@@ -223,7 +218,6 @@ describe("push queue", () => {
     writeRaw("qui-test-bool", "true")
     await vi.advanceTimersByTimeAsync(1_000)
 
-    // Tab B edits mid-flight; its edit clears the mark of the server copy.
     tabB.writeRaw("qui-test-bool", "false")
     resolvePut({ ok: true, status: 200 })
     await vi.runAllTimersAsync()
@@ -232,9 +226,6 @@ describe("push queue", () => {
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ "qui-test-bool": "false" })
   })
 
-  // REGRESSION (#3424): another tab wrote a one-write-old server snapshot to
-  // the shared localStorage, and this tab's next flush pushed it back as an
-  // edit. Each PUT then caused the next, and the value flipped forever.
   it.each([1, 3])("does not push a server copy back after two quick writes, with %i other tabs", async (otherTabCount) => {
     const otherTabs: (typeof import("@/lib/client-settings"))[] = []
     for (let i = 0; i < otherTabCount; i++) {
@@ -246,8 +237,6 @@ describe("push queue", () => {
     fetchMock.mockImplementation((_url: string, init: RequestInit) => {
       Object.assign(server, JSON.parse(String(init.body)))
       const snapshot = { ...server }
-      // The activity event and the GET reach each tab after the PUT returns,
-      // a little later in each other tab.
       setTimeout(() => applyServerSettings(snapshot), 50)
       otherTabs.forEach((tab, i) => setTimeout(() => tab.applyServerSettings(snapshot), 50 + 20 * i))
       return new Promise((resolve) => setTimeout(() => resolve({ ok: true, status: 200 }), 10))
@@ -265,7 +254,6 @@ describe("push queue", () => {
     expect(server).toEqual({ [key]: "false" })
     expect(localStorage.getItem(key)).toBe("false")
 
-    // A fresh boot of another tab seeds nothing new: the mark is never synced.
     otherTabs[0]._resetClientSettingsForTests()
     otherTabs[0].seedAndMarkReady(server)
     await vi.runAllTimersAsync()
@@ -274,9 +262,6 @@ describe("push queue", () => {
     }
   })
 
-  // REGRESSION: a flush whose timer fired during an in-flight PUT was
-  // swallowed; if that PUT then failed, the newer write stalled until the
-  // next write or tab-hide.
   it("replays a flush swallowed during a failed in-flight PUT", async () => {
     let rejectPut: (reason: unknown) => void = () => {}
     fetchMock.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectPut = reject }))
@@ -285,7 +270,6 @@ describe("push queue", () => {
     await vi.advanceTimersByTimeAsync(1_000)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    // New write mid-flight; its timer fires while the PUT is still pending.
     writeRaw("qui-test-other", "1")
     await vi.advanceTimersByTimeAsync(1_000)
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -304,10 +288,9 @@ describe("push queue", () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 500 })
     seedAndMarkReady({})
     writeRaw("qui-test-bool", "true")
-    await vi.runAllTimersAsync()
+    await vi.advanceTimersByTimeAsync(1_000)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    // The next write flushes the failed key again alongside the new one.
     writeRaw("qui-test-other", "1")
     await vi.runAllTimersAsync()
     expect(fetchMock).toHaveBeenCalledTimes(2)
@@ -316,13 +299,65 @@ describe("push queue", () => {
       "qui-test-other": "1",
     })
   })
+
+  it("retries a failed save after 2 s, 10 s, and 60 s, and after the second failure tells the user once with Try again", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    const warning = vi.spyOn(toast, "warning")
+    const dismiss = vi.spyOn(toast, "dismiss")
+    fetchMock.mockResolvedValue({ ok: false, status: 500 })
+    seedAndMarkReady({})
+    writeRaw("qui-test-bool", "true")
+
+    await vi.advanceTimersByTimeAsync(805)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(warning).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(warning).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    expect(warning).toHaveBeenCalledTimes(1)
+
+    const options = warning.mock.calls[0][1]
+    const action = options?.action
+    if (typeof action !== "object" || action === null || !("onClick" in action)) throw new Error("the warning has no Try again action")
+    fetchMock.mockResolvedValue({ ok: true, status: 200 })
+    Reflect.apply(action.onClick, undefined, [])
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+    expect(JSON.parse(fetchMock.mock.calls[4][1].body)).toEqual({ "qui-test-bool": "true" })
+    expect(dismiss).toHaveBeenCalledWith(options?.id)
+  })
+
+  it("takes the sync warning down when another browser deletes the profile that held every unsaved change", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    const warning = vi.spyOn(toast, "warning")
+    const dismiss = vi.spyOn(toast, "dismiss")
+    seedAndMarkReady({})
+    const laptop = createDisplayProfile("Laptop")
+    await vi.runAllTimersAsync()
+    fetchMock.mockResolvedValue({ ok: false, status: 500 })
+    writeClientSetting("qui-sidebar-icon-only", true)
+    await vi.advanceTimersByTimeAsync(805 + 2_000)
+    expect(warning).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      applyServerSettings({ [`qui-display-profile-deleted:${laptop}`]: "1", [`qui-display-profile-entry:${laptop}`]: "" })
+    })
+
+    expect(dismiss).toHaveBeenCalledWith(warning.mock.calls[0][1]?.id)
+  })
 })
 
-// regression: #4194
 describe("large batches", () => {
   const MAX_BODY_BYTES = 64 * 1024
 
-  // About 100 KiB of synced keys that the server does not have yet.
   function storeLargeLocalSetup(): Record<string, string> {
     const values: Record<string, string> = {}
     for (let i = 0; i < 50; i++) {
@@ -371,10 +406,9 @@ describe("large batches", () => {
     }
     const deliver = fetchMock.getMockImplementation()!
     fetchMock.mockImplementationOnce(deliver).mockResolvedValueOnce({ ok: false, status: 500 })
-    await vi.runAllTimersAsync()
+    await vi.advanceTimersByTimeAsync(1_000)
     expect(server).not.toEqual(edited)
 
-    // The page closes before another save; the next load gets the stale snapshot.
     _resetClientSettingsForTests()
     applyServerSettings({ ...server })
     seedAndMarkReady({ ...server })
@@ -413,7 +447,6 @@ describe("large batches", () => {
     expect(server).toEqual({ ...values, "qui-test-bool": "true" })
   })
 
-  // regression: #4206
   it("sends the newer value again when the page-hide PUT lands after a newer save", async () => {
     const server: Record<string, string> = {}
     const inFlight: (() => void)[] = []
@@ -444,7 +477,6 @@ describe("large batches", () => {
     expect(server["qui-test-bool"]).toBe("2")
   })
 
-  // regression: #4206
   it("keeps the newer value when the page-hide PUT lands before an older PUT and a snapshot of it", async () => {
     const server: Record<string, string> = {}
     const inFlight: (() => void)[] = []
@@ -475,7 +507,6 @@ describe("large batches", () => {
     expect(server["qui-test-bool"]).toBe("2")
   })
 
-  // regression: #4206
   it("sends the newer value again when the page-hide PUT commits after a newer PUT but answers first", async () => {
     const server: Record<string, string> = {}
     const puts: { commit: () => void; answer: () => void }[] = []
@@ -535,15 +566,109 @@ describe("large batches", () => {
   })
 })
 
+describe("writeClientSettingsTogether", () => {
+  const MOVE = { "qui-shortcut:nav.dashboard": "", "qui-shortcut:nav.statistics": "{\"added\":[\"g\"],\"removed\":[]}" }
+  const BIG = "x".repeat(2_000)
+
+  function storePendingSingles(count: number): void {
+    for (let i = 0; i < count; i++) writeRaw(`qui-column-visibility:${i}`, BIG)
+  }
+
+  function bodies(): Record<string, string>[] {
+    return fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init.body)) as Record<string, string>)
+  }
+
+  function expectKeysTogether(keys: readonly string[]): void {
+    const holding = bodies().filter((body) => keys.some((key) => key in body))
+    expect(holding.length).toBeGreaterThan(0)
+    for (const body of holding) expect(keys.filter((key) => key in body)).toEqual(keys)
+  }
+
+  it("tells a reader once for several keys, and once for one key as writeClientSetting does", () => {
+    const reader = vi.fn()
+    subscribeClientSettingsPrefix("qui-shortcut:", reader)
+
+    writeClientSettingsTogether(MOVE)
+    expect(reader).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem("qui-shortcut:nav.statistics")).toBe(MOVE["qui-shortcut:nav.statistics"])
+
+    writeClientSetting("qui-shortcut:nav.logs", "{}", (raw) => raw)
+    expect(reader).toHaveBeenCalledTimes(2)
+  })
+
+  it("keeps the keys of one call in one request body when the queue splits its bodies", async () => {
+    seedAndMarkReady({})
+    storePendingSingles(31)
+    writeClientSettingsTogether({ "qui-shortcut:nav.dashboard": BIG, "qui-shortcut:nav.statistics": BIG })
+    await vi.runAllTimersAsync()
+
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1)
+    expectKeysTogether(["qui-shortcut:nav.dashboard", "qui-shortcut:nav.statistics"])
+  })
+
+  it("keeps a key in the body of the call when its value is unchanged but not yet sent", async () => {
+    seedAndMarkReady({})
+    writeRaw("qui-shortcut:nav.statistics", BIG)
+    storePendingSingles(31)
+    writeClientSettingsTogether({ "qui-shortcut:nav.dashboard": BIG, "qui-shortcut:nav.statistics": BIG })
+    await vi.runAllTimersAsync()
+
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1)
+    expectKeysTogether(["qui-shortcut:nav.dashboard", "qui-shortcut:nav.statistics"])
+  })
+
+  it("sends the keys together again when the save retries after a failure", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    seedAndMarkReady({})
+    storePendingSingles(31)
+    writeClientSettingsTogether({ "qui-shortcut:nav.dashboard": BIG, "qui-shortcut:nav.statistics": BIG })
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200 }).mockResolvedValueOnce({ ok: false, status: 500 })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    fetchMock.mockClear()
+
+    await vi.runAllTimersAsync()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expectKeysTogether(["qui-shortcut:nav.dashboard", "qui-shortcut:nav.statistics"])
+  })
+
+  it("sends the keys together after a page load, and keeps the outbox a list of keys that an older qui can read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    fetchMock.mockResolvedValue({ ok: false, status: 500 })
+    seedAndMarkReady({})
+    storePendingSingles(31)
+    writeClientSettingsTogether({ "qui-shortcut:nav.dashboard": BIG, "qui-shortcut:nav.statistics": BIG })
+    await vi.advanceTimersByTimeAsync(1_000)
+    const outbox: unknown = JSON.parse(localStorage.getItem("qui-client-settings-outbox") ?? "null")
+    expect(Array.isArray(outbox) && outbox.every((key) => typeof key === "string")).toBe(true)
+    expect(outbox).toContain("qui-shortcut:nav.statistics")
+
+    _resetClientSettingsForTests()
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue({ ok: true, status: 200 })
+    seedAndMarkReady({})
+    await vi.runAllTimersAsync()
+
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1)
+    expectKeysTogether(["qui-shortcut:nav.dashboard", "qui-shortcut:nav.statistics"])
+  })
+
+  it("tells a reader once for a server snapshot with several keys", () => {
+    const reader = vi.fn()
+    subscribeClientSettingsPrefix("qui-shortcut:", reader)
+
+    applyServerSettings({ ...MOVE, "qui-shortcut:nav.logs": "{}" })
+
+    expect(reader).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe("outbox persistence", () => {
   it("replays a write whose unload flush never reached the server", async () => {
-    // A pagehide keepalive PUT can die in flight (Chrome drops keepalive
-    // fetches from service-worker-controlled pages on unload), so an instant
-    // reload after a write must recover from the persisted outbox.
     seedAndMarkReady({})
     writeRaw("qui-test-bool", "true")
 
-    // Page dies before the debounced flush is acked; next boot, stale server.
     _resetClientSettingsForTests()
     fetchMock.mockClear()
 
@@ -626,7 +751,7 @@ describe("seedAndMarkReady", () => {
     localStorage.setItem("qui-speed-units", "bits")
     localStorage.setItem("qui-incognito-mode", "true")
     localStorage.setItem("qui-torrent-mobile-view-mode", "ultra-compact")
-    localStorage.setItem("theme-cache", "{}") // not a synced key
+    localStorage.setItem("theme-cache", "{}")
 
     seedAndMarkReady({ "qui-incognito-mode": "true" })
     await vi.runAllTimersAsync()
@@ -771,7 +896,6 @@ describe("display profiles", () => {
     const laptop = createDisplayProfile("Laptop")
     await vi.runAllTimersAsync()
 
-    // Browser B has its own localStorage and has not seen Laptop yet.
     const browserA = { ...localStorage }
     localStorage.clear()
     _resetClientSettingsForTests()
@@ -942,6 +1066,51 @@ describe("display profiles", () => {
     expect(result.current[0]).toBe(false)
   })
 
+  it("the restore that a delete returns brings the profile back under a new id with its name, look, and values, and uses it again", () => {
+    writeClientSetting("qui-sidebar-icon-only", false)
+    const laptop = createDisplayProfile("Laptop")
+    setDisplayProfileIcon(laptop, "laptop")
+    writeClientSetting("qui-sidebar-icon-only", true)
+    const { result } = renderHook(() => useClientSetting("qui-sidebar-icon-only", boolSetting))
+
+    let restore: () => string = () => ""
+    act(() => {
+      restore = deleteDisplayProfile(laptop)
+    })
+    expect(result.current[0]).toBe(false)
+
+    let restored = ""
+    act(() => {
+      restored = restore()
+    })
+
+    expect(restored).not.toBe(laptop)
+    const profile = getDisplayProfiles().profiles.find((candidate) => candidate.id === restored)
+    expect(profile?.name).toBe("Laptop")
+    expect(profile?.icon).toBe("laptop")
+    expect(getDisplayProfiles().active.id).toBe(restored)
+    expect(result.current[0]).toBe(true)
+    expect(getDisplayProfiles().profiles.some((candidate) => candidate.id === laptop)).toBe(false)
+  })
+
+  it("the restore gives the profile a free name when another profile took its name after the delete", () => {
+    const phone = createDisplayProfile("Phone")
+    const laptop = createDisplayProfile("Laptop")
+    const long = createDisplayProfile("A name that is exactly 32 chars!")
+    const restorePhone = deleteDisplayProfile(phone)
+    const restoreLong = deleteDisplayProfile(long)
+    renameDisplayProfile(laptop, "phone")
+    createDisplayProfile("A name that is exactly 32 chars!")
+
+    const restoredPhone = restorePhone()
+    const restoredLong = restoreLong()
+
+    const names = getDisplayProfiles().profiles.map((profile) => profile.name)
+    expect(getDisplayProfiles().profiles.find((profile) => profile.id === restoredPhone)?.name).toBe("Phone 2")
+    expect(getDisplayProfiles().profiles.find((profile) => profile.id === restoredLong)?.name).toBe("A name that is exactly 32 char 2")
+    expect(new Set(names.map((name) => name.toLocaleLowerCase())).size).toBe(names.length)
+  })
+
   it("a browser on a profile that another browser deleted moves to Default, drops its unsaved writes, and keeps the outbox right", async () => {
     writeClientSetting("qui-sidebar-icon-only", false)
     const laptop = createDisplayProfile("Laptop")
@@ -975,7 +1144,6 @@ describe("display profiles", () => {
       return await import("@/lib/client-settings")
     }
 
-    // The storage events that the first tab's writes send to the second tab.
     function sendStorageEvents(keys: string[]) {
       for (const key of keys) window.dispatchEvent(new StorageEvent("storage", { key }))
     }
@@ -1025,7 +1193,6 @@ describe("display profiles", () => {
     deleteDisplayProfile(laptop)
     await vi.runAllTimersAsync()
 
-    // Browser A missed the delete: it renamed Laptop and wrote a new value, and the page died before the push.
     localStorage.clear()
     for (const [key, raw] of Object.entries(browserA)) localStorage.setItem(key, raw)
     renameDisplayProfile(laptop, "Old laptop")
@@ -1054,7 +1221,6 @@ describe("display profiles", () => {
     await vi.runAllTimersAsync()
     const deletion = JSON.parse(fetchMock.mock.calls[0][1].body) as Record<string, string>
 
-    // Browser B saw Laptop and then the delete. A browser that missed the delete renames Laptop after that.
     localStorage.clear()
     _resetClientSettingsForTests()
     applyServerSettings({ [`qui-display-profile-entry:${laptop}`]: laptopEntry })

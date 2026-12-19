@@ -3,36 +3,51 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { SETTINGS_TABS } from "@/components/settings/tabs"
-import { Settings } from "@/pages/Settings"
+import { SettingsPending } from "@/components/layout/PendingPages"
+import { SETTINGS_TABS, type SettingsTab } from "@/components/settings/tabs"
+import { lazyPage } from "@/lib/lazy-route"
+import { warmWhenSignedIn } from "@/lib/query-client"
+import { pickEnum, pickString } from "@/lib/search-params"
 import { createFileRoute } from "@tanstack/react-router"
-import { z } from "zod"
 
-const settingsSearchSchema = z.object({
-  tab: z.enum(SETTINGS_TABS).optional().catch(undefined),
-  modal: z.enum(["add-instance", "install-update", "theme-menu"]).optional().catch(undefined),
-  checkout: z.enum(["success"]).optional().catch(undefined),
-  status: z.string().optional().catch(undefined),
-  payment_id: z.string().optional().catch(undefined),
-})
+const SETTINGS_MODALS = ["add-instance", "theme-menu", "whats-new", "running-notes"] as const
+const SETTINGS_CHECKOUT = ["success"] as const
 
-export type SettingsSearch = z.infer<typeof settingsSearchSchema>
+export interface SettingsSearch {
+  tab?: SettingsTab
+  modal?: (typeof SETTINGS_MODALS)[number]
+  checkout?: (typeof SETTINGS_CHECKOUT)[number]
+  status?: string
+  payment_id?: string
+}
+
+function validateSettingsSearch(search: Record<string, unknown>): SettingsSearch {
+  const out: SettingsSearch = {}
+  const tab = pickEnum(search.tab, SETTINGS_TABS)
+  const modal = pickEnum(search.modal, SETTINGS_MODALS)
+  const checkout = pickEnum(search.checkout, SETTINGS_CHECKOUT)
+  const status = pickString(search.status)
+  const paymentId = pickString(search.payment_id)
+  if (tab !== undefined) out.tab = tab
+  if (modal !== undefined) out.modal = modal
+  if (checkout !== undefined) out.checkout = checkout
+  if (status !== undefined) out.status = status
+  if (paymentId !== undefined) out.payment_id = paymentId
+  return out
+}
 
 export const Route = createFileRoute("/_authenticated/settings")({
-  validateSearch: settingsSearchSchema,
-  component: SettingsRoute,
+  staticData: {
+    title: { titleKey: "nav.settings", titleNs: "common" },
+  },
+  validateSearch: validateSettingsSearch,
+  loaderDeps: ({ search }) => ({ tab: search.tab }),
+  loader: ({ context, deps }) => warmWhenSignedIn(context.queryClient, (client) => {
+    if (deps.tab) {
+      const tab = deps.tab
+      void import("@/components/settings/settings-prefetch").then(m => m.prefetchSettingsSection(client, tab))
+    }
+  }),
+  component: lazyPage(() => import("@/pages/Settings"), "SettingsRoute", ["settings", "instances", "torrents", "shares", "transfers"]),
+  pendingComponent: SettingsPending,
 })
-
-function SettingsRoute() {
-  const search = Route.useSearch()
-  const navigate = Route.useNavigate()
-
-  const handleSearchChange = (newSearch: SettingsSearch, options?: { replace: boolean }) => {
-    navigate({
-      search: newSearch,
-      replace: options?.replace ?? true,
-    })
-  }
-
-  return <Settings search={search} onSearchChange={handleSearchChange} />
-}

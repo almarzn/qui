@@ -4,17 +4,26 @@
  */
 
 import { useSyncExternalStore } from "react"
+import { answerReminder } from "./reminder"
 
-let open = false
+type SupportOpen = { open: boolean; reminderDays: number | null }
+
+let state: SupportOpen = { open: false, reminderDays: null }
 const listeners = new Set<() => void>()
 
-/** Opens or closes the one support dialog of the app, from any place in it. */
-export function setSupportOpen(next: boolean) {
-  open = next
+function update(next: SupportOpen) {
+  state = next
   for (const listener of listeners) listener()
 }
 
-export const openSupport = () => setSupportOpen(true)
+export function setSupportOpen(open: boolean) {
+  update({ ...state, open })
+}
+
+export function openSupport(dueReminderDays: number | null) {
+  if (dueReminderDays !== null) answerReminder()
+  update({ open: true, reminderDays: dueReminderDays })
+}
 
 function subscribe(listener: () => void) {
   listeners.add(listener)
@@ -22,5 +31,9 @@ function subscribe(listener: () => void) {
 }
 
 export function useSupportOpen(): boolean {
-  return useSyncExternalStore(subscribe, () => open)
+  return useSyncExternalStore(subscribe, () => state.open)
+}
+
+export function useSupportReminderDays(): number | null {
+  return useSyncExternalStore(subscribe, () => state.reminderDays)
 }

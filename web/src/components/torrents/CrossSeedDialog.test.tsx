@@ -3,14 +3,19 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { closeProblemReport, readProblemReportOpenState } from "@/components/problem-reports/open"
 import { api } from "@/lib/api"
 import type { CrossSeedGazelleLookup, CrossSeedInstanceResult, CrossSeedSearchDecisionTrace } from "@/types"
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, render as renderBare, waitFor } from "@testing-library/react"
+import type { ReactElement } from "react"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { buildCrossSeedTraceReport, CrossSeedDialog, type CrossSeedDialogProps } from "./CrossSeedDialog"
 
+const render = (ui: ReactElement) => renderBare(ui, { wrapper: TooltipProvider })
+
 const { toast } = vi.hoisted(() => ({ toast: { success: vi.fn(), error: vi.fn() } }))
-vi.mock("react-i18next", async (importOriginal) => ({ ...(await importOriginal<object>()), useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }) }))
+vi.mock("react-i18next", async (importOriginal) => ({ ...(await importOriginal<object>()), useTranslation: () => ({ t: (key: string, options?: { time?: string }) => options?.time ? `${key} ${options.time}` : key, i18n: { language: "en" } }) }))
 vi.mock("sonner", () => ({ toast }))
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children, search }: { children: React.ReactNode; search?: { tab?: string } }) => <a data-tab={search?.tab}>{children}</a>,
@@ -24,6 +29,7 @@ vi.mock("@/hooks/useMediaQuery", async importOriginal => ({
 
 afterEach(() => {
   mobile = false
+  closeProblemReport()
   cleanup()
   vi.clearAllMocks()
   vi.restoreAllMocks()
@@ -44,7 +50,6 @@ const baseProps = {
 
 const red = { site: "redacted.sh", name: "Redacted (API)", shortName: "Redacted", indexerId: -1001 }
 const ops = { site: "orpheus.network", name: "Orpheus (API)", shortName: "Orpheus", indexerId: -1002 }
-// The dialog renders in a portal, outside the render container.
 const entryRow = (name: string) =>
   [...document.body.querySelectorAll("li[data-status]")].find(row => row.textContent?.includes(name))
 const openScope = () =>
@@ -133,7 +138,6 @@ describe("CrossSeedDialog copy report", () => {
   it("copies the report on plain HTTP, where navigator.clipboard does not exist", async () => {
     vi.stubGlobal("isSecureContext", false)
     vi.stubGlobal("navigator", { ...navigator, clipboard: undefined })
-    // jsdom has no execCommand, so the test defines it and afterEach deletes it.
     const execCommand = vi.fn().mockReturnValue(true)
     document.execCommand = execCommand
 
@@ -149,7 +153,7 @@ describe("CrossSeedDialog copy report", () => {
 
     fireEvent.click(getByText("crossSeedDialog.trace.copyReport"))
 
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("crossSeedDialog.trace.copied", { position: undefined }))
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("crossSeedDialog.trace.copied"))
     expect(execCommand).toHaveBeenCalledWith("copy")
     expect(toast.error).not.toHaveBeenCalled()
   })
@@ -288,7 +292,7 @@ describe("CrossSeedDialog search scope", () => {
     expect(getByText("Gamma Video")).toBeTruthy()
   })
 
-  it("folds the indexers into their names, and folds them again when a search starts", () => {
+  it("folds the indexers into their names, and lists the asked indexers while a search runs", () => {
     const options = [{ id: 1, name: "Alpha Music" }, { id: 2, name: "Beta Tracker" }]
     const onScopeSearch = vi.fn()
     const { getByText, rerender } = render(<CrossSeedDialog {...baseProps} indexerOptions={options} onScopeSearch={onScopeSearch} />)
@@ -301,7 +305,10 @@ describe("CrossSeedDialog search scope", () => {
     fireEvent.click(getByText("crossSeedDialog.scope.searchCount"))
     expect(onScopeSearch).toHaveBeenCalledTimes(1)
     rerender(<CrossSeedDialog {...baseProps} indexerOptions={options} onScopeSearch={onScopeSearch} isLoading />)
-    expect(entryRow("Alpha Music")).toBeUndefined()
+    expect(getByText("crossSeedDialog.searchingCount")).toBeTruthy()
+    expect(entryRow("Alpha Music")?.getAttribute("data-status")).toBe("will_ask")
+    expect(entryRow("Alpha Music")?.querySelector("button")?.hasAttribute("disabled")).toBe(true)
+    expect([...document.body.querySelectorAll("button")].some(button => button.textContent === "crossSeedDialog.scope.change")).toBe(false)
   })
 
   it("opens as a drawer on a phone, with the same footer action", () => {
@@ -411,7 +418,6 @@ describe("CrossSeedDialog search scope", () => {
     expect(onToggleSelection).toHaveBeenCalledTimes(1)
   })
 
-  // regression: #4126
   it("offers Retry when the analysis fails before any search", () => {
     const onRetry = vi.fn()
     const { getByText } = render(<CrossSeedDialog {...baseProps} error="analyze failed" onRetry={onRetry} />)
@@ -427,25 +433,61 @@ describe("CrossSeedDialog search scope", () => {
     expect(entryRow("Orpheus (API)")?.textContent).toContain("crossSeedDialog.gazelle.willAskRejected")
   })
 
-  it("links a site with no API key to the RED/OPS settings", () => {
-    const plan: CrossSeedGazelleLookup[] = [{ ...red, status: "will_ask" }, { ...ops, status: "not_asked", reason: "no_api_key" }]
-    render(<CrossSeedDialog {...baseProps} gazelleEntries={plan} />)
+  it("links to the RED/OPS settings when RED/OPS is on and no site has an API key", () => {
+    render(<CrossSeedDialog {...baseProps} gazelleKeysMissing />)
 
-    const link = entryRow("Orpheus (API)")?.querySelector("a")
+    const link = entryRow("crossSeedDialog.gazelle.noApiKeys")?.querySelector("a")
     expect(link?.getAttribute("data-tab")).toBe("indexers")
-    expect(entryRow("Redacted (API)")?.querySelector("a")).toBeNull()
   })
 
   it("shows the outcome of each site after the search, and the RED/OPS section without a decision trace", () => {
     const lookups: CrossSeedGazelleLookup[] = [
       { ...red, status: "failed", reason: "key_rejected", detail: "rejected the API key or this IP" },
-      { ...ops, status: "no_match" },
+      { ...ops, status: "no_match", detail: "audio track count mismatch" },
     ]
-    const { getByText } = render(<CrossSeedDialog {...baseProps} hasSearched gazelleEntries={lookups} gazelleLookups={lookups} />)
+    const { getByText } = render(<CrossSeedDialog {...baseProps} hasSearched gazelleEntries={lookups} gazelleLookups={lookups} selectableGazelleIds={[ops.indexerId]} />)
+    openScope()
 
     expect(entryRow("Redacted (API)")?.textContent).toContain("crossSeedDialog.gazelle.failed.keyRejected")
     expect(entryRow("Orpheus (API)")?.getAttribute("data-status")).toBe("no_match")
+    expect(entryRow("Orpheus (API)")?.textContent).toContain("crossseed:searchDetail.trackCount")
     expect(getByText("crossSeedDialog.trace.copyReport")).toBeTruthy()
+  })
+
+  describe("a rate-limited site", () => {
+    const lookups: CrossSeedGazelleLookup[] = [{ ...ops, status: "failed", reason: "rate_limited", detail: "Orpheus is rate limited until 2026-12-01T14:17:12Z", retryAt: "2026-12-01T14:17:12Z" }]
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] })
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+      localStorage.removeItem("qui-datetime-preferences")
+    })
+
+    it("shows the time its cooldown ends later today", () => {
+      vi.setSystemTime(new Date("2026-12-01T09:00:00Z"))
+      render(<CrossSeedDialog {...baseProps} hasSearched gazelleEntries={lookups} gazelleLookups={lookups} />)
+
+      expect(entryRow("Orpheus (API)")?.textContent).toContain("crossSeedDialog.gazelle.failed.rateLimited 14:17:12")
+    })
+
+    it("shows the day and the time its cooldown ends on another day", () => {
+      vi.setSystemTime(new Date("2026-11-30T23:50:00Z"))
+      render(<CrossSeedDialog {...baseProps} hasSearched gazelleEntries={lookups} gazelleLookups={lookups} />)
+
+      expect(entryRow("Orpheus (API)")?.textContent).toContain("crossSeedDialog.gazelle.failed.rateLimitedLaterDay 2026-12-01 14:17:12")
+    })
+
+    it("shows the time when the saved time zone is one that Intl rejects", () => {
+      vi.spyOn(console, "error").mockImplementation(() => {})
+      localStorage.setItem("qui-datetime-preferences", JSON.stringify({ timezone: "America/Honolulu", timeFormat: "24h", dateFormat: "iso" }))
+      vi.setSystemTime(new Date("2026-12-01T09:00:00Z"))
+      render(<CrossSeedDialog {...baseProps} hasSearched gazelleEntries={lookups} gazelleLookups={lookups} />)
+
+      expect(entryRow("Orpheus (API)")?.textContent).toMatch(/crossSeedDialog\.gazelle\.failed\.rateLimited \d{1,2}:17:12/)
+    })
   })
 
   it("shows no indexers and no search button without RED/OPS keys or Torznab indexers", () => {
@@ -453,6 +495,7 @@ describe("CrossSeedDialog search scope", () => {
 
     expect(getByText("crossSeedDialog.noIndexers")).toBeTruthy()
     expect(getByText("crossSeedDialog.noIndexersHelp")).toBeTruthy()
+    expect(getByText("crossSeedDialog.gazelle.openSettings").getAttribute("data-tab")).toBe("indexers")
     expect(queryByText("crossSeedDialog.scope.search")).toBeNull()
   })
 
@@ -507,6 +550,58 @@ describe("CrossSeedDialog routed adds", () => {
 
     fireEvent.click(getByRole("button", { name: `crossSeedDialog.blockFor ${name}` }))
 
-    await waitFor(() => expect(block).toHaveBeenCalledWith({ instanceId, infoHash: "abc" }))
+    await waitFor(() => expect(block).toHaveBeenCalledWith({ instanceId, infoHash: "abc", torrentName: "Cedar.Harbor.S01E01" }))
+  })
+
+  it("marks the release blocklisted before the server answers, and takes the mark back when the server refuses", async () => {
+    let refuse: (error: Error) => void = () => {}
+    vi.spyOn(api, "addCrossSeedBlocklist").mockReturnValue(new Promise((_, reject) => { refuse = reject }))
+    const { getByRole } = render(<CrossSeedDialog {...baseProps} hasSearched results={appliedRow} applyOutcomes={applyOutcomesFor(notRouted)} />)
+
+    fireEvent.click(getByRole("button", { name: "crossSeedDialog.blockFor lib" }))
+
+    const marked = getByRole("button", { name: "crossSeedDialog.blocked lib" })
+    expect(marked.textContent).toBe("crossSeedDialog.blocked")
+    expect(marked.hasAttribute("disabled")).toBe(true)
+
+    refuse(new Error("database is locked"))
+    await waitFor(() => expect(getByRole("button", { name: "crossSeedDialog.blockFor lib" }).hasAttribute("disabled")).toBe(false))
+    expect(toast.error).toHaveBeenCalledWith("crossSeedDialog.blockFailed")
+  })
+})
+
+describe("CrossSeedDialog Report this search", () => {
+  const trace: CrossSeedSearchDecisionTrace = {
+    sourceSize: 0, tolerancePercent: 0, totalResults: 2, sizeFiltered: 0, releaseFiltered: 2,
+    lateContentFiltered: 0, duplicateFiltered: 0, finalMatches: 0,
+  }
+  const reportSearch = { instanceId: 3, hash: "h", pick: { indexerIds: [], gazelleSites: [] }, findIndividualEpisodes: false }
+
+  it("shows Report this search next to Copy report only when problem reports are available", () => {
+    const { getByText, queryByText, rerender } = render(<CrossSeedDialog {...baseProps} hasSearched decisionTrace={trace} />)
+    fireEvent.click(getByText("crossSeedDialog.trace.title"))
+    expect(getByText("crossSeedDialog.trace.copyReport")).toBeTruthy()
+    expect(queryByText("crossSeedDialog.trace.reportSearch")).toBeNull()
+
+    rerender(<CrossSeedDialog {...baseProps} hasSearched decisionTrace={trace} reportSearch={reportSearch} />)
+    expect(getByText("crossSeedDialog.trace.reportSearch")).toBeTruthy()
+  })
+
+  it("opens the Problem report dialog with the search as its subject", () => {
+    const { getByText } = render(<CrossSeedDialog {...baseProps} hasSearched decisionTrace={trace} reportSearch={reportSearch} />)
+    fireEvent.click(getByText("crossSeedDialog.trace.title"))
+    fireEvent.click(getByText("crossSeedDialog.trace.reportSearch"))
+
+    expect(readProblemReportOpenState()).toMatchObject({
+      open: true,
+      subject: {
+        startedFrom: "search",
+        search: {
+          ...reportSearch,
+          breakdown: buildCrossSeedTraceReport(trace, "src", {}, []),
+          report: { trace, torrentName: "src", indexerNames: [], gazelleLookups: [] },
+        },
+      },
+    })
   })
 })

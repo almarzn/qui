@@ -7,19 +7,16 @@ import { SelectionBar } from "@/components/kit/SelectionBar"
 import { Button } from "@/components/ui/button"
 import type { TransferBulkAction } from "@/lib/transfers-api"
 import { cn } from "@/lib/utils"
-import { Loader2, RotateCcw, Trash2, X, type LucideIcon } from "lucide-react"
+import { RotateCcw, Trash2, X, type LucideIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 const icons: Record<TransferBulkAction, LucideIcon> = { retry: RotateCcw, cancel: X, remove: Trash2 }
 
 interface TransferSelectionBarProps {
   count: number
-  /** The selection holds every row behind the chip, also the rows of the other pages. */
   wholeChip: boolean
-  /** The number of rows behind the chip, when the whole page is picked and more rows exist. The bar then offers them all. */
   more: number | null
   actions: readonly TransferBulkAction[]
-  /** The step that waits for its answer: the bar takes no other step until then. */
   running: TransferBulkAction | null
   onPickAll: () => void
   onClear: () => void
@@ -47,11 +44,12 @@ export function TransferSelectionBar({ count, wholeChip, more, actions, running,
             key={action}
             variant="outline"
             size="sm"
-            className={cn(action === "remove" && "text-destructive hover:text-destructive")}
-            disabled={running !== null}
+            className={cn(action === "cancel" && "text-destructive hover:text-destructive")}
+            disabled={running !== null && running !== action}
+            pending={running === action}
             onClick={() => onAction(action)}
           >
-            {running === action ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Icon aria-hidden="true" />}
+            <Icon aria-hidden="true" />
             {t(`actions.${action}`)}
           </Button>
         )

@@ -25,12 +25,6 @@ let historyStatus: number
 let historyAnswer: Promise<void>
 
 beforeEach(() => {
-  // The switch of a row measures itself, and jsdom has no ResizeObserver.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
   requests = []
   historyStatus = 204
   historyAnswer = Promise.resolve()
@@ -63,14 +57,15 @@ async function removeInstance(tick: boolean) {
       </TooltipProvider>
     </QueryClientProvider>
   )
-  fireEvent.click(screen.getByRole("button", { name: "Delete" }))
+  fireEvent.pointerDown(screen.getByRole("button", { name: "More actions" }), { button: 0, ctrlKey: false })
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }))
 
   const checkbox = await screen.findByRole("checkbox", { name: "Also delete its transfer history" })
   expect(checkbox.getAttribute("aria-checked")).toBe("false")
   if (tick) {
     fireEvent.click(checkbox)
   }
-  const confirm = await screen.findByRole<HTMLButtonElement>("button", { name: "Delete" })
+  const confirm = await screen.findByRole<HTMLButtonElement>("button", { name: "Delete seedbox" })
   await waitFor(() => expect(confirm.disabled).toBe(false))
   fireEvent.click(confirm)
 }
@@ -101,7 +96,6 @@ describe("the instance removal dialog", () => {
     expect(toast.success).toHaveBeenCalled()
   })
 
-  // regression: #4101
   it("warns about the history when the list is gone before the history delete fails", async () => {
     historyStatus = 500
     let answer = () => {}
@@ -109,7 +103,6 @@ describe("the instance removal dialog", () => {
     await removeInstance(true)
     await waitFor(() => expect(requests).toEqual(["DELETE /api/instances/1", "DELETE /api/transfer-history?instanceId=1"]))
 
-    // A refetch of the instance list removes the row and the dialog of the removed instance.
     cleanup()
     answer()
 

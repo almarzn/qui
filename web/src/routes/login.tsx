@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { lazyPage } from "@/lib/lazy-route"
 import { createFileRoute } from "@tanstack/react-router"
-import { Login } from "@/pages/Login"
 
 export const Route = createFileRoute("/login")({
-  component: Login,
+  staticData: {
+    title: { titleKey: "login.pageTitle", titleNs: "auth" },
+  },
+  component: lazyPage(() => import("@/pages/Login"), "Login"),
 })

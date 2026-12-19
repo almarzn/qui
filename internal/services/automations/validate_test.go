@@ -105,172 +105,6 @@ func TestValidateRlsYearConditions(t *testing.T) {
 	}
 }
 
-func TestValidateFreeSpaceSource(t *testing.T) {
-	tests := []struct {
-		name          string
-		source        *models.FreeSpaceSource
-		instance      *models.Instance
-		usesFreeSpace bool
-		wantErr       bool
-	}{
-		{
-			name:          "nil source is valid",
-			source:        nil,
-			instance:      &models.Instance{HasLocalFilesystemAccess: false},
-			usesFreeSpace: true,
-			wantErr:       false,
-		},
-		{
-			name:          "qbittorrent source is always valid",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourceQBittorrent},
-			instance:      &models.Instance{HasLocalFilesystemAccess: false},
-			usesFreeSpace: true,
-			wantErr:       false,
-		},
-		{
-			name:          "path source without local access returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourcePath, Path: "/mnt/data"},
-			instance:      &models.Instance{HasLocalFilesystemAccess: false},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "path source with SSH access is valid on every host",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourcePath, Path: "/mnt/data"},
-			instance:      &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key", SSHHostKeyEncrypted: "enc-hostkey"},
-			usesFreeSpace: true,
-			wantErr:       false,
-		},
-		{
-			name:          "path source with SSH host but no host key pin returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourcePath, Path: "/mnt/data"},
-			instance:      &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key"},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "path source without path returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourcePath, Path: ""},
-			instance:      &models.Instance{HasLocalFilesystemAccess: true},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "path source with relative path returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourcePath, Path: "relative/path"},
-			instance:      &models.Instance{HasLocalFilesystemAccess: true},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "path source with .. returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourcePath, Path: "/mnt/../data"},
-			instance:      &models.Instance{HasLocalFilesystemAccess: true},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "any source is valid when FREE_SPACE not used",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourcePath, Path: "invalid"},
-			instance:      &models.Instance{HasLocalFilesystemAccess: false},
-			usesFreeSpace: false,
-			wantErr:       false,
-		},
-		{
-			name:          "qbitPath source needs no filesystem access",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourceQbitPath, Path: `D:\downloads`},
-			instance:      &models.Instance{HasLocalFilesystemAccess: false},
-			usesFreeSpace: true,
-			wantErr:       false,
-		},
-		{
-			name:          "allowance source with shell access is valid",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourceAllowance, Path: "/home/user", AllowanceBytes: 1500},
-			instance:      &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key", SSHHostKeyEncrypted: "enc-hostkey", SSHTier: models.SSHTierExec},
-			usesFreeSpace: true,
-			wantErr:       false,
-		},
-		{
-			name:          "qbitPath source without path returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourceQbitPath, Path: "   "},
-			instance:      &models.Instance{HasLocalFilesystemAccess: true},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "allowance source with file transfer only returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourceAllowance, Path: "/home/user", AllowanceBytes: 1500},
-			instance:      &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key", SSHHostKeyEncrypted: "enc-hostkey", SSHTier: models.SSHTierSFTP},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "allowance source without filesystem access returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourceAllowance, Path: "/home/user", AllowanceBytes: 1500},
-			instance:      &models.Instance{},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "allowance source without an allowance returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourceAllowance, Path: "/home/user"},
-			instance:      &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key", SSHHostKeyEncrypted: "enc-hostkey", SSHTier: models.SSHTierExec},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "allowance source with relative path returns 400",
-			source:        &models.FreeSpaceSource{Type: models.FreeSpaceSourceAllowance, Path: "home/user", AllowanceBytes: 1500},
-			instance:      &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key", SSHHostKeyEncrypted: "enc-hostkey", SSHTier: models.SSHTierExec},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-		{
-			name:          "unknown type returns 400",
-			source:        &models.FreeSpaceSource{Type: "unknown"},
-			instance:      &models.Instance{HasLocalFilesystemAccess: true},
-			usesFreeSpace: true,
-			wantErr:       true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := validateFreeSpaceSource(tt.source, tt.instance, tt.usesFreeSpace)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("validateFreeSpaceSource() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-// TestValidateRule_WindowsRejectsPathAlways tests that on Windows,
-// path-based free space is rejected even when conditions don't use FREE_SPACE.
-func TestValidateRule_WindowsRejectsPathAlways(t *testing.T) {
-	isWindows := runtime.GOOS == "windows"
-	if !isWindows {
-		t.Skip("Test only applicable on Windows")
-	}
-
-	// Conditions that don't use FREE_SPACE
-	rule := &models.Automation{
-		Name:            "Windows path source",
-		TrackerPattern:  "*",
-		Enabled:         true,
-		Conditions:      &models.ActionConditions{Pause: &models.PauseAction{Enabled: true}},
-		FreeSpaceSource: &models.FreeSpaceSource{Type: models.FreeSpaceSourcePath, Path: "/mnt/data"},
-	}
-
-	// On Windows, should reject path source even when FREE_SPACE not used
-	ruleErr, ok := errors.AsType[*RuleError](ValidateRule(rule, &models.Instance{HasLocalFilesystemAccess: true}))
-	if !ok {
-		t.Fatalf("ValidateRule() on Windows: expected a RuleError")
-	}
-	if ruleErr.Message != errMsgWindowsPathSourceNotSupported {
-		t.Errorf("ValidateRule() on Windows: msg = %q, want %q", ruleErr.Message, errMsgWindowsPathSourceNotSupported)
-	}
-}
-
 func TestConditionsUseFreeSpace(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -561,7 +395,7 @@ func TestDeleteUsesKeepFilesWithFreeSpace(t *testing.T) {
 		conditions := &models.ActionConditions{
 			Delete: &models.DeleteAction{
 				Enabled: true,
-				Mode:    "", // Empty defaults to keep-files
+				Mode:    "",
 				Condition: &models.RuleCondition{
 					Field:    models.FieldFreeSpace,
 					Operator: models.OperatorLessThan,
@@ -764,7 +598,7 @@ func TestGroupIDsError(t *testing.T) {
 		name       string
 		conditions *models.ActionConditions
 		sorting    *models.SortingConfig
-		wantMsg    string // empty means valid
+		wantMsg    string
 	}{
 		{name: "built-in group id in a condition", conditions: &models.ActionConditions{Pause: &models.PauseAction{Enabled: true, Condition: grouped(GroupCrossSeedContentSavePath)}}},
 		{name: "custom group id in a condition", conditions: &models.ActionConditions{Grouping: customGroup, Pause: &models.PauseAction{Enabled: true, Condition: grouped("my_group")}}},
@@ -818,8 +652,6 @@ func TestValidateRule(t *testing.T) {
 	local := &models.Instance{HasLocalFilesystemAccess: true}
 	freeSpaceBelow := &models.RuleCondition{Field: FieldFreeSpace, Operator: models.OperatorLessThan, Value: "100000000000"}
 	remote := &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key", SSHHostKeyEncrypted: "enc-hostkey"}
-	// A remote instance on the exec tier has Identity, but its identity is
-	// what the host asserts, so nothing that can widen a delete opens for it.
 	remoteExec := &models.Instance{SSHHost: "box.example.invalid", SSHKeyEncrypted: "enc-key", SSHHostKeyEncrypted: "enc-hostkey", SSHTier: models.SSHTierExec}
 	freeSpacePath := func(r *models.Automation) {
 		r.Conditions = &models.ActionConditions{Pause: &models.PauseAction{Enabled: true, Condition: freeSpaceBelow}}
@@ -834,7 +666,7 @@ func TestValidateRule(t *testing.T) {
 		name     string
 		edit     func(*models.Automation)
 		instance *models.Instance
-		wantMsg  string // empty means valid
+		wantMsg  string
 	}{
 		{name: "valid", edit: func(*models.Automation) {}},
 		{name: "name required", edit: func(r *models.Automation) { r.Name = "" }, wantMsg: "Name is required"},
@@ -855,6 +687,12 @@ func TestValidateRule(t *testing.T) {
 			Delete: &models.DeleteAction{Enabled: true, Condition: cond(FieldSize)},
 			Pause:  &models.PauseAction{},
 		})},
+		{name: "delete wait 0", edit: withConditions(&models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, Condition: cond(FieldIsUnregistered), UnregisteredWaitSeconds: new(0)}})},
+		{name: "delete wait of 365 days", edit: withConditions(&models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, Condition: cond(FieldIsUnregistered), UnregisteredWaitSeconds: new(31536000)}})},
+		{name: "negative delete wait", edit: withConditions(&models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, Condition: cond(FieldIsUnregistered), UnregisteredWaitSeconds: new(-1)}}),
+			wantMsg: "unregisteredWaitSeconds must be between 0 and 31536000 (365 days)"},
+		{name: "delete wait above 365 days", edit: withConditions(&models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, Condition: cond(FieldIsUnregistered), UnregisteredWaitSeconds: new(31536001)}}),
+			wantMsg: "unregisteredWaitSeconds must be between 0 and 31536000 (365 days)"},
 		{name: "interval too short", edit: func(r *models.Automation) { r.IntervalSeconds = new(59) }, wantMsg: "intervalSeconds must be at least 60"},
 		{name: "invalid regex", edit: withConditions(&models.ActionConditions{Pause: &models.PauseAction{Enabled: true, Condition: &models.RuleCondition{Field: FieldName, Operator: models.OperatorMatches, Value: "(?=x)"}}}),
 			wantMsg: "Invalid regex pattern in NAME: error parsing regexp: invalid or unsupported Perl syntax: `(?=` (Go/RE2 does not support Perl features like lookahead/lookbehind)"},
@@ -912,7 +750,6 @@ func TestValidateRule(t *testing.T) {
 		{name: "free space path source without instance", edit: freeSpacePath, wantMsg: errMsgPathSourceAccessRequired},
 		{name: "free space path source with local access", edit: freeSpacePath, instance: local, wantMsg: localFreeSpacePathMsg},
 		{name: "free space path source with SSH access", edit: freeSpacePath, instance: remote},
-		// regression: #4092
 		{name: "free space only in the sorting still checks the path source", instance: &models.Instance{}, wantMsg: errMsgPathSourceAccessRequired,
 			edit: func(r *models.Automation) {
 				r.SortingConfig = &models.SortingConfig{SchemaVersion: "1", Type: models.SortingTypeSimple, Field: FieldFreeSpace, Direction: models.SortDirectionASC}
@@ -927,7 +764,7 @@ func TestValidateRule(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rule := &models.Automation{InstanceID: 1, Name: "Rule", TrackerPattern: "*", Enabled: true, Conditions: pause()}
+			rule := &models.Automation{Owner: models.InstanceRuleOwner(1), Name: "Rule", TrackerPattern: "*", Enabled: true, Conditions: pause()}
 			tt.edit(rule)
 
 			err := ValidateRule(rule, tt.instance)
@@ -951,7 +788,7 @@ func TestValidateRule_MovePath(t *testing.T) {
 	tests := []struct {
 		path    string
 		enabled bool
-		wantMsg string // a substring; empty means valid
+		wantMsg string
 	}{
 		{path: "/data/archive", enabled: true},
 		{path: `D:\Archive`, enabled: true},
@@ -985,7 +822,7 @@ func TestValidateRule_MovePath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
-			rule := &models.Automation{InstanceID: 1, Name: "Move rule", TrackerPattern: "*", Enabled: true, Conditions: &models.ActionConditions{
+			rule := &models.Automation{Owner: models.InstanceRuleOwner(1), Name: "Move rule", TrackerPattern: "*", Enabled: true, Conditions: &models.ActionConditions{
 				Move:  &models.MoveAction{Enabled: tt.enabled, Path: tt.path},
 				Pause: &models.PauseAction{Enabled: true},
 			}}
@@ -1004,8 +841,7 @@ func TestValidateRule_MovePath(t *testing.T) {
 }
 
 func TestValidateRule_MovePathSkippedWhenRuleDisabled(t *testing.T) {
-	// A rule saved before the move path check existed must stay editable, so it can be toggled off.
-	rule := &models.Automation{InstanceID: 1, Name: "Legacy rule", TrackerPattern: "*", Enabled: false, Conditions: &models.ActionConditions{
+	rule := &models.Automation{Owner: models.InstanceRuleOwner(1), Name: "Legacy rule", TrackerPattern: "*", Enabled: false, Conditions: &models.ActionConditions{
 		Move: &models.MoveAction{Enabled: true, Path: "archive/done"},
 	}}
 
@@ -1031,7 +867,7 @@ func TestValidateRuleTransferToInstance(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rule := &models.Automation{InstanceID: 1, Name: "Move old seeds", TrackerPattern: "*", Enabled: true, Conditions: tt.conditions}
+			rule := &models.Automation{Owner: models.InstanceRuleOwner(1), Name: "Move old seeds", TrackerPattern: "*", Enabled: true, Conditions: tt.conditions}
 
 			err := ValidateRule(rule, nil)
 

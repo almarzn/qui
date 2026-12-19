@@ -5,76 +5,30 @@ package transfer_test
 
 import (
 	"bytes"
-	"context"
-	"database/sql"
-	"encoding/json/v2"
-	"errors"
 	"maps"
 	"net/http"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/autobrr/qui/internal/dbinterface"
-	"github.com/autobrr/qui/internal/fsops/local"
+	"github.com/autobrr/qui/internal/qbittorrent"
 	"github.com/autobrr/qui/internal/services/notifications"
 	"github.com/autobrr/qui/internal/services/transfer"
 	"github.com/autobrr/qui/internal/testutil/qbtstub"
 )
 
-const (
-	crashEnv = "QUI_TRANSFER_CRASH"
-	// crashed is the exit code of a child that ended at its crash point.
-	crashed = 3
-)
-
-// crash is what the child process runs, and where it ends.
-type crash struct {
-	DB      string
-	Request transfer.Request
-	// Export, when set, runs this Export run instead of the Transfer.
-	Export *transfer.ExportRequest
-	// At is "before:<step>" or "after:<step>" for the save that records
-	// the step, "write:<n>" for the nth write of the copy, or empty when
-	// the parent kills the child.
-	At          string
-	Unconfirmed bool
-	Damage      map[string]int64
-	// InTheWay is the path of a file that lands on the target at the first
-	// write of the copy.
-	InTheWay string
-	// Cancel cancels the Transfer at the first write of the copy.
-	Cancel bool
-	// FailSave fails the save that records this step.
-	FailSave string
-	// Resume starts no Transfer: qui resumes the unfinished ones.
-	Resume bool
-}
-
-// qui ends at each step that it records, and at the adds that it cannot
-// record. After the restart, the Transfer resumes once or cleans up once,
-// and a second restart sends nothing.
 func TestTransferResumesAfterACrash(t *testing.T) {
 	const episode1, episode2 = "Show.S01E01.mkv", "Show.S01E02.mkv"
 	for _, tc := range []struct {
-		at          string
-		unconfirmed bool
-		damage      bool
-		headStart   bool
-		// group adds a torrent of the first episode, which shares its file.
-		group bool
-		// killAtAdd kills qui at the nth add of a torrent to the target.
-		killAtAdd int
-		// killAtRemoval kills qui once the source removed the torrent, before
-		// qui removes the files there.
+		at            string
+		unconfirmed   bool
+		damage        bool
+		headStart     bool
+		group         bool
+		killAtAdd     int
 		killAtRemoval bool
 		cancel        bool
 		want          string
@@ -95,12 +49,9 @@ func TestTransferResumesAfterACrash(t *testing.T) {
 		{at: "after:check the files on the target", headStart: true, want: "done"},
 		{killAtAdd: 1, headStart: true, want: "done"},
 		{at: "after:copy the missing files", headStart: true, want: "done"},
-		// regression: #4242
 		{at: "after:clean up", unconfirmed: true, damage: true, want: "cleaned up"},
-		// regression: #4242
 		{at: "after:clean up", cancel: true, want: "cancelled"},
 		{at: "after:added", group: true, want: "done"},
-		// The adds are the check of the episode, the season, and the episode.
 		{killAtAdd: 3, group: true, want: "ownership unknown"},
 	} {
 		name := tc.at
@@ -140,19 +91,19 @@ func TestTransferResumesAfterACrash(t *testing.T) {
 				plan.Damage = map[string]int64{showName + "/" + episode2: 20}
 			}
 
-			child := make(chan *os.Process, 1)
+			child := newCrashChild()
 			var added []string
 			killed := ""
 			r.dst.SetOnAdd(func(hash string) {
 				added = append(added, hash)
 				if len(added) == tc.killAtAdd {
 					killed = hash
-					require.NoError(t, (<-child).Kill())
+					child.kill(t)
 				}
 			})
 			r.src.SetOnWrite(func(endpoint string) {
 				if tc.killAtRemoval && endpoint == "torrents/delete" {
-					require.NoError(t, (<-child).Kill())
+					child.kill(t)
 				}
 			})
 			runCrashChild(t, plan, child, tc.killAtAdd > 0 || tc.killAtRemoval)
@@ -166,7 +117,7 @@ func TestTransferResumesAfterACrash(t *testing.T) {
 			require.NoError(t, r.db.QueryRowContext(t.Context(), `SELECT id FROM torrent_transfers`).Scan(&id))
 			record := r.get(id)
 			require.False(t, record.FinishedAt.IsZero(), "the Transfer ended after the restart")
-			require.False(t, r.store.IsClaimed(r.source.ID, s.hash))
+			require.False(t, r.store.IsClaimed(r.source.ID, mustParse(t, s.hash)))
 			adds := map[string]int{}
 			for _, hash := range added {
 				if slices.Contains(members, hash) {
@@ -225,26 +176,86 @@ func TestTransferResumesAfterACrash(t *testing.T) {
 				require.Equal(t, notifications.EventTransferFailed, notified.events[0].Type)
 			}
 
-			src, dst, sends := sent(r.src), sent(r.dst), len(notified.events)
+			src, dst, sends := sentWithoutResync(r.src), sentWithoutResync(r.dst), len(notified.events)
 			r.restart()
 			r.svc.Wait()
-			require.Equal(t, src, sent(r.src))
-			require.Equal(t, dst, sent(r.dst))
+			require.Equal(t, src, sentWithoutResync(r.src))
+			require.Equal(t, dst, sentWithoutResync(r.dst))
 			require.Len(t, notified.events, sends)
 		})
 	}
 }
 
-// A Transfer that qui stopped after the step place, and whose resume fails
-// before it reads the target again, keeps the file that was on the target
-// before the Transfer when it cleans up.
-// regression: #4231
+func TestTransferKeepsTheSourceStoppedAfterARestart(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		at            string
+		killAtStartOn bool
+	}{
+		{name: "after the After step", at: "after:after"},
+		{name: "kill at the start on the target", killAtStartOn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			s := newShow(t, showName)
+			r.seed(s)
+			req := r.request(s)
+			req.Options.After = transfer.AfterKeepStopped
+			child := newCrashChild()
+			r.dst.SetOnWrite(func(endpoint string) {
+				if tc.killAtStartOn && endpoint == "torrents/start" {
+					child.kill(t)
+				}
+			})
+			runCrashChild(t, crash{DB: r.dbPath, Request: req, At: tc.at}, child, tc.killAtStartOn)
+			r.dst.SetOnWrite(nil)
+
+			r.restart()
+			r.svc.Wait()
+
+			var id int64
+			require.NoError(t, r.db.QueryRowContext(t.Context(), `SELECT id FROM torrent_transfers`).Scan(&id))
+			record := r.get(id)
+			require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+			require.True(t, r.src.Has(s.hash), "the source keeps the torrent")
+			require.True(t, r.src.Stopped(s.hash), "the torrent stays stopped on the source")
+			require.Zero(t, r.src.Writes("torrents/delete"))
+			require.Equal(t, contents(s, showName), tree(t, r.srcDir))
+			require.True(t, r.seeding(r.target.ID, s.hash), "the target seeds the torrent")
+		})
+	}
+}
+
+func TestTransferKeepsTheSourceForAnAfterChoiceThatItDoesNotKnow(t *testing.T) {
+	r := newRig(t)
+	s := newShow(t, showName)
+	r.seed(s)
+	runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: "after:prepare"}, newCrashChild(), false)
+	_, err := r.db.ExecContext(t.Context(), `UPDATE torrent_transfers SET options_json = json_set(options_json, '$.after', 'later')`)
+	require.NoError(t, err)
+
+	r.restart()
+	r.svc.Wait()
+
+	var id int64
+	require.NoError(t, r.db.QueryRowContext(t.Context(), `SELECT id FROM torrent_transfers`).Scan(&id))
+	record := r.get(id)
+	require.Equal(t, transfer.StateFailed, record.State)
+	require.Equal(t, transfer.FailurePermanent, record.FailureClass, record.FailureReason)
+	require.Contains(t, record.FailureReason, `does not know the choice "later"`)
+	require.True(t, r.src.Has(s.hash), "the source keeps the torrent")
+	require.False(t, r.src.Stopped(s.hash), "the source seeds on")
+	require.Zero(t, r.src.Writes("torrents/delete"))
+	require.Equal(t, contents(s, showName), tree(t, r.srcDir))
+	require.False(t, r.dst.Has(s.hash), "qui removes the torrent that it added")
+}
+
 func TestTransferCleanupKeepsTheHeadStartWhenTheResumeFails(t *testing.T) {
 	r := newRig(t)
 	s := newShow(t, showName)
 	r.seed(s)
 	write(t, filepath.Join(r.dstDir, showName), map[string][]byte{episode1: s.files[episode1]})
-	runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: "after:place"}, make(chan *os.Process, 1), false)
+	runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: "after:place"}, newCrashChild(), false)
 	r.disk.failOpenRoots = 1
 
 	r.restart()
@@ -260,9 +271,6 @@ func TestTransferCleanupKeepsTheHeadStartWhenTheResumeFails(t *testing.T) {
 	require.Equal(t, contents(s, showName), tree(t, r.srcDir))
 }
 
-// A rename on the source while qui is stopped fails the resume, as a rename
-// during the copy does, and the cleanup finds the files under the old names.
-// regression: #4231
 func TestTransferStopsAtARenameWhileQuiIsStopped(t *testing.T) {
 	const first, second, spare = "Show.S01E05.mkv", "Show.S01E06.mkv", "Show.S01E07.mkv"
 	swap := []string{first, spare, second, first, spare, second}
@@ -287,7 +295,7 @@ func TestTransferStopsAtARenameWhileQuiIsStopped(t *testing.T) {
 			s := show{data: data, hash: hash, files: files}
 			r.seed(s)
 			r.renameOnSource(s, episode1, first, episode2, second)
-			runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: tc.at}, make(chan *os.Process, 1), false)
+			runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: tc.at}, newCrashChild(), false)
 			r.renameOnSource(s, tc.rename...)
 			source := tree(t, r.srcDir)
 
@@ -307,19 +315,11 @@ func TestTransferStopsAtARenameWhileQuiIsStopped(t *testing.T) {
 	}
 }
 
-// A cleanup that runs without the run that read the names, after a cancel
-// or after a stop during the cleanup, finds the files under the names that
-// the first run recorded. A file of someone else at the new name of a
-// renamed file stays.
-// regression: #4231
 func TestTransferCleanupUsesTheRecordedNames(t *testing.T) {
 	const renamed = "Show.S01E05.mkv"
 	for _, tc := range []struct {
 		name string
-		// stop leaves the Transfer unfinished with its files in place, and
-		// renames episode1 on the source.
 		stop func(r *rig, s show) int64
-		// end ends the Transfer with a cleanup that reads the names again.
 		end  func(r *rig, id int64)
 		want transfer.State
 	}{
@@ -342,9 +342,9 @@ func TestTransferCleanupUsesTheRecordedNames(t *testing.T) {
 		{
 			name: "a cleanup that a stop interrupted",
 			stop: func(r *rig, s show) int64 {
-				runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: "before:add"}, make(chan *os.Process, 1), false)
+				runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: "before:add"}, newCrashChild(), false)
 				r.renameOnSource(s, episode1, renamed)
-				runCrashChild(t, crash{DB: r.dbPath, Resume: true, At: "after:clean up"}, make(chan *os.Process, 1), false)
+				runCrashChild(t, crash{DB: r.dbPath, Resume: true, At: "after:clean up"}, newCrashChild(), false)
 				var id int64
 				require.NoError(t, r.db.QueryRowContext(t.Context(), `SELECT id FROM torrent_transfers`).Scan(&id))
 				return id
@@ -375,10 +375,6 @@ func TestTransferCleanupUsesTheRecordedNames(t *testing.T) {
 	}
 }
 
-// A rename or a move on the source after the copy, with a file of someone
-// else of the same size at the old path, keeps the files on the source: the
-// removal would take the file of someone else for the file that qui copied.
-// regression: #4231
 func TestTransferKeepsTheSourceFilesAfterAChangeOnTheSource(t *testing.T) {
 	const renamed = "Show.S01E05.mkv"
 	theirs := bytes.Repeat([]byte("x"), 40)
@@ -386,16 +382,14 @@ func TestTransferKeepsTheSourceFilesAfterAChangeOnTheSource(t *testing.T) {
 		name   string
 		change func(r *rig, s show)
 		reason string
-		// moved is the folder below the save path that holds the files of
-		// the torrent after the change.
-		moved string
-		file  string
+		moved  string
+		file   string
 	}{
 		{name: "a rename", change: func(r *rig, s show) {
 			r.renameOnSource(s, episode1, renamed)
 		}, reason: "a file was renamed on seedbox", file: renamed},
 		{name: "a move", change: func(r *rig, s show) {
-			require.NoError(t, r.sync.SetLocation(t.Context(), r.source.ID, []string{s.hash}, filepath.Join(r.srcDir, "moved")))
+			require.NoError(t, r.sync.SetLocation(t.Context(), r.source.ID, []string{s.hash}, filepath.Join(r.srcDir, "moved"), qbittorrent.Actor{Kind: qbittorrent.ActorUser}))
 		}, reason: "a torrent moved on seedbox", moved: "moved/", file: episode1},
 	} {
 		for _, when := range []struct {
@@ -403,7 +397,7 @@ func TestTransferKeepsTheSourceFilesAfterAChangeOnTheSource(t *testing.T) {
 			run  func(r *rig, s show, change func())
 		}{
 			{name: "a removal that resumes after a stop", run: func(r *rig, s show, change func()) {
-				runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: "after:remove from source"}, make(chan *os.Process, 1), false)
+				runCrashChild(t, crash{DB: r.dbPath, Request: r.request(s), At: "after:remove from source"}, newCrashChild(), false)
 				change()
 				r.restart()
 				r.svc.Wait()
@@ -441,12 +435,6 @@ func TestTransferKeepsTheSourceFilesAfterAChangeOnTheSource(t *testing.T) {
 	}
 }
 
-// A file that lands at a path of the copy during the copy stops the
-// Transfer at the rename into place, and the cleanup keeps it. A crash after
-// the cleanup, before qui recorded the end, keeps it too: the cleanup that
-// runs again after the restart does not take it for a file that qui placed,
-// also when qui could not record the files that it placed.
-// regression: #4231
 func TestTransferCleanupKeepsAFileInTheWayAfterACrash(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -461,7 +449,7 @@ func TestTransferCleanupKeepsAFileInTheWayAfterACrash(t *testing.T) {
 			r.seed(s)
 			theirs := filepath.Join(r.dstDir, showName, episode2)
 			plan := crash{DB: r.dbPath, Request: r.request(s), At: "before:failed", InTheWay: theirs, FailSave: tc.failSave}
-			runCrashChild(t, plan, make(chan *os.Process, 1), false)
+			runCrashChild(t, plan, newCrashChild(), false)
 
 			r.restart()
 			r.svc.Wait()
@@ -476,128 +464,6 @@ func TestTransferCleanupKeepsAFileInTheWayAfterACrash(t *testing.T) {
 			require.Equal(t, contents(s, showName), tree(t, r.srcDir))
 		})
 	}
-}
-
-// runCrashChild runs qui in a child process on the database of the rig, and
-// waits until it ends at its crash point, or until the parent kills it. The
-// parent takes the process from child to kill it.
-func runCrashChild(t *testing.T, plan crash, child chan<- *os.Process, killed bool) {
-	t.Helper()
-	env, err := json.Marshal(plan)
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTransferCrashChild$", "-test.count=1", "-test.timeout=60s")
-	cmd.Env = append(os.Environ(), crashEnv+"="+string(env))
-	var output strings.Builder
-	cmd.Stdout, cmd.Stderr = &output, &output
-	require.NoError(t, cmd.Start())
-	child <- cmd.Process
-	err = cmd.Wait()
-
-	exit, ok := errors.AsType[*exec.ExitError](err)
-	require.True(t, ok, "qui never reached the crash point:\n%s", output.String())
-	if killed {
-		// On Windows a killed process exits with code 1, as a failed test does.
-		require.Empty(t, child, "the parent kills qui:\n%s", output.String())
-		return
-	}
-	require.Equal(t, crashed, exit.ExitCode(), output.String())
-}
-
-// TestTransferCrashChild is the qui that TestTransferResumesAfterACrash
-// ends. It runs the Transfer on the database of the parent, against the
-// stubs of the parent.
-func TestTransferCrashChild(t *testing.T) {
-	env := os.Getenv(crashEnv)
-	if env == "" {
-		t.Skip("runs only as the child of TestTransferResumesAfterACrash")
-	}
-	var plan crash
-	require.NoError(t, json.Unmarshal([]byte(env), &plan))
-	db := openDB(t, plan.DB)
-	d := &disk{Backend: local.NewBackend(), unconfirmed: plan.Unconfirmed, damage: plan.Damage}
-	deps, _, _ := wire(t, db, d, func() time.Time { return clock })
-	at := crashAt{Querier: db, fail: plan.FailSave}
-	switch kind, value, _ := strings.Cut(plan.At, ":"); kind {
-	case "before":
-		at.before = value
-	case "after":
-		at.after = value
-	case "write":
-		n, err := strconv.Atoi(value)
-		require.NoError(t, err)
-		writes := 0
-		d.onWrite = func(string) {
-			if writes++; writes == n {
-				os.Exit(crashed)
-			}
-		}
-	}
-	if plan.InTheWay != "" {
-		put := sync.OnceFunc(func() { require.NoError(t, os.WriteFile(plan.InTheWay, []byte("theirs"), 0o600)) })
-		d.onWrite = func(string) { put() }
-	}
-	store, err := transfer.NewStore(t.Context(), at)
-	require.NoError(t, err)
-	deps.Store = store
-	exportPolls(&deps.Config)
-
-	svc := transfer.NewService(t.Context(), deps)
-	t.Cleanup(func() { closeService(t, svc) })
-	ids := make(chan int64, 1)
-	if plan.Cancel {
-		cancel := sync.OnceFunc(func() { require.NoError(t, svc.Cancel(t.Context(), <-ids)) })
-		d.onWrite = func(string) { cancel() }
-	}
-	switch {
-	case plan.Export != nil:
-		_, _, err = svc.Export(t.Context(), *plan.Export)
-	case !plan.Resume:
-		var id int64
-		id, err = svc.Start(t.Context(), plan.Request)
-		ids <- id
-	}
-	require.NoError(t, err)
-	svc.Wait()
-}
-
-// crashAt ends the process at the save that records a step: before the save
-// or right after it. It fails the save that records the step fail.
-type crashAt struct {
-	dbinterface.Querier
-	before, after, fail string
-}
-
-func (c crashAt) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	last := lastStep(query, args)
-	if last != "" && last == c.before {
-		os.Exit(crashed)
-	}
-	if last != "" && last == c.fail {
-		return nil, errors.New("the database is locked")
-	}
-	res, err := c.Querier.ExecContext(ctx, query, args...)
-	if last != "" && last == c.after {
-		os.Exit(crashed)
-	}
-	return res, err
-}
-
-// lastStep returns the last step of a save of a Transfer.
-func lastStep(query string, args []any) string {
-	if !strings.Contains(query, "steps_json") || len(args) < 2 {
-		return ""
-	}
-	text, ok := args[1].(string)
-	if !ok {
-		return ""
-	}
-	var steps []transfer.Step
-	if err := json.Unmarshal([]byte(text), &steps); err != nil || len(steps) == 0 {
-		return ""
-	}
-	return steps[len(steps)-1].Name
 }
 
 func countSteps(record *transfer.Record, name string) int {

@@ -5,50 +5,99 @@
 
 import { crossSeedRoutesKey } from "@/hooks/useCrossSeedRoutes"
 import { api } from "@/lib/api"
+import { getBootCacheGeneration, readCachedInstances, saveCachedInstances } from "@/lib/boot-cache"
+import { formatErrorMessage } from "@/lib/format-error-message"
+import { connectionTestReason, markInstanceConnected } from "@/lib/instances"
+import { patchCache } from "@/lib/optimistic"
 import type { InstanceFormData, InstanceResponse } from "@/types"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { useTranslation } from "react-i18next"
+import { queryOptions, useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query"
+import i18n from "@/i18n"
 import { toast } from "sonner"
 
-/** The key of the status save, so that a list can read the ids of the instances that it still runs for. */
+export const instancesKey = ["instances"] as const
 export const instanceStatusKey = ["instances", "status"] as const
+export const instanceTestKey = ["instances", "test"] as const
+
+export const instancesQuery = queryOptions({
+  queryKey: instancesKey,
+  queryFn: async () => {
+    const generation = getBootCacheGeneration()
+    const data = await api.getInstances()
+    saveCachedInstances(data, generation)
+    return data
+  },
+  initialData: () => readCachedInstances(),
+  initialDataUpdatedAt: 0,
+})
+
+interface ConnectionTest {
+  id: number
+  announce: "always" | "failure"
+}
+
+const checkingOf = (variables: unknown) => typeof variables === "object" && variables !== null && "id" in variables && typeof variables.id === "number" ? variables.id : undefined
+
+export function useInstancesChecking(): ReadonlySet<number> {
+  const testing = useMutationState({ filters: { mutationKey: instanceTestKey, status: "pending" }, select: (mutation) => checkingOf(mutation.state.variables) })
+  const toggling = useMutationState({ filters: { mutationKey: instanceStatusKey, status: "pending" }, select: (mutation) => checkingOf(mutation.state.variables) })
+  return new Set([...testing, ...toggling].filter((id) => id !== undefined))
+}
 
 export function useInstances() {
   const queryClient = useQueryClient()
-  const { t } = useTranslation("instances")
+  const t = (key: string) => i18n.t(key, { ns: "instances" })
 
-  const { data: instances, isLoading, error } = useQuery({
-    queryKey: ["instances"],
-    queryFn: () => api.getInstances(),
-    // Instance list rarely changes; real-time connection status now comes from SSE
-    refetchInterval: 2 * 60 * 1000, // Refetch every 2 minutes
+  const { data: instances, dataUpdatedAt, isLoading, isFetching, error, refetch } = useQuery({ ...instancesQuery, refetchInterval: 2 * 60 * 1000 })
+  const isBootSnapshot = Boolean(instances && dataUpdatedAt === 0)
+  const preserveBootTimestamp = () =>
+    queryClient.getQueryState(instancesKey)?.dataUpdatedAt === 0 ? { updatedAt: 0 } : undefined
+
+  const writeConnected = async (id: number, connected: boolean) => {
+    await queryClient.cancelQueries({ queryKey: instancesKey, exact: true })
+    queryClient.setQueryData<InstanceResponse[]>(
+      instancesKey,
+      (old) => old && markInstanceConnected(old, id, connected),
+      preserveBootTimestamp()
+    )
+  }
+
+  const testMutation = useMutation<{ connected: boolean; message: string }, Error, ConnectionTest>({
+    mutationKey: instanceTestKey,
+    mutationFn: ({ id }) => api.testConnection(id),
+    onSuccess: async (result, { id, announce }) => {
+      await writeConnected(id, result.connected)
+      const reason = connectionTestReason(result)
+      if (!result.connected) {
+        toast.error(t("card.toast.testFailedTitle"), { description: reason ? formatErrorMessage(reason) : t("card.toast.testFailedDescription") })
+      } else if (announce === "always") {
+        toast.success(t("card.toast.testSuccessTitle"), { description: t("card.toast.testSuccessDescription") })
+      }
+    },
+    onError: async (testError, { id }) => {
+      await writeConnected(id, false)
+      toast.error(t("card.toast.testFailedTitle"), { description: formatErrorMessage(testError.message) })
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: instancesKey }),
   })
+
+  const checkConnection = (instance: InstanceResponse, announce: ConnectionTest["announce"]) => {
+    if (instance.isActive) testMutation.mutate({ id: instance.id, announce })
+  }
 
   const createMutation = useMutation({
     mutationFn: (data: InstanceFormData) => api.createInstance(data),
-    onSuccess: async (newInstance) => {
-      // Immediately add the new instance to cache
-      queryClient.setQueryData<InstanceResponse[]>(["instances"], (old) => {
-        if (!old) return [newInstance]
-        return [...old.filter(i => i.id !== newInstance.id), newInstance]
-      })
-
-      // Test connection immediately to get actual status
-      try {
-        const status = await api.testConnection(newInstance.id)
-        // Update the instance with the actual connection status
-        queryClient.setQueryData<InstanceResponse[]>(["instances"], (old) => {
-          if (!old) return []
-          return old.map(i =>
-            i.id === newInstance.id? { ...i, connected: status.connected }: i
-          )
-        })
-      } catch (error) {
-        console.error("Failed to test connection after creation:", error)
+    onSuccess: (newInstance) => {
+      const bootOption = preserveBootTimestamp()
+      const hadExistingRows = (queryClient.getQueryData<InstanceResponse[]>(instancesKey)?.length ?? 0) > 0
+      queryClient.setQueryData<InstanceResponse[]>(
+        instancesKey,
+        (old) => [...(old ?? []).filter(i => i.id !== newInstance.id), newInstance],
+        hadExistingRows ? bootOption : undefined
+      )
+      if (hadExistingRows && bootOption) {
+        void queryClient.invalidateQueries({ queryKey: instancesKey })
       }
-
-      // Invalidate to ensure consistency with backend
-      queryClient.invalidateQueries({ queryKey: ["instances"] })
+      checkConnection(newInstance, "always")
     },
   })
 
@@ -57,72 +106,58 @@ export function useInstances() {
       id: number
       data: Partial<InstanceFormData>
     }) => api.updateInstance(id, data),
-    onSuccess: async (updatedInstance) => {
-      // Immediately update the instance in cache, preserving only the connected
-      // flag to avoid UI flicker (testConnection will refresh it)
-      queryClient.setQueryData<InstanceResponse[]>(["instances"], (old) => {
+    onSuccess: (updatedInstance) => {
+      const bootOption = preserveBootTimestamp()
+      const hadOtherRows = queryClient.getQueryData<InstanceResponse[]>(instancesKey)?.some(i => i.id !== updatedInstance.id) ?? false
+      queryClient.setQueryData<InstanceResponse[]>(instancesKey, (old) => {
         if (!old) return [updatedInstance]
-        return old.map(i => i.id === updatedInstance.id? { ...updatedInstance, connected: i.connected }: i)
-      })
-
-      // Test connection immediately to get actual status
-      try {
-        const status = await api.testConnection(updatedInstance.id)
-        // Update the instance with the actual connection status
-        queryClient.setQueryData<InstanceResponse[]>(["instances"], (old) => {
-          if (!old) return []
-          return old.map(i =>
-            i.id === updatedInstance.id? { ...i, connected: status.connected }: i
-          )
-        })
-      } catch (error) {
-        console.error("Failed to test connection after update:", error)
-      }
-
-      // Invalidate to ensure consistency with backend
-      queryClient.invalidateQueries({ queryKey: ["instances"] })
+        return old.map(i => i.id === updatedInstance.id ? { ...updatedInstance, connected: i.connected } : i)
+      }, hadOtherRows ? bootOption : undefined)
+      checkConnection(updatedInstance, "failure")
     },
   })
 
-  const statusMutation = useMutation<InstanceResponse, Error, { id: number; isActive: boolean }, { previousInstances?: InstanceResponse[] }>({
+  const statusMutation = useMutation<InstanceResponse, Error, { id: number; isActive: boolean }, { previousInstances?: InstanceResponse[]; wasBootSnapshot: boolean }>({
     mutationKey: instanceStatusKey,
     mutationFn: ({ id, isActive }) => api.updateInstanceStatus(id, isActive),
     onMutate: async ({ id, isActive }) => {
-      await queryClient.cancelQueries({ queryKey: ["instances"] })
-      const previousInstances = queryClient.getQueryData<InstanceResponse[]>(["instances"])
+      await queryClient.cancelQueries({ queryKey: instancesKey })
+      const previousInstances = queryClient.getQueryData<InstanceResponse[]>(instancesKey)
+      const wasBootSnapshot = queryClient.getQueryState(instancesKey)?.dataUpdatedAt === 0
 
       if (previousInstances) {
-        queryClient.setQueryData<InstanceResponse[]>(["instances"], previousInstances.map(instance =>
+        queryClient.setQueryData<InstanceResponse[]>(instancesKey, previousInstances.map(instance =>
           instance.id === id? {
             ...instance,
             isActive,
             connected: false,
             connectionStatus: isActive ? "" : "disabled",
           }: instance
-        ))
+        ), wasBootSnapshot ? { updatedAt: 0 } : undefined)
       }
 
-      return { previousInstances }
+      return { previousInstances, wasBootSnapshot }
     },
     onError: (_error, _variables, context) => {
       if (context?.previousInstances) {
-        queryClient.setQueryData(["instances"], context.previousInstances)
+        const currentUpdatedAt = queryClient.getQueryState(instancesKey)?.dataUpdatedAt
+        if (context.wasBootSnapshot && currentUpdatedAt !== undefined && currentUpdatedAt !== 0) return
+        queryClient.setQueryData(instancesKey, context.previousInstances, context.wasBootSnapshot ? { updatedAt: 0 } : undefined)
       }
     },
     onSuccess: (updatedInstance) => {
-      queryClient.setQueryData<InstanceResponse[]>(["instances"], (instances) => {
-        if (!instances) return [updatedInstance]
-        return instances.map(instance => instance.id === updatedInstance.id ? updatedInstance : instance)
-      })
+      queryClient.setQueryData<InstanceResponse[]>(instancesKey, (cached) => {
+        if (!cached) return [updatedInstance]
+        return cached.map(instance => instance.id === updatedInstance.id ? updatedInstance : instance)
+      }, preserveBootTimestamp())
+      checkConnection(updatedInstance, "failure")
     },
     onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["instances"] })
+      queryClient.invalidateQueries({ queryKey: instancesKey })
     },
   })
 
   const deleteMutation = useMutation({
-    // The history delete needs Settings: write, so it is a second request. When
-    // it fails, the instance is gone and a part of its history can stay.
     mutationFn: async ({ id, deleteHistory }: { id: number; name: string; deleteHistory?: boolean }) => {
       await api.deleteInstance(id)
       if (deleteHistory) {
@@ -134,12 +169,11 @@ export function useInstances() {
       }
       return { historyError: undefined }
     },
-    onSuccess: ({ historyError }) => {
-      queryClient.invalidateQueries({ queryKey: ["instances"] })
-      // The delete removes each route to or from the instance.
+    onSuccess: async ({ historyError }, { id }) => {
+      await patchCache<InstanceResponse[]>(queryClient, instancesKey, (cached) => cached.filter(instance => instance.id !== id))
+      queryClient.invalidateQueries({ queryKey: instancesKey })
       queryClient.invalidateQueries({ queryKey: crossSeedRoutesKey })
       queryClient.invalidateQueries({ queryKey: ["transfer-history"] })
-      // This callback runs also when the dialog that removed the instance is gone.
       if (historyError) {
         toast.error(t("deleteHistory.failed"), {
           description: historyError instanceof Error ? historyError.message : undefined,
@@ -148,16 +182,13 @@ export function useInstances() {
     },
   })
 
-  const testConnectionMutation = useMutation({
-    mutationFn: (id: number) => api.testConnection(id),
-  })
-
-  const reorderMutation = useMutation<InstanceResponse[], Error, number[], { previousInstances?: InstanceResponse[] }>({
+  const reorderMutation = useMutation<InstanceResponse[], Error, number[], { previousInstances?: InstanceResponse[]; wasBootSnapshot: boolean }>({
     mutationFn: (instanceIds: number[]) => api.reorderInstances(instanceIds),
     onMutate: async (instanceIds) => {
-      await queryClient.cancelQueries({ queryKey: ["instances"] })
+      await queryClient.cancelQueries({ queryKey: instancesKey })
 
-      const previousInstances = queryClient.getQueryData<InstanceResponse[]>(["instances"])
+      const previousInstances = queryClient.getQueryData<InstanceResponse[]>(instancesKey)
+      const wasBootSnapshot = queryClient.getQueryState(instancesKey)?.dataUpdatedAt === 0
       if (previousInstances) {
         const instanceMap = new Map(previousInstances.map(instance => [instance.id, instance]))
         const reorderedInstances = instanceIds
@@ -169,39 +200,43 @@ export function useInstances() {
           .filter((instance): instance is InstanceResponse => instance !== null)
 
         if (reorderedInstances.length === previousInstances.length) {
-          queryClient.setQueryData<InstanceResponse[]>(["instances"], reorderedInstances)
+          queryClient.setQueryData<InstanceResponse[]>(instancesKey, reorderedInstances, wasBootSnapshot ? { updatedAt: 0 } : undefined)
         }
       }
 
-      return { previousInstances }
+      return { previousInstances, wasBootSnapshot }
     },
     onError: (_error, _instanceIds, context) => {
       if (context?.previousInstances) {
-        queryClient.setQueryData(["instances"], context.previousInstances)
+        const currentUpdatedAt = queryClient.getQueryState(instancesKey)?.dataUpdatedAt
+        if (context.wasBootSnapshot && currentUpdatedAt !== undefined && currentUpdatedAt !== 0) return
+        queryClient.setQueryData(instancesKey, context.previousInstances, context.wasBootSnapshot ? { updatedAt: 0 } : undefined)
       }
     },
     onSuccess: (data) => {
-      queryClient.setQueryData<InstanceResponse[]>(["instances"], data)
+      queryClient.setQueryData<InstanceResponse[]>(instancesKey, data)
     },
     onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["instances"] })
+      queryClient.invalidateQueries({ queryKey: instancesKey })
     },
   })
 
   const updatingStatusId = statusMutation.isPending? statusMutation.variables?.id ?? null: null
 
   return {
-    instances: instances as InstanceResponse[] | undefined,
+    instances,
+    isBootSnapshot,
     isLoading,
+    isFetching,
     error,
+    refetch,
     createInstance: createMutation.mutate,
     updateInstance: updateMutation.mutate,
     deleteInstance: deleteMutation.mutate,
-    testConnection: testConnectionMutation.mutateAsync,
+    testConnection: (id: number) => testMutation.mutate({ id, announce: "always" }),
     isCreating: createMutation.isPending,
     isUpdating: updateMutation.isPending,
     isDeleting: deleteMutation.isPending,
-    isTesting: testConnectionMutation.isPending,
     reorderInstances: reorderMutation.mutate,
     reorderInstancesAsync: reorderMutation.mutateAsync,
     isReordering: reorderMutation.isPending,

@@ -4,37 +4,14 @@
  */
 
 import { describe, expect, it, vi } from "vitest"
-import type { QueryClient, QueryKey } from "@tanstack/react-query"
-import type { ActivityEvent } from "@/types"
+import { QueryClient, type QueryKey } from "@tanstack/react-query"
+import { ACTIVITY_EVENT_KIND_VALUES, type ActivityEvent } from "@/types"
 import {
   ACTIVITY_FEATURE_PREFIXES,
   activityQueryKeys,
   invalidateAllActivity,
   invalidateForActivity
 } from "@/lib/activity-invalidation"
-
-// Every activity kind the backend can emit. The `satisfies` check is compiler-
-// enforced exhaustiveness: adding a kind to the ActivityEvent union without listing
-// it here fails to compile, so the drift-guard test below can never silently miss a
-// kind (and thus a feed family left out of ACTIVITY_FEATURE_PREFIXES).
-const ALL_KINDS_MAP = {
-  "backup.run": true,
-  "dirscan.run": true,
-  "orphanscan.run": true,
-  "discscan.run": true,
-  "crossseed.status": true,
-  "crossseed.search": true,
-  "reannounce.activity": true,
-  "automation.activity": true,
-  "indexer.activity": true,
-  "search.history": true,
-  "tracker.icons": true,
-  "theme.settings": true,
-  "theme.custom": true,
-  "client.settings": true,
-} satisfies Record<ActivityEvent["kind"], true>
-
-const ALL_KINDS = Object.keys(ALL_KINDS_MAP) as ActivityEvent["kind"][]
 
 function isPrefixOf(prefix: QueryKey, key: QueryKey): boolean {
   return prefix.length <= key.length && prefix.every((segment, i) => segment === key[i])
@@ -46,38 +23,62 @@ function ev(partial: Partial<ActivityEvent> & Pick<ActivityEvent, "kind">): Acti
 
 describe("activityQueryKeys", () => {
   it("scopes instance-keyed feeds by instanceId when present", () => {
-    expect(activityQueryKeys(ev({ kind: "backup.run", instanceId: 5 }))).toEqual([["instance-backups", 5]])
+    expect(activityQueryKeys(ev({ kind: "backup.run", instanceId: 5 }))).toEqual([["instance-backups", 5], ["nav-status"]])
     expect(activityQueryKeys(ev({ kind: "orphanscan.run", instanceId: 3 }))).toEqual([["orphan-scan", 3]])
     expect(activityQueryKeys(ev({ kind: "discscan.run", instanceId: 3, resourceId: "7" }))).toEqual([["disc-scans", 3]])
     expect(activityQueryKeys(ev({ kind: "reannounce.activity", instanceId: 9 }))).toEqual([["instance-reannounce-activity", 9]])
-    expect(activityQueryKeys(ev({ kind: "automation.activity", instanceId: 2 }))).toEqual([["automation-activity", 2]])
+    expect(activityQueryKeys(ev({ kind: "automation.activity", instanceId: 2 }))).toEqual([["automation-activity", 2], ["workflow-suggestions", 2], ["nav-status"]])
   })
 
   it("falls back to the feature prefix when no instanceId is present", () => {
-    expect(activityQueryKeys(ev({ kind: "backup.run" }))).toEqual([["instance-backups"]])
+    expect(activityQueryKeys(ev({ kind: "backup.run" }))).toEqual([["instance-backups"], ["nav-status"]])
     expect(activityQueryKeys(ev({ kind: "orphanscan.run" }))).toEqual([["orphan-scan"]])
   })
 
   it("keys dir-scan by directory id carried in resourceId", () => {
     expect(activityQueryKeys(ev({ kind: "dirscan.run", resourceId: "42" }))).toEqual([["dir-scan", "directory", 42]])
-    // No resourceId -> whole feature prefix.
     expect(activityQueryKeys(ev({ kind: "dirscan.run" }))).toEqual([["dir-scan"]])
   })
 
-  it("invalidates both cross-seed search keys for a search event", () => {
+  it("loads again the search status, the Library run lists, and the live Library queries for a search event", () => {
     expect(activityQueryKeys(ev({ kind: "crossseed.search" }))).toEqual([
       ["cross-seed", "search-status"],
-      ["cross-seed", "search-runs"],
+      ["cross-seed", "search-runs", "list"],
+      ["cross-seed", "search-runs", "live"],
+    ])
+    expect(activityQueryKeys(ev({ kind: "crossseed.search", instanceId: 3 }))).toEqual([
+      ["cross-seed", "search-status"],
+      ["cross-seed", "search-runs", "list", 3],
+      ["cross-seed", "search-runs", "live"],
     ])
   })
 
   it("uses global prefixes for global feeds", () => {
-    expect(activityQueryKeys(ev({ kind: "crossseed.status" }))).toEqual([["cross-seed", "status"]])
+    expect(activityQueryKeys(ev({ kind: "crossseed.status" }))).toEqual([["cross-seed", "status"], ["cross-seed", "runs", "list"], ["cross-seed", "runs", "live"]])
     expect(activityQueryKeys(ev({ kind: "search.history" }))).toEqual([["searchHistory"]])
     expect(activityQueryKeys(ev({ kind: "indexer.activity" }))).toEqual([["indexer-activity"]])
     expect(activityQueryKeys(ev({ kind: "tracker.icons" }))).toEqual([["tracker-icons"]])
     expect(activityQueryKeys(ev({ kind: "theme.settings" }))).toEqual([["theme-settings"]])
     expect(activityQueryKeys(ev({ kind: "theme.custom" }))).toEqual([["custom-themes"]])
+  })
+
+  it("refreshes only the matching history and run when a recheck finishes", () => {
+    expect(activityQueryKeys(ev({ kind: "runhistory.results", resourceId: "rss:42" }))).toEqual([["cross-seed", "runs", "live", 42]])
+    expect(activityQueryKeys(ev({ kind: "runhistory.results", resourceId: "library:7" }))).toEqual([["cross-seed", "search-runs", "live", 7]])
+    expect(activityQueryKeys(ev({ kind: "runhistory.results", resourceId: "rss:7:recheck" }))).toEqual([
+      ["cross-seed", "runs", "list"],
+      ["cross-seed", "runs", "results", 7],
+    ])
+    expect(activityQueryKeys(ev({ kind: "runhistory.results", resourceId: "library:7:recheck" }))).toEqual([
+      ["cross-seed", "search-runs", "list"],
+      ["cross-seed", "search-runs", "results", 7],
+    ])
+    expect(activityQueryKeys(ev({ kind: "runhistory.results", resourceId: "rss:x" }))).toEqual([
+      ["cross-seed", "runs", "list"],
+      ["cross-seed", "runs", "live"],
+      ["cross-seed", "search-runs", "list"],
+      ["cross-seed", "search-runs", "live"],
+    ])
   })
 
   it("returns nothing for an unknown kind", () => {
@@ -92,11 +93,12 @@ describe("invalidateForActivity", () => {
 
     invalidateForActivity(queryClient, ev({ kind: "crossseed.search" }))
 
-    expect(invalidateQueries).toHaveBeenCalledTimes(2)
+    expect(invalidateQueries).toHaveBeenCalledTimes(3)
     const calledKeys = invalidateQueries.mock.calls.map(([arg]) => (arg as { queryKey: QueryKey }).queryKey)
     expect(calledKeys).toEqual([
       ["cross-seed", "search-status"],
-      ["cross-seed", "search-runs"],
+      ["cross-seed", "search-runs", "list"],
+      ["cross-seed", "search-runs", "live"],
     ])
   })
 
@@ -110,8 +112,8 @@ describe("invalidateForActivity", () => {
 
 describe("invalidateAllActivity", () => {
   it("invalidates every activity feature prefix exactly once", () => {
-    const invalidateQueries = vi.fn()
-    const queryClient = { invalidateQueries } as unknown as QueryClient
+    const queryClient = new QueryClient()
+    const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries")
 
     invalidateAllActivity(queryClient)
 
@@ -120,11 +122,8 @@ describe("invalidateAllActivity", () => {
     expect(calledKeys).toEqual(ACTIVITY_FEATURE_PREFIXES)
   })
 
-  // Drift guard: reconnect reconciliation must cover every kind. If a new kind maps
-  // to a key family not represented in ACTIVITY_FEATURE_PREFIXES, a missed event on
-  // that feed would never reconcile on reconnect.
   it("covers the key family of every activity kind", () => {
-    for (const kind of ALL_KINDS) {
+    for (const kind of ACTIVITY_EVENT_KIND_VALUES) {
       const keys = activityQueryKeys(ev({ kind }))
       expect(keys.length).toBeGreaterThan(0)
       for (const key of keys) {

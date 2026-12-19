@@ -4,6 +4,7 @@
 package qbittorrent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -16,40 +17,23 @@ import (
 	"github.com/autobrr/qui/internal/fsops"
 )
 
-// categoryVersionTTL is how long an instance's version answer is reused, since
-// reading it costs a request.
 const categoryVersionTTL = time.Minute
 
-// InstanceFolders are the folders qBittorrent saves and downloads into for one
-// instance, in the dialect of its backend. Each list is sorted.
 type InstanceFolders struct {
-	DefaultSavePath string
-	// DownloadPath is "" when it is turned off.
+	DefaultSavePath     string
 	DownloadPath        string
 	CategorySaveFolders []string
-	// DownloadFolders are each category's download folder.
-	DownloadFolders []string
-	// MonitoredFolders are each monitored folder and its custom save path.
-	MonitoredFolders []string
+	DownloadFolders     []string
+	MonitoredFolders    []string
 }
 
-// categoryVersion is what an instance's qBittorrent version says about
-// category folders.
 type categoryVersion struct {
-	// rule is the rule with subcategories on.
-	rule CategoryPathRule
-	// optional: the use_subcategories preference can turn nesting off
-	// (qBittorrent 5.0 and 5.1). 5.2 dropped it and always nests.
-	optional bool
-	at       time.Time
+	rule               CategoryPathRule
+	subcategorySetting bool
+	removesToParent    bool
+	at                 time.Time
 }
 
-// InstanceFolders reads the preferences and the categories from qBittorrent,
-// not from the cache, so a change in its WebUI is seen on the next call. The
-// cache can also name a folder qBittorrent no longer uses: before WebAPI
-// 2.11.10 a partial maindata update never reports a category going back to
-// inherit its download path. It fails rather than return a short list, which
-// would leave a folder qBittorrent saves into to be removed.
 func (sm *SyncManager) InstanceFolders(ctx context.Context, d fsops.PathDialect, instanceID int) (InstanceFolders, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -59,7 +43,7 @@ func (sm *SyncManager) InstanceFolders(ctx context.Context, d fsops.PathDialect,
 	if err != nil {
 		return InstanceFolders{}, fmt.Errorf("failed to read qBittorrent preferences: %w", err)
 	}
-	categories, err := client.GetCategoriesCtx(ctx)
+	categories, err := client.api.GetCategoriesCtx(ctx)
 	if err != nil {
 		return InstanceFolders{}, fmt.Errorf("failed to read qBittorrent categories: %w", err)
 	}
@@ -70,9 +54,6 @@ func (sm *SyncManager) InstanceFolders(ctx context.Context, d fsops.PathDialect,
 	return instanceFolders(d, prefs, categories, version.ruleFor(prefs))
 }
 
-// CategoryPathRule is the rule an instance's qBittorrent names category
-// folders with under prefs, the same read the caller takes the default save
-// path from.
 func (sm *SyncManager) CategoryPathRule(ctx context.Context, instanceID int, prefs *qbt.AppPreferences) (CategoryPathRule, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -85,38 +66,163 @@ func (sm *SyncManager) CategoryPathRule(ctx context.Context, instanceID int, pre
 	return version.ruleFor(prefs), nil
 }
 
-// CategorySaveFolder is the folder where qBittorrent saves a torrent of
-// category under automatic management, with the categories read from
-// qBittorrent and prefs the read the caller takes the default save path
-// from. A category that qBittorrent lacks resolves as qBittorrent creates it.
-func (sm *SyncManager) CategorySaveFolder(ctx context.Context, d fsops.PathDialect, instanceID int, prefs *qbt.AppPreferences, category string) (string, error) {
+func (sm *SyncManager) CategorySaveFolders(ctx context.Context, d fsops.PathDialect, instanceID int, prefs *qbt.AppPreferences) (func(category string) string, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
-		return "", fmt.Errorf("failed to get client: %w", err)
+		return nil, fmt.Errorf("failed to get client: %w", err)
 	}
-	categories, err := client.GetCategoriesCtx(ctx)
+	categories, err := client.api.GetCategoriesCtx(ctx)
 	if err != nil {
-		return "", fmt.Errorf("failed to read qBittorrent categories: %w", err)
+		return nil, fmt.Errorf("failed to read qBittorrent categories: %w", err)
 	}
 	version, err := sm.categoryVersion(ctx, client, instanceID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return CategorySavePath(d, category, categories, d.Clean(prefs.SavePath), version.ruleFor(prefs)), nil
+	root, rule := d.Clean(prefs.SavePath), version.ruleFor(prefs)
+	return func(category string) string {
+		return CategorySavePath(d, category, categories, root, rule)
+	}, nil
 }
 
-// ruleFor applies the use_subcategories preference, which turns nesting off
-// on the versions where it is optional.
+func (sm *SyncManager) categoryOwnFolders(ctx context.Context, instanceID int) (func(category string) string, error) {
+	_, owner, err := sm.getClientAndSyncManager(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	categories := readCategories(owner, false)
+	return func(category string) string {
+		return categories[category].SavePath
+	}, nil
+}
+
+func (sm *SyncManager) editKeepsCategoryPaths(ctx context.Context, instanceID int, change Change) bool {
+	if change.Kind != ChangeEditCategory || change.KeepSavePath {
+		return false
+	}
+	client, owner, err := sm.getClientAndSyncManager(ctx, instanceID)
+	if err != nil || editChangesDownloadPath(client, change) {
+		return false
+	}
+	category, ok := readCategories(owner, false)[change.EditedCategory]
+	return ok && sameCategorySavePath(category.SavePath, change.Path)
+}
+
+func editChangesDownloadPath(client *Client, change Change) bool {
+	return change.EditDownloadPath || !change.KeepDownloadPath && !client.Supports(CapPartialCategoryEdit)
+}
+
+func (sm *SyncManager) subcategoriesOff(ctx context.Context, instanceID int) bool {
+	client, err := sm.clientPool.GetClient(ctx, instanceID)
+	if err != nil {
+		return false
+	}
+	prefs, err := client.refreshAppPreferences(ctx)
+	if err != nil {
+		return false
+	}
+	version, err := sm.categoryVersion(ctx, client, instanceID)
+	return err == nil && version.subcategoriesOff(prefs)
+}
+
+func sameCategorySavePath(current, edited string) bool {
+	if current == "" || edited == "" {
+		return current == edited
+	}
+	d := fsops.ClientPaths(current)
+	return d.Clean(current) == d.Clean(edited)
+}
+
+func (sm *SyncManager) categoryChangeStays(ctx context.Context, instanceID int, change Change) (func(*qbt.Torrent) bool, bool) {
+	client, owner, err := sm.getClientAndSyncManager(ctx, instanceID)
+	if err != nil {
+		return nil, false
+	}
+	categories := readCategories(owner, false)
+	if change.Kind == ChangeEditCategory {
+		if _, ok := categories[change.EditedCategory]; !ok {
+			return nil, false
+		}
+	}
+	prefs, err := client.refreshAppPreferences(ctx)
+	if err != nil {
+		return nil, false
+	}
+	relocates := prefs.CategoryChangedTmmEnabled
+	if change.Kind == ChangeRemoveCategories {
+		relocates = prefs.TorrentChangedTmmEnabled
+	}
+	if !relocates {
+		return func(*qbt.Torrent) bool { return true }, true
+	}
+	version, err := sm.categoryVersion(ctx, client, instanceID)
+	if err != nil {
+		return nil, false
+	}
+	rule := version.ruleFor(prefs)
+
+	if change.Kind == ChangeRemoveCategories {
+		if prefs.SavePath == "" {
+			return nil, false
+		}
+		return func(t *qbt.Torrent) bool {
+			if t.Progress < 1 {
+				return false
+			}
+			d := fsops.ClientPaths(cmp.Or(t.SavePath, prefs.SavePath))
+			defaultSave := d.Clean(prefs.SavePath)
+			from := CategorySavePath(d, t.Category, categories, defaultSave, rule)
+			return !slices.ContainsFunc(categoriesAfterEachRemoval(t.Category, change.Categories, version.removesToParent, rule), func(category string) bool {
+				return CategorySavePath(d, category, categories, defaultSave, rule) != from
+			})
+		}, true
+	}
+
+	updated := maps.Clone(categories)
+	edited := updated[change.EditedCategory]
+	if !change.KeepSavePath {
+		edited.SavePath = change.Path
+	}
+	updated[change.EditedCategory] = edited
+	downloadPathChanges := editChangesDownloadPath(client, change)
+	return func(t *qbt.Torrent) bool {
+		if downloadPathChanges && t.Progress < 1 {
+			return false
+		}
+		d := fsops.ClientPaths(cmp.Or(t.SavePath, prefs.SavePath, categories[change.EditedCategory].SavePath, edited.SavePath))
+		defaultSave := d.Clean(prefs.SavePath)
+		before := CategorySavePath(d, t.Category, categories, defaultSave, rule)
+		after := CategorySavePath(d, t.Category, updated, defaultSave, rule)
+		return before == after
+	}, true
+}
+
+func categoriesAfterEachRemoval(category string, removed []string, toParent bool, rule CategoryPathRule) []string {
+	var steps []string
+	for _, name := range removed {
+		if inCategoryTree(category, name) {
+			category = ""
+			if toParent {
+				category = parentCategory(name, rule)
+			}
+			steps = append(steps, category)
+		}
+	}
+	return steps
+}
+
 func (v categoryVersion) ruleFor(prefs *qbt.AppPreferences) CategoryPathRule {
 	rule := v.rule
-	if v.optional && !prefs.UseSubcategories {
+	if v.subcategoriesOff(prefs) {
 		rule.Nest = false
 	}
 	return rule
 }
 
-// categoryVersion reuses an instance's version answer for categoryVersionTTL.
-// An error is not kept, so the next call asks again.
+func (v categoryVersion) subcategoriesOff(prefs *qbt.AppPreferences) bool {
+	return v.subcategorySetting && !prefs.UseSubcategories
+}
+
 func (sm *SyncManager) categoryVersion(ctx context.Context, client *Client, instanceID int) (categoryVersion, error) {
 	expired := func(_ int, v categoryVersion) bool { return time.Since(v.at) >= categoryVersionTTL }
 	sm.categoryVersionsMu.Lock()
@@ -125,29 +231,23 @@ func (sm *SyncManager) categoryVersion(ctx context.Context, client *Client, inst
 		sm.categoryVersionsMu.Unlock()
 		return v, nil
 	}
-	// An expired entry is never served, so drop them all, which also drops
-	// the entries of instances that no longer ask.
 	maps.DeleteFunc(sm.categoryVersions, expired)
 	sm.categoryVersionsMu.Unlock()
 
-	// A client that keeps syncing skips health checks, so after an in-place
-	// upgrade from 4.6 its cached capabilities would still say "flat".
 	if err := client.RefreshCapabilities(ctx); err != nil {
 		return categoryVersion{}, fmt.Errorf("failed to refresh qBittorrent capabilities: %w", err)
 	}
-	// Read the capabilities before the platform lookup: its app info refresh
-	// reads the version again, and a failed read there makes it unknown.
 	nests := client.Supports(CapCategorySavePathNesting)
 	fileNames := client.Supports(CapCategoryFileNames)
-	optional := nests && !client.Supports(CapSubcategoriesAlwaysEnabled)
 	platform, err := categoryFolderPlatform(ctx, client, fileNames)
 	if err != nil {
 		return categoryVersion{}, err
 	}
 	v = categoryVersion{
-		rule:     CategoryPathRule{Nest: nests, FileName: fileNames, Platform: platform, InheritsDownloadPath: nests},
-		optional: optional,
-		at:       time.Now(),
+		rule:               CategoryPathRule{Nest: nests, FileName: fileNames, Platform: platform, InheritsDownloadPath: nests},
+		subcategorySetting: client.Supports(CapSubcategories) && !client.Supports(CapSubcategoriesAlwaysEnabled),
+		removesToParent:    client.Supports(CapRemoveCategoryToParent),
+		at:                 time.Now(),
 	}
 
 	sm.categoryVersionsMu.Lock()
@@ -159,8 +259,6 @@ func (sm *SyncManager) categoryVersion(ctx context.Context, client *Client, inst
 	return v, nil
 }
 
-// categoryFolderPlatform returns the build platform when it changes the folder
-// name of a category (qBittorrent 5.3+), and "" before that.
 func categoryFolderPlatform(ctx context.Context, client *Client, fileNames bool) (string, error) {
 	if !fileNames {
 		return "", nil
@@ -173,7 +271,6 @@ func categoryFolderPlatform(ctx context.Context, client *Client, fileNames bool)
 }
 
 func instanceFolders(d fsops.PathDialect, prefs *qbt.AppPreferences, categories map[string]qbt.Category, rule CategoryPathRule) (InstanceFolders, error) {
-	// Without the default save path no inheriting category resolves.
 	f := InstanceFolders{DefaultSavePath: d.Clean(prefs.SavePath)}
 	if f.DefaultSavePath == "." {
 		return InstanceFolders{}, errors.New("qBittorrent reported an empty default save path")
@@ -189,8 +286,6 @@ func instanceFolders(d fsops.PathDialect, prefs *qbt.AppPreferences, categories 
 	}
 	for name := range categories {
 		f.CategorySaveFolders = append(f.CategorySaveFolders, CategorySavePath(d, name, categories, f.DefaultSavePath, rule))
-		// A category can have its own download path, or one under the
-		// global download path even when that is turned off.
 		p, ok := CategoryDownloadPath(d, name, categories, prefs.TempPath, prefs.TempPathEnabled, rule)
 		if !ok {
 			continue
@@ -200,8 +295,6 @@ func instanceFolders(d fsops.PathDialect, prefs *qbt.AppPreferences, categories 
 		}
 		f.DownloadFolders = append(f.DownloadFolders, p)
 	}
-	// qBittorrent refuses a relative monitored folder and resolves a relative
-	// custom save path under the default save path.
 	for dir, target := range prefs.ScanDirs {
 		if dir = d.Clean(dir); d.IsAbs(dir) {
 			f.MonitoredFolders = append(f.MonitoredFolders, dir)

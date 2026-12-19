@@ -5,6 +5,7 @@ package externalprograms
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/autobrr/qui/internal/models"
@@ -46,6 +47,24 @@ func TestBuildArguments_Substitution(t *testing.T) {
 	}
 }
 
+func TestBuildArguments_ExpandsOnlyTemplatePlaceholders(t *testing.T) {
+	t.Parallel()
+
+	const template = `"{comment} / {name}" {unknown}`
+	if got := BuildArguments(template, nil); !slices.Equal(got, []string{"{comment} / {name}", "{unknown}"}) {
+		t.Fatalf("without torrent data, expected literal placeholders, got %q", got)
+	}
+	data := map[string]string{
+		"comment": "literal {name}",
+		"name":    "movie {comment}",
+	}
+	got := BuildArguments(template, data)
+	want := []string{"literal {name} / movie {comment}", "{unknown}"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("BuildArguments() = %q, want %q", got, want)
+	}
+}
+
 func TestApplyPathMappings_LongestPrefixWins(t *testing.T) {
 	t.Parallel()
 
@@ -76,7 +95,7 @@ func TestApplyPathMappings_PrefixBoundary(t *testing.T) {
 			mappings: []models.PathMapping{
 				{From: "/data", To: "/mnt/data"},
 			},
-			want: "/data-backup/file.txt", // unchanged
+			want: "/data-backup/file.txt",
 		},
 		{
 			name: "unix: should match exact prefix with subpath",
@@ -100,7 +119,7 @@ func TestApplyPathMappings_PrefixBoundary(t *testing.T) {
 			mappings: []models.PathMapping{
 				{From: `C:\data`, To: `D:\data`},
 			},
-			want: `C:\data-backup\file.txt`, // unchanged
+			want: `C:\data-backup\file.txt`,
 		},
 		{
 			name: "windows: should match exact prefix with subpath",
@@ -110,7 +129,6 @@ func TestApplyPathMappings_PrefixBoundary(t *testing.T) {
 			},
 			want: `D:\data\backup\file.txt`,
 		},
-		// Trailing separator cases
 		{
 			name: "unix: From with trailing slash should match",
 			path: "/data/torrents/file.txt",
@@ -125,7 +143,7 @@ func TestApplyPathMappings_PrefixBoundary(t *testing.T) {
 			mappings: []models.PathMapping{
 				{From: "/data/", To: "/mnt/data/"},
 			},
-			want: "/data-backup/file.txt", // unchanged - doesn't start with "/data/"
+			want: "/data-backup/file.txt",
 		},
 		{
 			name: "unix: root mapping should work",
@@ -149,7 +167,7 @@ func TestApplyPathMappings_PrefixBoundary(t *testing.T) {
 			mappings: []models.PathMapping{
 				{From: `C:\data\`, To: `D:\data\`},
 			},
-			want: `C:\data-backup\file.txt`, // unchanged
+			want: `C:\data-backup\file.txt`,
 		},
 	}
 

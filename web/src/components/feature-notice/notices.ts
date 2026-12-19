@@ -5,8 +5,8 @@
 
 import type { ComponentType } from "react"
 
-import { GroupCopiesNoticePicture } from "@/components/torrents/table/GroupCopiesNoticePicture"
-import { readGroupCopies } from "@/hooks/usePersistedGroupCopies"
+import { hasSentProblemReport } from "@/components/problem-reports/report-sent"
+import { hasCustomDashboardLayout } from "@/hooks/useDashboardLayout"
 import { getDisplayProfiles } from "@/lib/client-settings"
 
 export interface FeatureNoticeEntry {
@@ -14,28 +14,31 @@ export interface FeatureNoticeEntry {
   titleKey: string
   descriptionKey: string
   actionLabelKey: string
-  /** A small drawing of what the feature does, shown above the title. Hide it from screen readers. */
   Picture?: ComponentType
-  /** True when the user already uses the feature. Reads Client settings; checked again after each change. */
   isInUse: () => boolean
 }
 
-/** In ship order, oldest first. Three entries at most: to add a fourth, delete the oldest. */
 export const FEATURE_NOTICES = [
-  {
-    id: "group-copies",
-    titleKey: "torrents:featureNotice.groupCopies.title",
-    descriptionKey: "torrents:featureNotice.groupCopies.description",
-    actionLabelKey: "torrents:featureNotice.groupCopies.action",
-    Picture: GroupCopiesNoticePicture,
-    isInUse: readGroupCopies,
-  },
   {
     id: "display-profiles",
     titleKey: "torrents:featureNotice.displayProfiles.title",
     descriptionKey: "torrents:featureNotice.displayProfiles.description",
     actionLabelKey: "torrents:featureNotice.displayProfiles.action",
     isInUse: () => getDisplayProfiles().profiles.length > 1,
+  },
+  {
+    id: "problem-reports",
+    titleKey: "common:featureNotice.problemReports.title",
+    descriptionKey: "common:featureNotice.problemReports.description",
+    actionLabelKey: "common:problemReports.reportProblem",
+    isInUse: hasSentProblemReport,
+  },
+  {
+    id: "dashboard-layout",
+    titleKey: "dashboard:featureNotice.dashboardLayout.title",
+    descriptionKey: "dashboard:featureNotice.dashboardLayout.description",
+    actionLabelKey: "dashboard:layout.edit",
+    isInUse: hasCustomDashboardLayout,
   },
 ] as const satisfies readonly FeatureNoticeEntry[]
 

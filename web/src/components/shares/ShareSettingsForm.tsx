@@ -6,12 +6,14 @@
 import { Field } from "@/components/kit/Field"
 import { Section } from "@/components/kit/Section"
 import { ShareOptionFields } from "@/components/shares/ShareOptionFields"
+import { shareSettingsQueryOptions } from "@/components/shares/share-settings-query"
+import { ShareSettingsPlaceholder } from "@/components/shares/SharesPlaceholder"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Textarea } from "@/components/ui/textarea"
-import { getShareSettings, saveShareSettings, shareSettingsQueryKey, type ShareSettings } from "@/lib/shares-api"
+import { saveShareSettings, shareSettingsQueryKey, type ShareSettings } from "@/lib/shares-api"
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query"
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
@@ -19,7 +21,6 @@ import { toast } from "sonner"
 
 type TrackerChoice = "own" | "outside"
 
-/** The form keeps numbers as typed text, so a field can be empty while the user types. */
 interface Draft {
   tracker: TrackerChoice
   port: string
@@ -49,13 +50,11 @@ function draftOf(settings: ShareSettings): Draft {
   }
 }
 
-/** An empty or bad number goes to the server as 0, and the server names the field. */
 function toNumber(text: string): number {
   const value = Number(text.trim())
   return Number.isInteger(value) ? value : 0
 }
 
-/** An empty port is 0, no port. A bad port goes to the server as -1, which it refuses: port 0 would turn qui's tracker off. */
 function toPort(text: string): number {
   if (text.trim() === "") return 0
   const value = Number(text.trim())
@@ -65,7 +64,6 @@ function toPort(text: string): number {
 function settingsOf(draft: Draft, saved: ShareSettings): ShareSettings {
   const own = draft.tracker === "own"
   return {
-    // An outside tracker closes qui's port: qui uses the tracker URL only while its own tracker is off.
     port: own ? toPort(draft.port) : 0,
     publicAddress: own ? draft.publicAddress.trim() : "",
     trustedProxies: draft.trustedProxies.split(/[\s,]+/).filter(Boolean),
@@ -81,13 +79,12 @@ function settingsOf(draft: Draft, saved: ShareSettings): ShareSettings {
   }
 }
 
-/** Settings → Shares: the Share tracker, the trusted proxies, the limits, and the defaults of a new Share. */
 export function ShareSettingsForm() {
   const { t } = useTranslation("shares")
-  const query = useQuery({ queryKey: shareSettingsQueryKey, queryFn: getShareSettings })
+  const query = useQuery(shareSettingsQueryOptions)
 
   if (!query.data) {
-    return <Section title={t("settings.title")} description={t("settings.description")} queries={[query]} />
+    return <Section title={t("settings.title")} description={t("settings.description")} queries={[query]} placeholder={<ShareSettingsPlaceholder />} />
   }
   return <SettingsSection saved={query.data} query={query} />
 }
@@ -110,6 +107,7 @@ function SettingsSection({ saved, query }: { saved: ShareSettings; query: UseQue
     if (mutation.isError) mutation.reset()
   }
 
+  const dirty = JSON.stringify(settingsOf(draft, saved)) !== JSON.stringify(settingsOf(draftOf(saved), saved))
   const inUseKey = saved.trackerInUse === "own" ? "settings.inUse.own" : saved.trackerInUse === "outside" ? "settings.inUse.outside" : "settings.inUse.none"
 
   return (
@@ -117,7 +115,7 @@ function SettingsSection({ saved, query }: { saved: ShareSettings; query: UseQue
       title={t("settings.title")}
       description={t("settings.description")}
       queries={[query]}
-      submit={{ label: t("settings.save"), pending: mutation.isPending, onSubmit: () => mutation.mutate(settingsOf(draft, saved)) }}
+      submit={{ label: t("settings.save"), pending: mutation.isPending, dirty, onSubmit: () => mutation.mutate(settingsOf(draft, saved)) }}
     >
       <section className="space-y-4">
         <div className="space-y-1">

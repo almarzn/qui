@@ -4,153 +4,166 @@
  */
 
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { TabsContent } from "@/components/ui/tabs"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useInstanceCapabilities } from "@/hooks/useInstanceCapabilities"
-import { useInstancePreferences, valuesOf } from "@/hooks/useInstancePreferences"
-import { api } from "@/lib/api"
+import { useInstancePreferences } from "@/hooks/useInstancePreferences"
+import { api, APIError } from "@/lib/api"
 import { formatErrorMessage } from "@/lib/format-error-message"
 import type { AppPreferences, PreferenceField } from "@/types"
 import { useQueryClient } from "@tanstack/react-query"
-import { memo, useCallback, useState, type FormEvent } from "react"
-import { Trans, useTranslation } from "react-i18next"
+import { memo, useState, type FormEvent, type ReactNode } from "react"
+import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
 import { preferenceTabLabels } from "./labels"
+import { changedValues, type PreferenceDraft, type PreferenceValues } from "./preferenceDraft"
+import { PreferenceSection } from "./PreferenceSection"
 import { labelsOf, networkBindingKey, preferenceTabsOf, preferenceViewKey } from "./preferenceView"
 import { PreferencesFormShell } from "./PreferencesFormShell"
 import { NetworkBindingWidget, preferenceWidgets } from "./PreferenceWidgets"
 
 const WIDE_CONTROLS = new Set<PreferenceField["control"]>(["switch", "list", "watchFolders"])
 
-// The network binding widget draws these keys together with current_network_interface.
 const NETWORK_BINDING_PARTS = new Set(["current_interface_address", "current_interface_name"])
+
+const FOLDED_SECTIONS = new Set(["libtorrent"])
+
+type PreferenceTab = PreferenceField["tab"]
 
 interface PreferencesFormProps {
   instanceId: number
-  fields: PreferenceField[]
+  fields: PreferenceField[] | undefined
+  placeholder: ReactNode
+  draft: PreferenceDraft
+  onChange: (key: string, value: unknown) => void
+  onSaved: (changed: PreferenceValues) => void
 }
 
-// The qBittorrent tabs of the preferences dialog, drawn from the catalog view. All tabs share
-// one form: a save from any tab sends every changed key.
-export function PreferencesForm({ instanceId, fields }: PreferencesFormProps) {
+export function PreferencesForm({ fields, placeholder, ...props }: PreferencesFormProps) {
+  return fields ? <LoadedPreferencesForm fields={fields} {...props} /> : placeholder
+}
+
+function LoadedPreferencesForm({ instanceId, fields, draft, onChange, onSaved }: Omit<PreferencesFormProps, "placeholder"> & { fields: PreferenceField[] }) {
   const { t } = useTranslation("instances")
   const queryClient = useQueryClient()
-  // The dialog reads the view itself, so this hook only saves.
   const { updatePreferences, isUpdating } = useInstancePreferences(instanceId, { enabled: false })
-  // The values that qBittorrent has. They do not follow a refresh of the view, so that a
-  // refresh does not reset open edits.
-  const [saved, setSaved] = useState(() => valuesOf(fields))
-  const [values, setValues] = useState(saved)
-
-  const setValue = useCallback((key: string, value: unknown) => setValues(previous => {
-    const next = { ...previous, [key]: value }
-    // qBittorrent turns a seeding limit on when it gets a limit without the switch. So a switch
-    // that turns off empties the box, and a switch that turns on fills an empty box with the
-    // saved limit or the starting value of the qBittorrent WebUI.
-    for (const field of fields) {
-      const labels = field.dependsOn === key ? labelsOf(field) : undefined
-      if (labels?.whenEnabled === undefined) continue
-      if (value === false) {
-        next[field.key] = labels.unlimited
-      } else if (next[field.key] === labels.unlimited) {
-        next[field.key] = saved[field.key] !== labels.unlimited ? saved[field.key] : labels.whenEnabled
-      }
-    }
-    return next
-  }), [fields, saved])
+  const [filters, setFilters] = useState<Partial<Record<PreferenceTab, string>>>({})
+  const { saved, values } = draft
+  const changed = changedValues(draft)
+  const changedCount = Object.keys(changed).length
 
   const byKey = new Map(fields.map(field => [field.key, field]))
-  // A read-only field has no edits to keep, so it shows the latest view.
   const valueOf = (field: PreferenceField) => !field.readOnly && field.key in values ? values[field.key] : field.value
+  const parentOf = (field: PreferenceField) => field.dependsOn ? byKey.get(field.dependsOn) : undefined
   const isEnabled = (field: PreferenceField): boolean => {
-    const parent = field.dependsOn ? byKey.get(field.dependsOn) : undefined
+    const parent = parentOf(field)
     return !parent || (valueOf(parent) === true && isEnabled(parent))
   }
 
   const save = async (event: FormEvent) => {
     event.preventDefault()
-    const changed = Object.fromEntries(Object.entries(values).filter(
-      ([key, value]) => JSON.stringify(value) !== JSON.stringify(saved[key])
-    ))
-    if (Object.keys(changed).length > 0) {
-      try {
-        await updatePreferences(changed as Partial<AppPreferences>)
-      } catch (error) {
-        console.error("Failed to save preferences:", error)
-        // The server names the setting that it rejected, for example a decimal in a whole-number field.
-        toast.error(t("preferences.toast.saveFailed"), {
-          description: error instanceof Error ? formatErrorMessage(error.message) : undefined,
-        })
-        return
-      }
-      setSaved(previous => ({ ...previous, ...changed }))
-      void queryClient.invalidateQueries({ queryKey: preferenceViewKey(instanceId) })
-      // The saved binding decides which interface and address are "not available".
-      void queryClient.invalidateQueries({ queryKey: networkBindingKey(instanceId) })
+    if (changedCount === 0) return
+    try {
+      await updatePreferences(changed as Partial<AppPreferences>)
+    } catch (error) {
+      const held = error instanceof APIError && error.code === "torrent_held"
+      const reason = error instanceof Error ? formatErrorMessage(error.message) : undefined
+      toast.error(t("preferences.toast.saveFailed"), {
+        description: held ? t("preferences.toast.held") : reason,
+      })
+      return
     }
+    onSaved(changed)
+    void queryClient.invalidateQueries({ queryKey: preferenceViewKey(instanceId) })
+    void queryClient.invalidateQueries({ queryKey: networkBindingKey(instanceId) })
     toast.success(t("preferences.toast.saved"))
   }
 
+  const renderField = (field: PreferenceField) => field.optionSource === "networkInterfaces" ? (
+    <div key={field.key} className="md:col-span-2">
+      <NetworkBindingWidget
+        instanceId={instanceId}
+        interfaceLabels={labelsOf(field)!}
+        addressLabels={preferenceTabLabels.advanced.fields.current_interface_address}
+        iface={String(values.current_network_interface ?? "")}
+        address={String(values.current_interface_address ?? "")}
+        interfaceName={values.current_network_interface === byKey.get("current_network_interface")?.value
+          ? String(byKey.get("current_interface_name")?.value ?? "")
+          : ""}
+        onChange={onChange}
+      />
+    </div>
+  ) : (
+    <PreferenceRow
+      key={field.key}
+      instanceId={instanceId}
+      field={field}
+      value={valueOf(field)}
+      disabled={field.readOnly === true}
+      onChange={onChange}
+    />
+  )
+
   return preferenceTabsOf(fields).map(tab => {
     const tabLabels = preferenceTabLabels[tab]
+    const filter = (filters[tab] ?? "").trim().toLocaleLowerCase()
+    const matchesLabel = (labelKey: string) => t(labelKey).toLocaleLowerCase().includes(filter)
+    const matches = (field: PreferenceField) => {
+      const labels = labelsOf(field)
+      return labels !== undefined && (!filter || matchesLabel(labels.labelKey) ||
+        (field.optionSource === "networkInterfaces" && matchesLabel(preferenceTabLabels.advanced.fields.current_interface_address.labelKey)))
+    }
+    const shown = new Set<string>()
+    for (const field of fields) {
+      if (field.tab !== tab || !matches(field)) continue
+      shown.add(field.key)
+      for (let parent = filter ? parentOf(field) : undefined; parent; parent = parentOf(parent)) {
+        shown.add(parent.key)
+      }
+    }
     const sections = new Map<string, PreferenceField[]>()
     for (const field of fields) {
-      if (field.tab === tab && labelsOf(field) && !NETWORK_BINDING_PARTS.has(field.key)) {
+      if (field.tab === tab && !NETWORK_BINDING_PARTS.has(field.key) && (field.readOnly || isEnabled(field)) && shown.has(field.key)) {
         sections.set(field.section, [...sections.get(field.section) ?? [], field])
       }
     }
 
     return (
-      <TabsContent key={tab} value={tab} className="mt-6 flex min-h-0 flex-1 flex-col overflow-hidden">
+      <TabsContent key={tab} value={tab} className="mt-6 flex min-h-0 flex-1 flex-col">
         <PreferencesFormShell
           onSubmit={save}
           footer={(
-            <Button type="submit" disabled={isUpdating} className="min-w-32">
-              {isUpdating ? t("preferences.common.saving") : t("preferences.common.saveChanges")}
+            <Button type="submit" pending={isUpdating} disabled={changedCount === 0} className="min-w-32">
+              {changedCount > 0 ? t("preferences.common.saveCount", { count: changedCount }) : t("preferences.common.saveChanges")}
             </Button>
           )}
         >
           <div className="space-y-8">
+            <Input
+              type="search"
+              value={filters[tab] ?? ""}
+              onChange={(event) => setFilters(previous => ({ ...previous, [tab]: event.target.value }))}
+              placeholder={t("preferences.dialog.filterPlaceholder")}
+              aria-label={t("preferences.dialog.filterPlaceholder")}
+              className="md:max-w-sm"
+            />
+            {sections.size === 0 && (
+              <p className="text-sm text-muted-foreground">{t("preferences.dialog.filterEmpty")}</p>
+            )}
             {[...sections].map(([section, sectionFields]) => {
               const sectionLabels = tabLabels.sections[section]
               return (
-                <section key={section} className="space-y-4">
-                  {sectionLabels && (
-                    <div className="space-y-1">
-                      <h3 className="text-base font-medium">{t(sectionLabels.labelKey)}</h3>
-                      {sectionLabels.descriptionKey && (
-                        <p className="text-sm text-muted-foreground">
-                          <Trans ns="instances" i18nKey={sectionLabels.descriptionKey} components={{ code: <code className="font-mono" /> }} />
-                        </p>
-                      )}
-                    </div>
-                  )}
+                <PreferenceSection
+                  key={section}
+                  labelKey={sectionLabels?.labelKey}
+                  descriptionKey={sectionLabels?.descriptionKey}
+                  folded={FOLDED_SECTIONS.has(section) && !filter}
+                  count={sectionFields.length}
+                >
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                    {sectionFields.map(field => field.optionSource === "networkInterfaces" ? (
-                      <div key={field.key} className="md:col-span-2">
-                        <NetworkBindingWidget
-                          instanceId={instanceId}
-                          interfaceLabels={labelsOf(field)!}
-                          addressLabels={preferenceTabLabels.advanced.fields.current_interface_address}
-                          iface={String(values.current_network_interface ?? "")}
-                          address={String(values.current_interface_address ?? "")}
-                          // The name belongs to the saved interface, not to an interface selected in the form.
-                          interfaceName={values.current_network_interface === byKey.get("current_network_interface")?.value
-                            ? String(byKey.get("current_interface_name")?.value ?? "")
-                            : ""}
-                          onChange={setValue}
-                        />
-                      </div>
-                    ) : (
-                      <PreferenceRow
-                        key={field.key}
-                        instanceId={instanceId}
-                        field={field}
-                        value={valueOf(field)}
-                        disabled={field.readOnly === true || !isEnabled(field)}
-                        onChange={setValue}
-                      />
-                    ))}
+                    {sectionFields.map(renderField)}
                   </div>
                   {section === "emailNotification" && (
                     <SendTestEmailButton instanceId={instanceId} disabled={saved.mail_notification_enabled !== true} />
@@ -158,7 +171,7 @@ export function PreferencesForm({ instanceId, fields }: PreferencesFormProps) {
                   {section === "runExternalProgram" && (
                     <AutorunPlaceholders supportsTorrentAdded={byKey.has("autorun_on_torrent_added_enabled")} />
                   )}
-                </section>
+                </PreferenceSection>
               )
             })}
           </div>
@@ -176,7 +189,6 @@ interface PreferenceRowProps {
   onChange: (key: string, value: unknown) => void
 }
 
-// Memoized, so that a keystroke re-renders only the field that changed and the fields that depend on it.
 const PreferenceRow = memo(function PreferenceRow({ instanceId, field, value, disabled, onChange }: PreferenceRowProps) {
   const { t } = useTranslation("instances")
   const Widget = preferenceWidgets[field.control]
@@ -197,8 +209,6 @@ const PreferenceRow = memo(function PreferenceRow({ instanceId, field, value, di
   )
 })
 
-// qBittorrent sends the test email with its saved settings, and sends nothing while email
-// notification is off. So the button follows the saved switch, not the switch in the form.
 function SendTestEmailButton({ instanceId, disabled }: { instanceId: number; disabled: boolean }) {
   const { t } = useTranslation("instances")
   const { data: capabilities } = useInstanceCapabilities(instanceId)
@@ -220,9 +230,16 @@ function SendTestEmailButton({ instanceId, disabled }: { instanceId: number; dis
   }
 
   return (
-    <Button type="button" variant="outline" disabled={disabled || isSending} onClick={send}>
-      {t("preferences.fields.sendTestEmail")}
-    </Button>
+    <Tooltip disabled={!disabled}>
+      <TooltipTrigger asChild>
+        <span className="inline-flex" tabIndex={disabled ? 0 : undefined}>
+          <Button type="button" variant="outline" disabled={disabled} pending={isSending} onClick={send}>
+            {t("preferences.fields.sendTestEmail")}
+          </Button>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{t("preferences.fields.sendTestEmailSaveFirst")}</TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -246,7 +263,6 @@ const MODERN_AUTORUN_PLACEHOLDERS = [
   { token: "%K", labelKey: "preferences.fileManagement.placeholderLabels.torrentId" },
 ]
 
-// qBittorrent 4.5.0 added the program that runs when a torrent is added, and the %J and %K placeholders.
 function AutorunPlaceholders({ supportsTorrentAdded }: { supportsTorrentAdded: boolean }) {
   const { t } = useTranslation("instances")
   const placeholders = supportsTorrentAdded ? MODERN_AUTORUN_PLACEHOLDERS : LEGACY_AUTORUN_PLACEHOLDERS

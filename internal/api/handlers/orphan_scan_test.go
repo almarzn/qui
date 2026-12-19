@@ -32,7 +32,7 @@ func TestOrphanScanSettings_CategoryPathsRequireDefaultSavePath(t *testing.T) {
 	store := models.NewOrphanScanStore(db)
 	handler := NewOrphanScanHandler(store, instances, nil)
 	router := chi.NewRouter()
-	router.Put("/api/instances/{instanceID}/orphan-scan/settings", handler.UpdateSettings)
+	router.Method(http.MethodPut, "/api/instances/{instanceID}/orphan-scan/settings", Stated(handler.UpdateSettings))
 	url := fmt.Sprintf("/api/instances/%d/orphan-scan/settings", instance.ID)
 
 	for _, step := range []struct {
@@ -58,8 +58,6 @@ func TestOrphanScanSettings_CategoryPathsRequireDefaultSavePath(t *testing.T) {
 	}
 }
 
-// Ignore paths are checked in the grammar of the instance's backend, so a remote
-// instance takes a slash path on any host.
 func TestOrphanScanSettings_IgnorePathsUseTheBackendDialect(t *testing.T) {
 	db := testdb.NewMigratedSQLite(t, "orphan-scan-ignore-dialect")
 	instances, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
@@ -105,13 +103,13 @@ func newOrphanScanInstance(t *testing.T, instances *models.InstanceStore, mode m
 func newOrphanScanRouter(handler *OrphanScanHandler) *chi.Mux {
 	router := chi.NewRouter()
 	router.Route("/api/instances/{instanceID}/orphan-scan", func(r chi.Router) {
-		r.Get("/settings", handler.GetSettings)
-		r.Put("/settings", handler.UpdateSettings)
-		r.Post("/scan", handler.TriggerScan)
-		r.Get("/runs", handler.ListRuns)
-		r.Get("/runs/{runID}", handler.GetRun)
-		r.Post("/runs/{runID}/confirm", handler.ConfirmDeletion)
-		r.Delete("/runs/{runID}", handler.CancelRun)
+		r.Method(http.MethodGet, "/settings", Stated(handler.GetSettings))
+		r.Method(http.MethodPut, "/settings", Stated(handler.UpdateSettings))
+		r.Method(http.MethodPost, "/scan", Stated(handler.TriggerScan))
+		r.Method(http.MethodGet, "/runs", Stated(handler.ListRuns))
+		r.Method(http.MethodGet, "/runs/{runID}", Stated(handler.GetRun))
+		r.Method(http.MethodPost, "/runs/{runID}/confirm", Stated(handler.ConfirmDeletion))
+		r.Method(http.MethodDelete, "/runs/{runID}", Stated(handler.CancelRun))
 	})
 	return router
 }
@@ -200,7 +198,7 @@ func TestOrphanScan_ConfirmConflictsNameTheirReason(t *testing.T) {
 	require.Contains(t, unsupported.Body.String(), orphanscan.RemoteNoIdentityMessage)
 	kept, err := store.GetRun(t.Context(), remoteRun)
 	require.NoError(t, err)
-	require.Equal(t, "preview_ready", kept.Status)
+	require.Equal(t, "preview_ready", string(kept.Status))
 	require.NoError(t, store.UpdateRunStatus(t.Context(), remoteRun, "canceled"))
 
 	localRun := previewRun(models.FilesystemModeLocal)
@@ -216,14 +214,16 @@ func TestOrphanScan_TriggerReplacesOnlyARemotePreview(t *testing.T) {
 	require.NoError(t, err)
 	store := models.NewOrphanScanStore(db)
 	service := orphanscan.NewService(orphanscan.DefaultConfig(), instances, store, nil, nil, nil)
+	t.Cleanup(service.WaitForRuns)
 	hub, events := newActivityHub(t)
 	service.SetActivityPublisher(hub)
 	router := newOrphanScanRouter(NewOrphanScanHandler(store, instances, service))
 
-	previewWithFiles := func(instanceID int, mode models.FilesystemMode) int64 {
+	previewWithFiles := func(instanceID int, mode models.FilesystemMode, identityComplete bool) int64 {
 		runID, err := store.CreateRunIfNoActive(t.Context(), instanceID, "manual")
 		require.NoError(t, err)
 		require.NoError(t, store.UpdateRunFilesystemMode(t.Context(), runID, mode, ""))
+		require.NoError(t, store.UpdateRunIdentityComplete(t.Context(), runID, identityComplete))
 		require.NoError(t, store.UpdateRunFoundStats(t.Context(), runID, 2, false, 20))
 		require.NoError(t, store.UpdateRunStatus(t.Context(), runID, "preview_ready"))
 		return runID
@@ -237,11 +237,11 @@ func TestOrphanScan_TriggerReplacesOnlyARemotePreview(t *testing.T) {
 	status := func(runID int64) string {
 		run, err := store.GetRun(t.Context(), runID)
 		require.NoError(t, err)
-		return run.Status
+		return string(run.Status)
 	}
 
 	remote := newOrphanScanInstance(t, instances, models.FilesystemModeRemote)
-	oldRemote := previewWithFiles(remote.ID, models.FilesystemModeRemote)
+	oldRemote := previewWithFiles(remote.ID, models.FilesystemModeRemote, false)
 	accepted := trigger(remote.ID)
 	require.Equal(t, http.StatusAccepted, accepted.Code, accepted.Body.String())
 	var body struct {
@@ -249,15 +249,22 @@ func TestOrphanScan_TriggerReplacesOnlyARemotePreview(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(accepted.Body.Bytes(), &body))
 	require.Equal(t, "canceled", status(oldRemote))
-	// The service has no backend pool, so the new run fails fast. Wait for it before the database closes.
 	waitForActivity(t, events, func() bool { return status(body.RunID) == "failed" })
 
 	local := newOrphanScanInstance(t, instances, models.FilesystemModeLocal)
-	oldLocal := previewWithFiles(local.ID, models.FilesystemModeLocal)
+	oldLocal := previewWithFiles(local.ID, models.FilesystemModeLocal, true)
 	conflict := trigger(local.ID)
 	require.Equal(t, http.StatusConflict, conflict.Code, conflict.Body.String())
 	require.Contains(t, conflict.Body.String(), fmt.Sprintf("runId=%d status=preview_ready", oldLocal))
 	require.Equal(t, "preview_ready", status(oldLocal))
+
+	localIncomplete := newOrphanScanInstance(t, instances, models.FilesystemModeLocal)
+	oldLocalIncomplete := previewWithFiles(localIncomplete.ID, models.FilesystemModeLocal, false)
+	acceptedLocal := trigger(localIncomplete.ID)
+	require.Equal(t, http.StatusAccepted, acceptedLocal.Code, acceptedLocal.Body.String())
+	require.NoError(t, json.Unmarshal(acceptedLocal.Body.Bytes(), &body))
+	require.Equal(t, "canceled", status(oldLocalIncomplete))
+	waitForActivity(t, events, func() bool { return status(body.RunID) == "failed" })
 }
 
 func TestOrphanScan_RunsListCountsScanPathsAndOneRunListsThem(t *testing.T) {
@@ -289,8 +296,34 @@ func TestOrphanScan_RunsListCountsScanPathsAndOneRunListsThem(t *testing.T) {
 	listed := get("/runs")
 	require.InDelta(t, 2, listed["scanPathCount"], 0)
 	require.NotContains(t, listed, "scanPaths")
+	require.NotContains(t, listed, "progress")
 
 	one := get(fmt.Sprintf("/runs/%d?limit=1", runID))
 	require.InDelta(t, 2, one["scanPathCount"], 0)
 	require.Equal(t, []any{"/data/tv", "/data/movies"}, one["scanPaths"])
+	require.NotContains(t, one, "progress")
+}
+
+func TestOrphanScan_AFinishedRunListsNoProgress(t *testing.T) {
+	db := testdb.NewMigratedSQLite(t, "orphan-scan-finished-progress")
+	instances, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
+	require.NoError(t, err)
+	store := models.NewOrphanScanStore(db)
+	service := orphanscan.NewService(orphanscan.DefaultConfig(), instances, store, nil, nil, nil)
+	router := newOrphanScanRouter(NewOrphanScanHandler(store, instances, service))
+	instance := newOrphanScanInstance(t, instances, models.FilesystemModeLocal)
+
+	runID, err := store.CreateRunIfNoActive(t.Context(), instance.ID, "manual")
+	require.NoError(t, err)
+	require.NoError(t, store.UpdateRunCompleted(t.Context(), runID, 0, 0, 0, ""))
+
+	resp := httptest.NewRecorder()
+	url := fmt.Sprintf("/api/instances/%d/orphan-scan/runs", instance.ID)
+	router.ServeHTTP(resp, httptest.NewRequestWithContext(t.Context(), http.MethodGet, url, nil))
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	var runs []map[string]any
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &runs))
+	require.Len(t, runs, 1)
+	require.Equal(t, "completed", runs[0]["status"])
+	require.NotContains(t, runs[0], "progress")
 }

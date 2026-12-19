@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useIsPhone, useMediaQuery } from "@/hooks/useMediaQuery"
 import { usePersistedDateTimePreferences } from "@/hooks/usePersistedDateTimePreferences"
 import { SERIES_COLOR_SETS, useSeriesColorSet, type SeriesColorSet } from "@/hooks/useSeriesColors"
@@ -33,6 +34,7 @@ interface PeriodPickerProps {
   customLabel?: string
   onPreset: (preset: PeriodPreset) => void
   onCustom: (firstDay: Date, lastDay: Date) => void
+  onPrefetch?: (preset: PeriodPreset) => void
 }
 
 function parseDay(value: string): Date | undefined {
@@ -40,7 +42,7 @@ function parseDay(value: string): Date | undefined {
   return match ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])) : undefined
 }
 
-export function PeriodPicker({ value, customLabel, onPreset, onCustom }: PeriodPickerProps) {
+export function PeriodPicker({ value, customLabel, onPreset, onCustom, onPrefetch }: PeriodPickerProps) {
   const { t } = useTranslation("statistics")
   const narrow = useIsPhone()
   const custom = value === "custom"
@@ -54,7 +56,7 @@ export function PeriodPicker({ value, customLabel, onPreset, onCustom }: PeriodP
           </SelectTrigger>
           <SelectContent>
             {PERIOD_PRESETS.map(preset => (
-              <SelectItem key={preset} value={preset}>{t(`periods.${preset}`)}</SelectItem>
+              <SelectItem key={preset} value={preset} onPointerEnter={() => onPrefetch?.(preset)} onFocus={() => onPrefetch?.(preset)}>{t(`periods.${preset}`)}</SelectItem>
             ))}
           </SelectContent>
         </Select>
@@ -72,7 +74,7 @@ export function PeriodPicker({ value, customLabel, onPreset, onCustom }: PeriodP
       <Tabs value={value} onValueChange={next => next !== "custom" && onPreset(next as PeriodPreset)} className="max-w-full overflow-x-auto">
         <TabsList>
           {PERIOD_PRESETS.map(preset => (
-            <TabsTrigger key={preset} value={preset} className="px-3">{t(`periods.${preset}`)}</TabsTrigger>
+            <TabsTrigger key={preset} value={preset} className="px-3" onPointerEnter={() => onPrefetch?.(preset)} onFocus={() => onPrefetch?.(preset)}>{t(`periods.${preset}`)}</TabsTrigger>
           ))}
         </TabsList>
       </Tabs>
@@ -89,27 +91,21 @@ export function PeriodPicker({ value, customLabel, onPreset, onCustom }: PeriodP
 interface DayFieldProps {
   id: string
   label: string
-  // A day as YYYY-MM-DD, or an empty string.
   value: string
   max?: string
   onChange: (value: string) => void
 }
 
-/**
- * A date field that shows its day in the date format of the user. The date field of the browser lies on top of the
- * text and cannot be seen, because a browser shows a date only in its own format.
- */
 function DayField({ id, label, value, max, onChange }: DayFieldProps) {
   const { t } = useTranslation("statistics")
   const { preferences } = usePersistedDateTimePreferences()
   const day = parseDay(value)
-  // iOS Safari reports a tap as a mouse click, so the type comes from pointer down.
   const press = useRef<string>(undefined)
 
   return (
     <div className="space-y-1.5">
       <Label htmlFor={id}>{label}</Label>
-      <div className="relative flex h-9 items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs transition-[color,box-shadow] has-focus-visible:border-ring has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50 dark:bg-input/30">
+      <div className="relative flex h-9 items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs transition-[color,box-shadow] has-focus-visible:border-ring has-focus-visible:ring-3 has-focus-visible:ring-ring/50 dark:bg-input/30">
         <span className={cn("tabular-nums", !day && "text-muted-foreground")}>{day ? formatCalendarDay(day, preferences) : t("customRange.pick")}</span>
         <CalendarDays className="size-4 text-muted-foreground" />
         <Input
@@ -119,8 +115,6 @@ function DayField({ id, label, value, max, onChange }: DayFieldProps) {
           max={max}
           value={value}
           onChange={event => onChange(event.target.value)}
-          // Firefox opens its calendar only on a click on its own calendar button, and closes it again without preventDefault.
-          // A touch keeps the picker of the device, because Safari on iOS has no showPicker for a date.
           onPointerDown={event => {
             press.current = event.pointerType
           }}
@@ -152,13 +146,11 @@ function CustomRange({ onCustom, children }: { onCustom: (firstDay: Date, lastDa
   const last = parseDay(lastDay)
   const now = new Date()
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
-  // A range that starts after today has no past to show.
   const valid = first !== undefined && last !== undefined && first <= last && firstDay <= today
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>{children}</PopoverTrigger>
-      {/* iOS opens its date picker over the form when the first field gets focus, so a touch screen leaves the focus where it is. */}
       <PopoverContent align="end" collisionPadding={16} className="w-72" onOpenAutoFocus={touch ? event => event.preventDefault() : undefined}>
         <form
           className="space-y-3"
@@ -189,10 +181,10 @@ interface InstanceFilterProps {
   options: InstanceOption[]
   selected: number[]
   onChange: (selected: number[]) => void
+  onPrefetch?: (selected: number[]) => void
 }
 
-/** An empty selection means all instances. */
-export function InstanceFilter({ options, selected, onChange }: InstanceFilterProps) {
+export function InstanceFilter({ options, selected, onChange, onPrefetch }: InstanceFilterProps) {
   const { t } = useTranslation("statistics")
   const label = selected.length === 0 ? t("instances.all") : selected.length === 1 ? options.find(option => option.id === selected[0])?.name : t("instances.count", { count: selected.length })
 
@@ -205,37 +197,52 @@ export function InstanceFilter({ options, selected, onChange }: InstanceFilterPr
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-60">
-        <DropdownMenuCheckboxItem checked={selected.length === 0} onCheckedChange={() => onChange([])} onSelect={event => event.preventDefault()}>
+        <DropdownMenuCheckboxItem
+          checked={selected.length === 0}
+          onCheckedChange={() => onChange([])}
+          onSelect={event => event.preventDefault()}
+          onPointerEnter={() => onPrefetch?.([])}
+          onFocus={() => onPrefetch?.([])}
+        >
           {t("instances.all")}
         </DropdownMenuCheckboxItem>
         <DropdownMenuSeparator />
-        {options.map(option => (
-          <DropdownMenuCheckboxItem
-            key={option.id}
-            checked={selected.includes(option.id)}
-            onCheckedChange={checked => onChange(checked ? [...selected, option.id] : selected.filter(id => id !== option.id))}
-            onSelect={event => event.preventDefault()}
-          >
-            <span className="truncate">{option.name}</span>
-            {option.removed && <span className="ml-auto pl-2 text-xs text-muted-foreground">{t("instances.removed")}</span>}
-          </DropdownMenuCheckboxItem>
-        ))}
+        {options.map(option => {
+          const toggled = selected.includes(option.id) ? selected.filter(id => id !== option.id) : [...selected, option.id]
+          return (
+            <DropdownMenuCheckboxItem
+              key={option.id}
+              checked={selected.includes(option.id)}
+              onCheckedChange={checked => onChange(checked ? [...selected, option.id] : selected.filter(id => id !== option.id))}
+              onSelect={event => event.preventDefault()}
+              onPointerEnter={() => onPrefetch?.(toggled)}
+              onFocus={() => onPrefetch?.(toggled)}
+            >
+              <span className="truncate">{option.name}</span>
+              {option.removed && <span className="ml-auto pl-2 text-xs text-muted-foreground">{t("instances.removed")}</span>}
+            </DropdownMenuCheckboxItem>
+          )
+        })}
       </DropdownMenuContent>
     </DropdownMenu>
   )
 }
 
-/** Selects the series colors of the charts: the distinct set or the chart colors of the theme. */
 export function SeriesColorPicker() {
   const { t } = useTranslation("statistics")
   const [set, setSet] = useSeriesColorSet()
-  const narrow = useIsPhone()
 
   return (
     <Select value={set} onValueChange={value => setSet(value as SeriesColorSet)}>
-      <SelectTrigger aria-label={t("seriesColors.label")} className={narrow ? "size-9 shrink-0 justify-center px-0 [&>svg:last-child]:hidden" : "h-9"}>
-        {narrow ? <><Palette /><span className="sr-only"><SelectValue /></span></> : <SelectValue />}
-      </SelectTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <SelectTrigger aria-label={t("seriesColors.label")} className="size-9 shrink-0 justify-center px-0 [&>svg:last-child]:hidden">
+            <Palette />
+            <span className="sr-only"><SelectValue /></span>
+          </SelectTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{t("seriesColors.label")}</TooltipContent>
+      </Tooltip>
       <SelectContent align="end">
         {SERIES_COLOR_SETS.map(value => (
           <SelectItem key={value} value={value}>{t(`seriesColors.${value}`)}</SelectItem>

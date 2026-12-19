@@ -14,14 +14,13 @@ import { useCrossSeedSettings, usePatchCrossSeedSettings } from "@/hooks/useCros
 import { changedSecret } from "@/lib/cross-seed-utils"
 import type { CrossSeedAutomationSettings } from "@/types"
 
-/** Gazelle (OPS/RED) keys live on the cross-seed settings; this section saves only those three fields. */
 export function GazelleSettingsCard() {
   const { t } = useTranslation("settings")
   const query = useCrossSeedSettings()
   if (query.data) {
     return <GazelleSection settings={query.data} />
   }
-  return <Section title={t("gazelle.title")} description={t("gazelle.description")} queries={[query]} />
+  return <Section title={t("gazelle.title")} description={t("gazelle.description")} queries={[query]} loadingShape="form" />
 }
 
 function GazelleSection({ settings }: { settings: CrossSeedAutomationSettings }) {
@@ -36,12 +35,15 @@ function GazelleSection({ settings }: { settings: CrossSeedAutomationSettings })
     redactedApiKey: changedSecret(redactedApiKey, settings.redactedApiKey),
     orpheusApiKey: changedSecret(orpheusApiKey, settings.orpheusApiKey),
   }, {
-    // Take the placeholders back, so the next save does not check a saved key again.
     onSuccess: (data) => {
       setRedactedApiKey(data.redactedApiKey ?? "")
       setOrpheusApiKey(data.orpheusApiKey ?? "")
     },
   })
+
+  const dirty = !patchSettings.isPending && (
+    gazelleEnabled !== settings.gazelleEnabled || redactedApiKey !== settings.redactedApiKey || orpheusApiKey !== settings.orpheusApiKey
+  )
 
   const keyInput = {
     type: "password",
@@ -53,7 +55,7 @@ function GazelleSection({ settings }: { settings: CrossSeedAutomationSettings })
     <Section
       title={t("gazelle.title")}
       description={t("gazelle.description")}
-      submit={{ label: t("gazelle.save"), onSubmit: save, pending: patchSettings.isPending }}
+      submit={{ label: t("gazelle.save"), onSubmit: save, pending: patchSettings.isPending, dirty: dirty || undefined }}
     >
       <SwitchRow
         label={t("gazelle.enableMatching")}

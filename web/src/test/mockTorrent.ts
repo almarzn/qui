@@ -5,13 +5,6 @@
 
 import type { Torrent } from "@/types"
 
-/**
- * Build a Torrent object with sensible zero-ish defaults for unit tests.
- *
- * Only override the fields your test actually exercises — the rest carry
- * harmless placeholders so the test file isn't littered with irrelevant
- * boilerplate.
- */
 export function makeTorrent(overrides: Partial<Torrent> = {}): Torrent {
   return {
     added_on: 0,
@@ -30,7 +23,7 @@ export function makeTorrent(overrides: Partial<Torrent> = {}): Torrent {
     eta: 0,
     f_l_piece_prio: false,
     force_start: false,
-    hash: "abcdef0123456789",
+    hash: "abcdef0123456789abcdef0123456789abcdef01",
     infohash_v1: "",
     infohash_v2: "",
     popularity: 0,

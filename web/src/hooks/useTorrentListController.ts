@@ -5,11 +5,14 @@
 
 import { useDelayedVisibility } from "@/hooks/useDelayedVisibility"
 import { useTorrentsList } from "@/hooks/useTorrentsList"
+import { fetchTorrentListPage, TORRENT_LIST_PAGE_SIZE, torrentListQueryKey } from "@/hooks/useTorrentsListQuery"
+import { getSelectionIdentity } from "@/lib/torrent-selection"
 import { buildVisibleRows, COLLAPSED_COPY_GROUPS, copyGroupExpansionReducer } from "@/lib/copy-groups"
 import { EMPTY_LOAD_MORE_WINDOW, LOAD_MORE_STEP, loadMoreWindowReducer } from "@/lib/load-more-window"
 import { combineFilterExpr, isCrossSeedExpr } from "@/lib/torrent-filters"
-import type { TorrentFilters } from "@/types"
-import { useCallback, useMemo, useReducer, useState } from "react"
+import type { Torrent, TorrentFilters, TorrentResponse } from "@/types"
+import { useQueryClient } from "@tanstack/react-query"
+import { useCallback, useMemo, useReducer, useRef, useState } from "react"
 
 export { TORRENT_STREAM_POLL_INTERVAL_SECONDS } from "@/hooks/useTorrentsList"
 
@@ -17,31 +20,13 @@ export interface UseTorrentListControllerParams {
   instanceId: number
   instanceIds?: number[]
   filters: TorrentFilters
-  /** The column filters as one expression. The mobile cards have none. */
   columnFiltersExpr?: string | null
   search: string
   sort: string
   order: "asc" | "desc"
-  /** Ask for Copy groups. Filter Cross-Seeds never asks. */
   groupCopies?: boolean
 }
 
-/**
- * Loads the torrent list for the desktop table and the mobile cards, and holds
- * the load-more window. A Layout shows `loadedRows` of `visibleRows` and calls
- * `reportNearEnd` when the user scrolls near the end of them. A change of the
- * instance, the filters, the search, the sort or the grouping starts the window
- * again at the first rows and changes `listKey`; a data update keeps the window.
- *
- * `torrents` holds every loaded row. `visibleRows` shows each Copy group as its
- * top row, with its other members under it while the group is open; on a flat
- * list it is `torrents` itself. The open groups reset when the selection scope
- * changes, and stay on a sort change.
- *
- * Polling stops while the tab is hidden, the list refetches when the window
- * gets focus again, and the list hook closes the live stream after the tab is
- * hidden for STREAM_HIDDEN_PAUSE_DELAY_MS.
- */
 export function useTorrentListController({
   instanceId,
   instanceIds,
@@ -52,21 +37,17 @@ export function useTorrentListController({
   order,
   groupCopies = false,
 }: UseTorrentListControllerParams) {
-  // React Query stops the polling while the tab is hidden. A tab that comes
-  // back within 3 s skips the focus refetch; a later return refetches.
+  const queryClient = useQueryClient()
   const { isHiddenDelayed, isVisible } = useDelayedVisibility(3000)
 
-  // In cross-seed mode the column filters apply client-side, so the request
-  // gets the hash expression alone. The Action target always joins them (#1925).
   const listFilters = useMemo(() => {
     const expr = isCrossSeedExpr(filters.expr) ? filters.expr : combineFilterExpr(columnFiltersExpr, filters.expr)
     return { ...filters, expr: expr || undefined }
   }, [filters, columnFiltersExpr])
 
-  // The list hook does not ask for groups in Filter Cross-Seeds, so the switch changes nothing there.
   const requestGroups = groupCopies && !isCrossSeedExpr(filters.expr)
 
-  const { loadMore: loadNextPage, ...list } = useTorrentsList(instanceId, {
+  const { loadMore: loadNextPage, nextPage, ...list } = useTorrentsList(instanceId, {
     pollingEnabled: isHiddenDelayed || isVisible,
     instanceIds,
     search,
@@ -75,12 +56,11 @@ export function useTorrentListController({
     order,
     groupCopies: requestGroups,
   })
-  const { torrents, hasLoadedAll, isLoadingMore } = list
+  const { torrents, hasLoadedAll, isLoadingMore, showsPreviousScope } = list
 
   const [loadMoreWindow, dispatch] = useReducer(loadMoreWindowReducer, EMPTY_LOAD_MORE_WINDOW)
   const [groupExpansion, dispatchExpansion] = useReducer(copyGroupExpansionReducer, COLLAPSED_COPY_GROUPS)
 
-  // The inputs only change on a user action, so a new key is a user change.
   const listKey = useMemo(
     () => JSON.stringify([instanceId, instanceIds, filters, columnFiltersExpr, search, sort, order, requestGroups]),
     [instanceId, instanceIds, filters, columnFiltersExpr, search, sort, order, requestGroups]
@@ -91,11 +71,14 @@ export function useTorrentListController({
   )
   const [windowListKey, setWindowListKey] = useState(listKey)
   const [expansionScopeKey, setExpansionScopeKey] = useState(selectionScopeKey)
+  const isScopeLoading = showsPreviousScope || (list.isLoading && !isLoadingMore)
+  const [scopeSync, setScopeSync] = useState(() => ({
+    key: selectionScopeKey,
+    settled: !isScopeLoading,
+  }))
 
   const visibleRows = useMemo(() => buildVisibleRows(torrents, groupExpansion), [torrents, groupExpansion])
 
-  // Render-time adjustments: React renders again before it commits, so no
-  // committed render shows a window from the previous list.
   if (windowListKey !== listKey) {
     setWindowListKey(listKey)
     dispatch({ type: "queryChanged" })
@@ -104,39 +87,64 @@ export function useTorrentListController({
     setExpansionScopeKey(selectionScopeKey)
     dispatchExpansion({ type: "scopeChanged" })
   }
+  if (scopeSync.key !== selectionScopeKey) {
+    setScopeSync({ key: selectionScopeKey, settled: !isScopeLoading })
+  } else if (!scopeSync.settled && !isScopeLoading) {
+    setScopeSync({ key: selectionScopeKey, settled: true })
+  }
+  const isSwitching = scopeSync.key !== selectionScopeKey || !scopeSync.settled
   if (loadMoreWindow.listLength !== visibleRows.length) {
     dispatch({ type: "dataArrived", length: visibleRows.length })
   }
-  // The list hook appends the rows of a page one render after isLoadingMore
-  // clears, so wait until the rows are in memory.
   if (!isLoadingMore && loadMoreWindow.pageRequested && loadMoreWindow.listLength > loadMoreWindow.loadedRows) {
     dispatch({ type: "pageLoaded" })
   }
 
-  // The table reports on each scroll frame near the end, so this must be cheap.
-  const reportNearEnd = () => {
-    // Ask for the next server page when the window shows the last step in
-    // memory, so its rows arrive before a fast scroll reaches them.
-    // loadNextPage ignores a call while a page loads.
-    if (loadMoreWindow.loadedRows + LOAD_MORE_STEP >= loadMoreWindow.listLength) {
-      loadNextPage()
+  const nearEndStateRef = useRef({ loadMoreWindow, loadNextPage, hasLoadedAll })
+  nearEndStateRef.current = { loadMoreWindow, loadNextPage, hasLoadedAll }
+
+  const reportNearEnd = useCallback(() => {
+    const { loadMoreWindow: currentWindow, loadNextPage: loadNext, hasLoadedAll: loadedAll } = nearEndStateRef.current
+    if (currentWindow.loadedRows + LOAD_MORE_STEP >= currentWindow.listLength) {
+      loadNext()
     }
-    const event = { type: "nearEnd", hasMorePages: !hasLoadedAll } as const
-    // A dispatch that changes nothing still renders the Layout again.
-    if (loadMoreWindowReducer(loadMoreWindow, event) !== loadMoreWindow) {
+    const event = { type: "nearEnd", hasMorePages: !loadedAll } as const
+    if (loadMoreWindowReducer(currentWindow, event) !== currentWindow) {
       dispatch(event)
     }
+  }, [])
+
+  const findUnloadedTorrent = async (excluded: ReadonlySet<string>, signal: AbortSignal) => {
+    if (hasLoadedAll) return
+    const view = { instanceId, instanceIds, filters: listFilters, search, sort, order, groupCopies: requestGroups }
+    let selected: Torrent | undefined
+    const remainingPages = Math.ceil((list.totalCount - torrents.length) / TORRENT_LIST_PAGE_SIZE)
+    for (let page = nextPage; page < nextPage + remainingPages; page++) {
+      const query = queryClient.getQueryCache().find<TorrentResponse>({ queryKey: torrentListQueryKey(view, page) })
+      const inFlight = query?.state.fetchStatus === "fetching" ? query.promise : undefined
+      const result = await (inFlight ?? fetchTorrentListPage(view, page, { signal }))
+      if (signal.aborted || result.partialResults || result.total !== list.totalCount) return
+      const rows = result.crossInstanceTorrents ?? result.cross_instance_torrents ?? result.torrents
+      for (const row of rows) {
+        if (excluded.has(getSelectionIdentity(row, list.isCrossInstanceEndpoint, instanceId))) continue
+        if (selected) return
+        selected = row
+      }
+      if (!result.hasMore) break
+    }
+    return selected
   }
 
   const toggleGroup = useCallback((id: string) => dispatchExpansion({ type: "toggleGroup", id }), [])
 
   return {
     ...list,
+    isSwitching,
     visibleRows,
-    // The rest of this render pass still runs with the old window, so clamp it.
     loadedRows: Math.min(loadMoreWindow.loadedRows, visibleRows.length),
-    hasMoreRows: loadMoreWindow.loadedRows < loadMoreWindow.listLength || !hasLoadedAll,
+    hasMoreRows: loadMoreWindow.loadedRows < loadMoreWindow.listLength || (!hasLoadedAll && !showsPreviousScope),
     reportNearEnd,
+    findUnloadedTorrent,
     listKey,
     groupExpansion,
     toggleGroup,

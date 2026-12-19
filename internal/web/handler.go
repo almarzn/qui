@@ -14,6 +14,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog/log"
+
+	"github.com/autobrr/qui/internal/buildinfo"
 )
 
 type Handler struct {
@@ -64,9 +66,6 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/swizzin.png", h.serveAssets)
 	r.Get("/napster.png", h.serveAssets)
 
-	// Redirect /index.html to the SPA root so SSO proxies that preserve
-	// the original request path (Pangolin, Cloudflare Access, etc.) don't
-	// land on a client-side 404.
 	spaRoot := h.baseURL
 	if spaRoot == "" {
 		spaRoot = "/"
@@ -139,6 +138,8 @@ func (h *Handler) serveAssets(w http.ResponseWriter, r *http.Request) {
 
 	if strings.Contains(path, "-") && (ext == ".js" || ext == ".css") {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else if path == "sw.js" {
+		w.Header().Set("Cache-Control", "no-cache")
 	}
 
 	needsModification := h.baseURL != "" && h.baseURL != "/" &&
@@ -154,9 +155,6 @@ func (h *Handler) serveAssets(w http.ResponseWriter, r *http.Request) {
 		modifiedContent := string(content)
 		basePrefix := strings.TrimSuffix(h.baseURL, "/")
 
-		// Modify service worker files to use correct base URL. sw.js needs no
-		// rewrite: Workbox resolves relative precache URLs against the script URL,
-		// so under /qui/sw.js the cache keys are already /qui/...
 		switch path {
 		case "registerSW.js":
 			modifiedContent = strings.ReplaceAll(modifiedContent, `'/sw.js'`, `'`+basePrefix+`/sw.js'`)
@@ -191,8 +189,6 @@ func (h *Handler) serveSPA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Inject base URL as a global variable before other scripts
-	// This allows the frontend to access it without needing a rebuild
 	baseURL := h.baseURL
 	if baseURL == "" {
 		baseURL = "/"
@@ -202,14 +198,18 @@ func (h *Handler) serveSPA(w http.ResponseWriter, r *http.Request) {
 		baseURL += "/"
 	}
 
-	scriptTag := fmt.Sprintf(`<script>window.__QUI_BASE_URL__=%q;window.__QUI_VERSION__=%q;</script>`, baseURL, h.version)
-
-	modifiedContent := strings.Replace(
-		string(content),
-		"</head>",
-		scriptTag+"</head>",
-		1,
+	scriptTag := fmt.Sprintf(
+		`<script>window.__QUI_BASE_URL__=%q;window.__QUI_VERSION__=%q;window.__QUI_COMMIT__=%q;</script>`,
+		baseURL, h.version, strings.TrimSpace(buildinfo.Commit),
 	)
+
+	html := string(content)
+	var modifiedContent string
+	if strings.Contains(html, "<head>") {
+		modifiedContent = strings.Replace(html, "<head>", "<head>"+scriptTag, 1)
+	} else {
+		modifiedContent = strings.Replace(html, "</head>", scriptTag+"</head>", 1)
+	}
 
 	if baseURL != "/" {
 		basePrefix := strings.TrimSuffix(baseURL, "/")

@@ -4,7 +4,6 @@
 package handlers
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -42,8 +41,6 @@ func NewAutomationHandler(store *models.AutomationStore, activityStore *models.A
 	}
 }
 
-// SetCrossSeedRoutes lets the Instance limit check of a Transfer rule read
-// the Cross-seed instance of its target.
 func (h *AutomationHandler) SetCrossSeedRoutes(routes *crossseedroute.Service) {
 	if routes != nil {
 		h.routes = routes.CrossSeedRouteStore
@@ -51,20 +48,21 @@ func (h *AutomationHandler) SetCrossSeedRoutes(routes *crossseedroute.Service) {
 }
 
 type AutomationPayload struct {
-	Name            string                   `json:"name" doc:"Rule name. Required."`
-	TrackerPattern  string                   `json:"trackerPattern" doc:"Tracker domains that the rule applies to, separated by commas. '*' matches all trackers. 'tracker.example.com' matches one domain, '*.example.com' its subdomains, and '.example.com' the domain and its subdomains. A leading '!' excludes a domain."`
-	TrackerDomains  []string                 `json:"trackerDomains" doc:"-"`
-	Enabled         *bool                    `json:"enabled" doc:"Whether the rule runs. Import always sets it to 'false'. Edit as JSON keeps the current value."`
-	DryRun          *bool                    `json:"dryRun" doc:"When 'true', the rule logs what it would do and changes nothing. Default 'false'."`
-	Notify          *bool                    `json:"notify" doc:"When 'true', qui sends a notification when the rule acts. Default 'true'."`
-	SortOrder       *int                     `json:"sortOrder" doc:"Position of the rule in the list. Import puts the rule at the end. Edit as JSON keeps the current value."`
-	IntervalSeconds *int                     `json:"intervalSeconds,omitempty" doc:"How often the rule runs, in seconds. At least '60'. Default '900' (15 minutes)."`
-	Conditions      *models.ActionConditions `json:"conditions" doc:"The actions of the rule, each with its condition. All running actions must have the same condition, or qui refuses to save the rule. An action runs when its 'enabled' is 'true', and 'autoManagement' runs whenever it is present. Required."`
-	FreeSpaceSource *models.FreeSpaceSource  `json:"freeSpaceSource,omitempty" doc:"Where the 'FREE_SPACE' condition field reads free space. Default: the free space that qBittorrent reports."`
-	SortingConfig   *models.SortingConfig    `json:"sortingConfig,omitempty" doc:"The order in which the rule processes torrents. Default: oldest first."`
-	PreviewLimit    *int                     `json:"previewLimit" doc:"-"`
-	PreviewOffset   *int                     `json:"previewOffset" doc:"-"`
-	PreviewView     string                   `json:"previewView,omitempty" doc:"-"` // "needed" (default) or "eligible"
+	InstanceSelection models.InstanceSelection `json:"instanceSelection,omitzero" doc:"Global rules only. New rules include all instances by default. Omit this key on update to keep the current selection."`
+	Name              string                   `json:"name" doc:"Rule name. Required."`
+	TrackerPattern    string                   `json:"trackerPattern" doc:"Tracker domains that the rule applies to, separated by commas. '*' matches all trackers. 'tracker.example.com' matches one domain, '*.example.com' its subdomains, and '.example.com' the domain and its subdomains. A leading '!' excludes a domain."`
+	TrackerDomains    []string                 `json:"trackerDomains" doc:"-"`
+	Enabled           *bool                    `json:"enabled" doc:"Whether the rule runs. Import always sets it to 'false'. Edit as JSON keeps the current value unless you add new instance references."`
+	DryRun            *bool                    `json:"dryRun" doc:"When 'true', the rule logs what it would do and changes nothing. Default 'false'."`
+	Notify            *bool                    `json:"notify" doc:"When 'true', qui sends a notification when the rule acts. Default 'true'."`
+	SortOrder         *int                     `json:"sortOrder" doc:"Position of the rule in the list. Import puts the rule at the end. Edit as JSON keeps the current value."`
+	IntervalSeconds   *int                     `json:"intervalSeconds,omitempty" doc:"How often the rule runs, in seconds. At least '60'. Default '900' (15 minutes)."`
+	Conditions        *models.ActionConditions `json:"conditions" doc:"The actions of the rule, each with its condition. All running actions must have the same condition, or qui refuses to save the rule. An action runs when its 'enabled' is 'true', and 'autoManagement' runs whenever it is present. Required."`
+	FreeSpaceSource   *models.FreeSpaceSource  `json:"freeSpaceSource,omitempty" doc:"Where the 'FREE_SPACE' condition field reads free space. Default: the free space that qBittorrent reports."`
+	SortingConfig     *models.SortingConfig    `json:"sortingConfig,omitempty" doc:"The order in which the rule processes torrents. Default: oldest first."`
+	PreviewLimit      *int                     `json:"previewLimit" doc:"-"`
+	PreviewOffset     *int                     `json:"previewOffset" doc:"-"`
+	PreviewView       string                   `json:"previewView,omitempty" doc:"-"`
 }
 
 type AutomationDryRunResult struct {
@@ -73,26 +71,25 @@ type AutomationDryRunResult struct {
 	Activities  []*models.AutomationActivity `json:"activities,omitempty"`
 }
 
-// toModel converts the payload to an Automation model.
-// TrackerDomains is input only: older clients and hand-written JSON send it, and it is read only when TrackerPattern is empty.
-func (p *AutomationPayload) toModel(instanceID int, id int) *models.Automation {
+func (p *AutomationPayload) toModel(owner models.RuleOwner, id int) *models.Automation {
 	trackerPattern := p.TrackerPattern
 	if strings.TrimSpace(trackerPattern) == "" {
 		trackerPattern = strings.Join(models.SanitizeCommaSeparatedStringSlice(p.TrackerDomains), ",")
 	}
 
 	automation := &models.Automation{
-		ID:              id,
-		InstanceID:      instanceID,
-		Name:            p.Name,
-		TrackerPattern:  trackerPattern,
-		Conditions:      p.Conditions,
-		FreeSpaceSource: p.FreeSpaceSource,
-		SortingConfig:   p.SortingConfig,
-		Enabled:         true,
-		DryRun:          false,
-		Notify:          true,
-		IntervalSeconds: p.IntervalSeconds,
+		ID:                id,
+		Owner:             owner,
+		InstanceSelection: p.InstanceSelection,
+		Name:              p.Name,
+		TrackerPattern:    trackerPattern,
+		Conditions:        p.Conditions,
+		FreeSpaceSource:   p.FreeSpaceSource,
+		SortingConfig:     p.SortingConfig,
+		Enabled:           true,
+		DryRun:            false,
+		Notify:            true,
+		IntervalSeconds:   p.IntervalSeconds,
 	}
 	if p.Enabled != nil {
 		automation.Enabled = *p.Enabled
@@ -115,14 +112,18 @@ func (h *AutomationHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	automations, err := h.store.ListByInstance(r.Context(), instanceID)
+	automations, err := h.store.List(r.Context(), models.InstanceRuleOwner(instanceID))
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("failed to list automations")
 		RespondError(w, http.StatusInternalServerError, "Failed to load automations")
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, automations)
+	if automations == nil {
+		automations = []*models.Automation{}
+	}
+
+	RespondJSON(w, r, http.StatusOK, automations)
 }
 
 func (h *AutomationHandler) Create(w http.ResponseWriter, r *http.Request) {
@@ -137,14 +138,14 @@ func (h *AutomationHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	automation, err := h.store.Create(r.Context(), payload.toModel(instanceID, 0))
+	automation, err := h.store.Create(r.Context(), payload.toModel(models.InstanceRuleOwner(instanceID), 0))
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("failed to create automation")
 		RespondError(w, http.StatusInternalServerError, "Failed to create automation")
 		return
 	}
 
-	RespondJSON(w, http.StatusCreated, automation)
+	RespondJSON(w, r, http.StatusCreated, automation)
 }
 
 func (h *AutomationHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -160,7 +161,7 @@ func (h *AutomationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, err := h.store.Get(r.Context(), instanceID, ruleID)
+	existing, err := h.store.Get(r.Context(), models.InstanceRuleOwner(instanceID), ruleID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			RespondError(w, http.StatusNotFound, "Automation not found")
@@ -177,7 +178,7 @@ func (h *AutomationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	automation, err := h.store.Update(r.Context(), payload.toModel(instanceID, ruleID))
+	automation, err := h.store.Update(r.Context(), payload.toModel(models.InstanceRuleOwner(instanceID), ruleID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			log.Error().Err(err).Int("instanceID", instanceID).Int("automationID", ruleID).Msg("automation not found for update")
@@ -189,7 +190,7 @@ func (h *AutomationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, automation)
+	RespondJSON(w, r, http.StatusOK, automation)
 }
 
 func (h *AutomationHandler) Delete(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +206,7 @@ func (h *AutomationHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.Delete(r.Context(), instanceID, ruleID); err != nil {
+	if err := h.store.Delete(r.Context(), models.InstanceRuleOwner(instanceID), ruleID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			RespondError(w, http.StatusNotFound, "Automation not found")
 			return
@@ -215,7 +216,7 @@ func (h *AutomationHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusNoContent, nil)
+	RespondJSON(w, r, http.StatusNoContent, nil)
 }
 
 func (h *AutomationHandler) Reorder(w http.ResponseWriter, r *http.Request) {
@@ -232,13 +233,13 @@ func (h *AutomationHandler) Reorder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.Reorder(r.Context(), instanceID, payload.OrderedIDs); err != nil {
+	if err := h.store.Reorder(r.Context(), models.InstanceRuleOwner(instanceID), payload.OrderedIDs); err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("failed to reorder automations")
 		RespondError(w, http.StatusInternalServerError, "Failed to reorder automations")
 		return
 	}
 
-	RespondJSON(w, http.StatusNoContent, nil)
+	RespondJSON(w, r, http.StatusNoContent, nil)
 }
 
 func (h *AutomationHandler) ApplyNow(w http.ResponseWriter, r *http.Request) {
@@ -247,13 +248,12 @@ func (h *AutomationHandler) ApplyNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rules, err := h.store.ListByInstance(r.Context(), instanceID)
+	rules, err := h.store.List(r.Context(), models.InstanceRuleOwner(instanceID))
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("automations: failed to list rules for manual apply")
 		RespondError(w, http.StatusInternalServerError, "Failed to apply automations")
 		return
 	}
-	// The run skips a disabled rule.
 	rules = slices.DeleteFunc(rules, func(rule *models.Automation) bool { return !rule.Enabled })
 	if !h.canReachExportTargets(w, r, rules...) {
 		return
@@ -275,10 +275,9 @@ func (h *AutomationHandler) ApplyNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusAccepted, map[string]string{"status": "applied"})
+	RespondJSON(w, r, http.StatusAccepted, map[string]string{"status": "applied"})
 }
 
-// ApplyRuleNow runs one saved rule immediately and applies its actions. A rule with DryRun set stays a simulation.
 func (h *AutomationHandler) ApplyRuleNow(w http.ResponseWriter, r *http.Request) {
 	instanceID, err := parseInstanceID(w, r)
 	if err != nil {
@@ -291,7 +290,7 @@ func (h *AutomationHandler) ApplyRuleNow(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	rule, err := h.store.Get(r.Context(), instanceID, ruleID)
+	rule, err := h.store.Get(r.Context(), models.InstanceRuleOwner(instanceID), ruleID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			RespondError(w, http.StatusNotFound, "Automation not found")
@@ -325,7 +324,7 @@ func (h *AutomationHandler) ApplyRuleNow(w http.ResponseWriter, r *http.Request)
 	if rule.DryRun {
 		status = "dry-run-completed"
 	}
-	RespondJSON(w, http.StatusAccepted, AutomationDryRunResult{
+	RespondJSON(w, r, http.StatusAccepted, AutomationDryRunResult{
 		Status:      status,
 		ActivityIDs: activityIDs(activities),
 		Activities:  activities,
@@ -343,32 +342,43 @@ func (h *AutomationHandler) DryRunNow(w http.ResponseWriter, r *http.Request) {
 		RespondError(w, status, msg)
 		return
 	}
+	h.dryRun(w, r, payload.toModel(models.InstanceRuleOwner(instanceID), 0), instanceID)
+}
 
+func respondIfExcluded(w http.ResponseWriter, err error) bool {
+	if _, refusal := errors.AsType[*automations.RuleError](err); !refusal && !errors.Is(err, automations.ErrInstanceExcluded) {
+		return false
+	}
+	RespondError(w, http.StatusBadRequest, err.Error())
+	return true
+}
+
+func (h *AutomationHandler) dryRun(w http.ResponseWriter, r *http.Request, automation *models.Automation, instanceID int) {
 	if h.service == nil {
 		RespondError(w, http.StatusServiceUnavailable, "Automations service not available")
 		return
 	}
 
-	automation := payload.toModel(instanceID, 0)
 	automation.Enabled = true
 	automation.DryRun = true
 
-	activities, err := h.service.ApplyRuleDryRun(r.Context(), instanceID, automation)
+	activities, err := h.service.ApplyRuleDryRun(automations.WithHiddenHashOrder(r.Context(), middleware.HasNoAudience(r)), instanceID, automation)
+	if respondIfExcluded(w, err) {
+		return
+	}
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("automations: manual dry-run failed")
 		RespondError(w, http.StatusInternalServerError, "Failed to run dry-run")
 		return
 	}
 
-	RespondJSON(w, http.StatusAccepted, AutomationDryRunResult{
+	RespondJSON(w, r, http.StatusAccepted, AutomationDryRunResult{
 		Status:      "dry-run-completed",
 		ActivityIDs: activityIDs(activities),
 		Activities:  activities,
 	})
 }
 
-// canReachExportTargets refuses the request when a rule exports or transfers to
-// an instance outside the Instance limit of the API key.
 func (h *AutomationHandler) canReachExportTargets(w http.ResponseWriter, r *http.Request, rules ...*models.Automation) bool {
 	for _, rule := range rules {
 		if status, message := h.reachTargets(r, rule.Conditions); status != 0 {
@@ -379,10 +389,6 @@ func (h *AutomationHandler) canReachExportTargets(w http.ResponseWriter, r *http
 	return true
 }
 
-// reachTargets checks each instance that the running Export and Transfer
-// actions of a rule add torrents to against the Instance limit of the API key:
-// each target, and the Cross-seed instance of a Transfer target. It returns
-// the status and the message of the refusal, or 0.
 func (h *AutomationHandler) reachTargets(r *http.Request, conditions *models.ActionConditions) (int, string) {
 	targets := targetInstances(conditions)
 	if transfer := conditions.TransferToInstance; transfer != nil && transfer.Enabled && h.routes != nil {
@@ -403,8 +409,6 @@ func (h *AutomationHandler) reachTargets(r *http.Request, conditions *models.Act
 	return 0, ""
 }
 
-// targetInstances returns the instances that the running Export and Transfer
-// actions of a rule add torrents to.
 func targetInstances(conditions *models.ActionConditions) []int {
 	var targets []int
 	if export := conditions.ExportToInstance; export != nil && export.Enabled {
@@ -437,8 +441,6 @@ func parseInstanceID(w http.ResponseWriter, r *http.Request) (int, error) {
 	return instanceID, nil
 }
 
-// decodeAndCheckPayload decodes and checks the rule in the request body, and checks that the instances and the external program it names exist.
-// saves tells whether the request stores the rule. On failure it returns a nil payload with the HTTP status code and message.
 func (h *AutomationHandler) decodeAndCheckPayload(r *http.Request, instanceID int, stored *models.Automation, saves bool) (*AutomationPayload, int, string) {
 	ctx := r.Context()
 	var instance *models.Instance
@@ -454,9 +456,12 @@ func (h *AutomationHandler) decodeAndCheckPayload(r *http.Request, instanceID in
 		}
 	}
 
-	payload, err := decodeAutomationPayload(r.Body, instanceID, instance, stored, saves)
+	payload, err := decodeAutomationPayload(r.Body, models.InstanceRuleOwner(instanceID), instance, stored, saves)
 	if err != nil {
 		log.Warn().Err(err).Int("instanceID", instanceID).Msg("automations: invalid rule payload")
+		return nil, http.StatusBadRequest, err.Error()
+	}
+	if err := hiddenReadOf(r, payload, stored); err != nil {
 		return nil, http.StatusBadRequest, err.Error()
 	}
 
@@ -475,21 +480,28 @@ func (h *AutomationHandler) decodeAndCheckPayload(r *http.Request, instanceID in
 		}
 	}
 
-	// Verify the referenced external program exists
-	if program := payload.Conditions.ExternalProgram; program != nil && program.Enabled && program.ProgramID > 0 {
-		if h.externalProgramStore == nil {
-			log.Warn().Msg("automations: external program store is nil, skipping program existence check")
-			return nil, http.StatusServiceUnavailable, "External program service not available"
-		}
-		if _, err := h.externalProgramStore.GetByID(ctx, program.ProgramID); err != nil {
-			if errors.Is(err, models.ErrExternalProgramNotFound) {
-				return nil, http.StatusBadRequest, "Referenced external program does not exist"
-			}
-			return nil, http.StatusInternalServerError, "Failed to verify external program"
-		}
+	if status, message := h.checkProgram(r, payload.Conditions); status != 0 {
+		return nil, status, message
 	}
-
 	return payload, 0, ""
+}
+
+func (h *AutomationHandler) checkProgram(r *http.Request, conditions *models.ActionConditions) (int, string) {
+	program := conditions.ExternalProgram
+	if program == nil || !program.Enabled || program.ProgramID <= 0 {
+		return 0, ""
+	}
+	if h.externalProgramStore == nil {
+		log.Warn().Msg("automations: external program store is nil, skipping program existence check")
+		return http.StatusServiceUnavailable, "External program service not available"
+	}
+	if _, err := h.externalProgramStore.GetByID(r.Context(), program.ProgramID); err != nil {
+		if errors.Is(err, models.ErrExternalProgramNotFound) {
+			return http.StatusBadRequest, "Referenced external program does not exist"
+		}
+		return http.StatusInternalServerError, "Failed to verify external program"
+	}
+	return 0, ""
 }
 
 func (h *AutomationHandler) ListActivity(w http.ResponseWriter, r *http.Request) {
@@ -509,7 +521,7 @@ func (h *AutomationHandler) ListActivity(w http.ResponseWriter, r *http.Request)
 	}
 
 	if h.activityStore == nil {
-		RespondJSON(w, http.StatusOK, []*models.AutomationActivity{})
+		RespondJSON(w, r, http.StatusOK, []*models.AutomationActivity{})
 		return
 	}
 
@@ -524,7 +536,7 @@ func (h *AutomationHandler) ListActivity(w http.ResponseWriter, r *http.Request)
 		activities = []*models.AutomationActivity{}
 	}
 
-	RespondJSON(w, http.StatusOK, activities)
+	RespondJSON(w, r, http.StatusOK, activities)
 }
 
 func (h *AutomationHandler) GetActivityRun(w http.ResponseWriter, r *http.Request) {
@@ -558,13 +570,13 @@ func (h *AutomationHandler) GetActivityRun(w http.ResponseWriter, r *http.Reques
 	}
 
 	if h.service == nil {
-		RespondError(w, http.StatusNotFound, "Run details not available (in-memory only)")
+		RespondError(w, http.StatusNotFound, "Run details not available")
 		return
 	}
 
-	run, err := h.service.GetActivityRun(instanceID, activityID, limit, offset)
+	run, err := h.service.GetActivityRun(r.Context(), instanceID, activityID, limit, offset)
 	if errors.Is(err, automations.ErrActivityRunNotFound) {
-		RespondError(w, http.StatusNotFound, "Run details not available (in-memory only)")
+		RespondError(w, http.StatusNotFound, "Run details not available")
 		return
 	}
 	if err != nil {
@@ -573,7 +585,7 @@ func (h *AutomationHandler) GetActivityRun(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, run)
+	RespondJSON(w, r, http.StatusOK, run)
 }
 
 func (h *AutomationHandler) DeleteActivity(w http.ResponseWriter, r *http.Request) {
@@ -590,7 +602,7 @@ func (h *AutomationHandler) DeleteActivity(w http.ResponseWriter, r *http.Reques
 	}
 
 	if h.activityStore == nil {
-		RespondJSON(w, http.StatusOK, map[string]int64{"deleted": 0})
+		RespondJSON(w, r, http.StatusOK, map[string]int64{"deleted": 0})
 		return
 	}
 
@@ -601,10 +613,9 @@ func (h *AutomationHandler) DeleteActivity(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, map[string]int64{"deleted": deleted})
+	RespondJSON(w, r, http.StatusOK, map[string]int64{"deleted": deleted})
 }
 
-// previewActionType represents which preview action to perform.
 type previewActionType int
 
 const (
@@ -612,12 +623,9 @@ const (
 	previewActionDelete
 	previewActionCategory
 	previewActionTag
-	previewActionBoth // error case
+	previewActionDeleteAndCategory
 )
 
-// detectPreviewAction determines which preview action is enabled in the payload.
-// Tag preview is detected only when neither delete nor category is enabled, so
-// combined rules keep their existing dispatch behavior.
 func detectPreviewAction(conditions *models.ActionConditions) previewActionType {
 	hasDelete := conditions != nil && conditions.Delete != nil && conditions.Delete.Enabled
 	hasCategory := conditions != nil && conditions.Category != nil && conditions.Category.Enabled
@@ -631,7 +639,7 @@ func detectPreviewAction(conditions *models.ActionConditions) previewActionType 
 
 	switch {
 	case hasDelete && hasCategory:
-		return previewActionBoth
+		return previewActionDeleteAndCategory
 	case hasCategory:
 		return previewActionCategory
 	case hasDelete:
@@ -648,9 +656,12 @@ func (h *AutomationHandler) PreviewDeleteRule(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		return
 	}
+	h.preview(w, r, models.InstanceRuleOwner(instanceID), instanceID)
+}
 
+func (h *AutomationHandler) preview(w http.ResponseWriter, r *http.Request, owner models.RuleOwner, instanceID int) {
 	var payload AutomationPayload
-	if err = json.NewDecoder(r.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		log.Warn().Err(err).Int("instanceID", instanceID).Msg("automations: failed to decode preview payload")
 		RespondError(w, http.StatusBadRequest, "Invalid request payload")
 		return
@@ -661,35 +672,41 @@ func (h *AutomationHandler) PreviewDeleteRule(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if err := hiddenReadOf(r, &payload, nil); err != nil {
+		RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if status, msg := h.checkSelection(r, &payload, owner, nil, false); status != 0 {
+		RespondError(w, status, msg)
+		return
+	}
 	action := detectPreviewAction(payload.Conditions)
 	switch action {
-	case previewActionBoth:
+	case previewActionDeleteAndCategory:
 		RespondError(w, http.StatusBadRequest, "Cannot preview rule with both delete and category actions enabled")
 		return
 	case previewActionNone:
 		RespondError(w, http.StatusBadRequest, "Preview requires a delete, category, or tag action to be enabled")
 		return
 	case previewActionDelete, previewActionCategory, previewActionTag:
-		// Valid actions - continue processing
 	}
 
-	automation := payload.toModel(instanceID, 0)
+	automation := payload.toModel(owner, 0)
 	previewLimit, previewOffset := payload.previewPagination()
 
 	if action == previewActionCategory {
-		h.handleCategoryPreview(r.Context(), w, instanceID, automation, previewLimit, previewOffset)
+		h.handleCategoryPreview(w, r, instanceID, automation, previewLimit, previewOffset)
 		return
 	}
 
 	if action == previewActionTag {
-		h.handleTagPreview(r.Context(), w, instanceID, automation, previewLimit, previewOffset)
+		h.handleTagPreview(w, r, instanceID, automation, previewLimit, previewOffset)
 		return
 	}
 
-	h.handleDeletePreview(r.Context(), w, instanceID, automation, previewLimit, previewOffset, payload.PreviewView)
+	h.handleDeletePreview(w, r, instanceID, automation, previewLimit, previewOffset, payload.PreviewView)
 }
 
-// previewPagination extracts limit and offset from payload with defaults.
 func (p *AutomationPayload) previewPagination() (limit, offset int) {
 	if p.PreviewLimit != nil {
 		limit = *p.PreviewLimit
@@ -700,40 +717,52 @@ func (p *AutomationPayload) previewPagination() (limit, offset int) {
 	return
 }
 
-func (h *AutomationHandler) handleCategoryPreview(ctx context.Context, w http.ResponseWriter, instanceID int, automation *models.Automation, limit, offset int) {
-	result, err := h.service.PreviewCategoryRule(ctx, instanceID, automation, limit, offset)
+func (h *AutomationHandler) handleCategoryPreview(w http.ResponseWriter, r *http.Request, instanceID int, automation *models.Automation, limit, offset int) {
+	result, err := h.service.PreviewCategoryRule(automations.WithHiddenHashOrder(r.Context(), middleware.HasNoAudience(r)), instanceID, automation, limit, offset)
+	if respondIfExcluded(w, err) {
+		return
+	}
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("automations: failed to preview category rule")
 		RespondError(w, http.StatusInternalServerError, "Failed to preview automation")
 		return
 	}
-	RespondJSON(w, http.StatusOK, result)
+	RespondJSON(w, r, http.StatusOK, result)
 }
 
-func (h *AutomationHandler) handleTagPreview(ctx context.Context, w http.ResponseWriter, instanceID int, automation *models.Automation, limit, offset int) {
-	result, err := h.service.PreviewTagRule(ctx, instanceID, automation, limit, offset)
+func (h *AutomationHandler) handleTagPreview(w http.ResponseWriter, r *http.Request, instanceID int, automation *models.Automation, limit, offset int) {
+	result, err := h.service.PreviewTagRule(automations.WithHiddenHashOrder(r.Context(), middleware.HasNoAudience(r)), instanceID, automation, limit, offset)
+	if respondIfExcluded(w, err) {
+		return
+	}
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("automations: failed to preview tag rule")
 		RespondError(w, http.StatusInternalServerError, "Failed to preview automation")
 		return
 	}
-	RespondJSON(w, http.StatusOK, result)
+	RespondJSON(w, r, http.StatusOK, result)
 }
 
-func (h *AutomationHandler) handleDeletePreview(ctx context.Context, w http.ResponseWriter, instanceID int, automation *models.Automation, limit, offset int, previewView string) {
+func (h *AutomationHandler) handleDeletePreview(w http.ResponseWriter, r *http.Request, instanceID int, automation *models.Automation, limit, offset int, previewView string) {
 	if previewView == "" {
 		previewView = "needed"
 	}
-	result, err := h.service.PreviewDeleteRule(ctx, instanceID, automation, limit, offset, previewView)
+	result, err := h.service.PreviewDeleteRule(automations.WithHiddenHashOrder(r.Context(), middleware.HasNoAudience(r)), instanceID, automation, limit, offset, previewView)
+	if errors.Is(err, automations.ErrUnregisteredSinceNotLoaded) {
+		RespondError(w, http.StatusServiceUnavailable, err.Error()+". Try again in a minute.")
+		return
+	}
+	if respondIfExcluded(w, err) {
+		return
+	}
 	if err != nil {
 		log.Error().Err(err).Int("instanceID", instanceID).Msg("automations: failed to preview delete rule")
 		RespondError(w, http.StatusInternalServerError, "Failed to preview automation")
 		return
 	}
-	RespondJSON(w, http.StatusOK, result)
+	RespondJSON(w, r, http.StatusOK, result)
 }
 
-// ValidateRegex validates all regex patterns in the automation conditions.
 func (h *AutomationHandler) ValidateRegex(w http.ResponseWriter, r *http.Request) {
 	var payload AutomationPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -744,7 +773,7 @@ func (h *AutomationHandler) ValidateRegex(w http.ResponseWriter, r *http.Request
 
 	validationErrors := automations.ConditionRegexErrors(payload.Conditions)
 
-	RespondJSON(w, http.StatusOK, map[string]any{
+	RespondJSON(w, r, http.StatusOK, map[string]any{
 		"valid":  len(validationErrors) == 0,
 		"errors": validationErrors,
 	})

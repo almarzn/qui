@@ -8,7 +8,6 @@ import { cleanup, fireEvent, render } from "@testing-library/react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import type { Instance } from "@/types"
 
-// Keep the module's other exports (initReactI18next is pulled in through the import graph).
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal<typeof import("react-i18next")>(),
   useTranslation: () => ({ t: (key: string) => key }),
@@ -18,8 +17,6 @@ vi.mock("@/hooks/useDateTimeFormatters", () => ({
   useDateTimeFormatters: () => ({ formatISOTimestamp: (iso: string) => iso }),
 }))
 
-// Stable singletons stand in for React Query's cache: reopening the preview gets
-// the same first-page object back, which is what made a reused dialog show nothing.
 const { instances, runsQuery, firstPage, secondPage, setFilesFound, idleQuery, idleMutation } = vi.hoisted(() => {
   const run = {
     id: 1, instanceId: 1, status: "preview_ready", triggeredBy: "manual", scanPaths: [],
@@ -58,6 +55,11 @@ vi.mock("@/hooks/useInstances", () => ({
 }))
 
 vi.mock("@/hooks/useOrphanScan", () => ({
+  ORPHAN_SCAN_RUNS_PAGE_SIZE: 5,
+  ORPHAN_SCAN_PREVIEW_PAGE_SIZE: 200,
+  useToggleOrphanScan: () => idleMutation,
+  useDiscardOrphanScanResults: () => idleMutation,
+  usePrefetchOrphanScanPreview: () => () => {},
   useOrphanScanSettings: () => idleQuery,
   useOrphanScanRuns: () => runsQuery,
   useOrphanScanRunPaths: () => ({ data: undefined, isError: false }),
@@ -73,12 +75,6 @@ import { OrphanScanOverview } from "@/components/instances/preferences/OrphanSca
 
 beforeEach(() => {
   setFilesFound(3)
-  // Radix dialog/tooltip measure through ResizeObserver, which jsdom lacks.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
 })
 
 afterEach(() => {
@@ -104,7 +100,7 @@ function button(name: string) {
 }
 
 const openPreview = () => fireEvent.click(button("preferences.orphanScanOverview.viewPreview"))
-const closePreview = () => fireEvent.click(button("actions.close"))
+const closePreview = () => fireEvent.click(button("preferences.orphanScanPreview.close"))
 
 it("shows the files again each time the preview is reopened", () => {
   renderOverview()

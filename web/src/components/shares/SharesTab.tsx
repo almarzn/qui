@@ -3,37 +3,44 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
 import { EmptyTile } from "@/components/kit/EmptyTile"
 import { Section } from "@/components/kit/Section"
+import { SharesPlaceholder } from "@/components/shares/SharesPlaceholder"
 import { RowActions, type RowAction } from "@/components/transfers/RowActions"
-import { useIncognitoDisplay } from "@/components/transfers/use-incognito-display"
 import { Progress } from "@/components/ui/progress"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { TorrentName } from "@/components/ui/torrent-name"
 import { useDateTimeFormatters } from "@/hooks/useDateTimeFormatters"
 import { useInstances } from "@/hooks/useInstances"
+import { useIncognito } from "@/lib/incognito"
 import { listShares, removeShare, sharesQueryKey, shareTorrentUrl, stopShare, unlockShare, type Share, type ShareState } from "@/lib/shares-api"
+import { patchCache } from "@/lib/optimistic"
 import { cn, formatBytes } from "@/lib/utils"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { CircleSlash, CircleStop, Download, Loader2, LockOpen, Radio, Trash2, type LucideIcon } from "lucide-react"
-import { useId } from "react"
+import { useId, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
-// A running Share changes as its recipient announces, every few minutes at most.
 const REFRESH_MS = 15_000
 
-/** The icon of each state, in the colors of the state icons of the Transfers section. */
 const stateIcons: Record<ShareState, { icon: LucideIcon; className: string }> = {
-  active: { icon: Radio, className: "text-emerald-500" },
+  active: { icon: Radio, className: "text-success" },
   ending: { icon: Loader2, className: "motion-safe:animate-spin" },
   ended: { icon: CircleSlash, className: "text-muted-foreground" },
 }
 
-/** The end reason codes that have a text in each language. The server sends "other" for a reason with no code. */
+type ShareStep = "unlock" | "stop" | "remove"
+
+const shareSteps: Record<ShareStep, { run: (id: number) => Promise<void>; patch?: (shares: Share[], id: number) => Share[]; failed: string }> = {
+  unlock: { run: unlockShare, failed: "tab.failed.unlock" },
+  stop: { run: stopShare, patch: (shares, id) => shares.map((share) => share.id === id ? { ...share, state: "ending" } : share), failed: "tab.failed.stop" },
+  remove: { run: removeShare, patch: (shares, id) => shares.filter((share) => share.id !== id), failed: "tab.failed.remove" },
+}
+
 const translatedEndReasons = new Set(["downloaded", "expired", "stopped", "torrent_deleted", "torrent_moved", "files_renamed", "share_torrent_gone"])
 
-/** The Shares section of the Transfers page: one row for each Share, the newest first. */
 export function SharesTab() {
   const { t } = useTranslation("shares")
   const query = useQuery({ queryKey: sharesQueryKey, queryFn: listShares, refetchInterval: REFRESH_MS })
@@ -47,11 +54,11 @@ export function SharesTab() {
       description={t("tab.description")}
       footer={shares.some((share) => share.state === "ended") ? t("tab.endedStay") : undefined}
       queries={[query]}
+      placeholder={<SharesPlaceholder />}
     >
       {shares.length === 0 ? (
-        <EmptyTile title={t("tab.empty")} />
+        <EmptyTile title={t("tab.empty")} description={t("tab.emptyHow")} />
       ) : (
-        // The table reaches the edges of the card, as the tables of Statistics do, and fits its columns to the card.
         <div className="@container -mx-6 border-t max-sm:-mx-4">
           <Table>
             <TableHeader>
@@ -75,12 +82,20 @@ function ShareRow({ share, instanceName }: { share: Share; instanceName: string 
   const { t, i18n } = useTranslation("shares")
   const { formatDate } = useDateTimeFormatters()
   const queryClient = useQueryClient()
-  const display = useIncognitoDisplay()
+  const incognito = useIncognito()
   const nameId = useId()
+  const [confirmStop, setConfirmStop] = useState(false)
   const action = useMutation({
-    mutationFn: (run: (id: number) => Promise<void>) => run(share.id),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: sharesQueryKey }),
-    onError: (error) => toast.error(display.text(error.message)),
+    mutationFn: (step: ShareStep) => shareSteps[step].run(share.id),
+    onMutate: (step) => {
+      const patch = shareSteps[step].patch
+      return patch && patchCache<Share[]>(queryClient, sharesQueryKey, (shares) => patch(shares, share.id))
+    },
+    onError: (error, step, rollback) => {
+      rollback?.()
+      toast.error(t(shareSteps[step].failed), { description: incognito.reason(error.message) })
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: sharesQueryKey, exact: true }),
   })
   const percent = new Intl.NumberFormat(i18n.resolvedLanguage ?? i18n.language, { style: "percent", maximumFractionDigits: 0 })
   const outside = share.tracker === "outside"
@@ -89,20 +104,18 @@ function ShareRow({ share, instanceName }: { share: Share; instanceName: string 
     ? t("tab.endedAt", { date: formatDate(new Date(share.endedAt)) })
     : t("tab.endsAt", { date: formatDate(new Date(share.expiresAt)) })
 
-  // A step of the row runs: every button waits, and the one that runs shows a spinner.
-  const step = (label: string, icon: LucideIcon, run: (id: number) => Promise<void>, destructive = false): RowAction => ({
+  const step = (label: string, icon: LucideIcon, onSelect: () => void, destructive = false): RowAction => ({
     label,
     icon,
-    onSelect: () => action.mutate(run),
+    onSelect,
     destructive,
-    pending: action.isPending && action.variables === run,
     disabled: action.isPending,
   })
   const actions: RowAction[] = [
     { label: t("dialog.result.torrent"), icon: Download, href: shareTorrentUrl(share.id) },
-    ...(active && share.firstDownloaderOnly && !outside ? [step(t("tab.unlock"), LockOpen, unlockShare)] : []),
-    ...(active ? [step(t("tab.stop"), CircleStop, stopShare, true)] : []),
-    ...(share.state === "ended" ? [step(t("tab.remove"), Trash2, removeShare, true)] : []),
+    ...(active && share.firstDownloaderOnly && !outside ? [step(t("tab.unlock"), LockOpen, () => action.mutate("unlock"))] : []),
+    ...(active ? [step(t("tab.stop"), CircleStop, () => setConfirmStop(true), true)] : []),
+    ...(share.state === "ended" ? [step(t("tab.remove"), Trash2, () => action.mutate("remove"), true)] : []),
   ]
   const progress = (
     <div className="mt-1.5 w-full max-w-48 space-y-1">
@@ -118,14 +131,12 @@ function ShareRow({ share, instanceName }: { share: Share; instanceName: string 
   return (
     <TableRow data-share-id={share.id}>
       <TableCell className="w-full max-w-0 pl-6 align-top whitespace-normal max-sm:pl-4">
-        {/* The name wraps in full on touch, where no pointer opens its tooltip. */}
-        <div id={nameId} className="font-medium"><TorrentName name={display.name(share)} className="pointer-fine:line-clamp-2" /></div>
+        <div id={nameId} className="font-medium"><TorrentName name={incognito.torrentName(share)} className="pointer-fine:line-clamp-2" /></div>
         <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
           <span>{instanceName}</span>
           <span aria-hidden="true">·</span>
           <span>{end}</span>
         </div>
-        {/* A narrow table has no State column, so the row names the state and the progress here. */}
         <div className="mt-1 text-xs @lg:hidden">
           <StateLabel state={share.state} />
           {progress}
@@ -134,9 +145,7 @@ function ShareRow({ share, instanceName }: { share: Share; instanceName: string 
           <p className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
             {translatedEndReasons.has(share.endReasonCode)
               ? t(`tab.endReason.${share.endReasonCode}`)
-              // A reason with no code, such as a failed start, has no translation, so the row shows the English text of the server.
-              // That text can name the instance, so incognito mode hides it.
-              : display.text(share.endReason)}
+              : incognito.reason(share.endReason)}
           </p>
         )}
         <div className="mt-2 text-xs">
@@ -147,7 +156,7 @@ function ShareRow({ share, instanceName }: { share: Share; instanceName: string 
             <ul className="mt-0.5 space-y-0.5">
               {share.peers.map((peer) => (
                 <li key={peer.address} className="flex gap-3 font-mono">
-                  <span className="[overflow-wrap:anywhere]">{display.peerAddress(peer.address)}</span>
+                  <span className="[overflow-wrap:anywhere]">{incognito.peerAddress(peer.address)}</span>
                   <span className="text-muted-foreground tabular-nums">{percent.format(peer.progress)}</span>
                 </li>
               ))}
@@ -161,6 +170,14 @@ function ShareRow({ share, instanceName }: { share: Share; instanceName: string 
       </TableCell>
       <TableCell className="pr-6 max-sm:pr-4">
         <RowActions actions={actions} describedBy={nameId} />
+        <ConfirmDialog
+          open={confirmStop}
+          onOpenChange={setConfirmStop}
+          title={t("tab.stopConfirm.title")}
+          description={t("tab.stopConfirm.description", { name: incognito.torrentName(share) })}
+          confirmLabel={t("tab.stopConfirm.confirm")}
+          onConfirm={() => action.mutate("stop")}
+        />
       </TableCell>
     </TableRow>
   )

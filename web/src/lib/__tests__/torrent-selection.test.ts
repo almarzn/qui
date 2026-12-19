@@ -76,6 +76,44 @@ describe("selectionReducer", () => {
       { isAllSelected: false, selected: ["c"], excluded: [] },
     ],
     [
+      "extend range adds rows on grow and removes non-base rows on shrink",
+      [
+        { type: "tick", keys: ["a", "b"], checked: true },
+        { type: "extendRange", startKey: "b", cursorKey: "c", rangeKeys: ["b", "c"] },
+        { type: "extendRange", startKey: "b", cursorKey: "d", step: { kind: "add", key: "d" } },
+        { type: "extendRange", startKey: "b", cursorKey: "c", step: { kind: "remove", key: "d" } },
+      ],
+      { isAllSelected: false, selected: ["a", "b", "c"], excluded: [] },
+    ],
+    [
+      "extend range keeps rows that were ticked before the run when shrinking past them",
+      [
+        { type: "tick", keys: ["b", "c"], checked: true },
+        { type: "extendRange", startKey: "b", cursorKey: "c", rangeKeys: ["b", "c"] },
+        { type: "extendRange", startKey: "b", cursorKey: "d", step: { kind: "add", key: "d" } },
+        { type: "extendRange", startKey: "b", cursorKey: "c", step: { kind: "remove", key: "d" } },
+        { type: "extendRange", startKey: "b", cursorKey: "b", step: { kind: "remove", key: "c" } },
+      ],
+      { isAllSelected: false, selected: ["b", "c"], excluded: [] },
+    ],
+    [
+      "extend range rebuilds from the base when given rangeKeys",
+      [
+        { type: "tick", keys: ["a", "c"], checked: true },
+        { type: "extendRange", startKey: "c", cursorKey: "d", rangeKeys: ["c", "d"] },
+        { type: "extendRange", startKey: "c", cursorKey: "b", rangeKeys: ["b", "c"] },
+      ],
+      { isAllSelected: false, selected: ["a", "b", "c"], excluded: [] },
+    ],
+    [
+      "extend range does nothing in Select all mode",
+      [
+        { type: "selectAll" },
+        { type: "extendRange", startKey: "b", cursorKey: "c", rangeKeys: ["b", "c"] },
+      ],
+      { isAllSelected: true, selected: [], excluded: [] },
+    ],
+    [
       "clear",
       [{ type: "selectAll" }, { type: "tick", keys: ["a"], checked: false }, { type: "clear" }],
       { isAllSelected: false, selected: [], excluded: [] },
@@ -94,8 +132,32 @@ describe("selectionReducer", () => {
     expect(view(run(...events))).toEqual(expected)
   })
 
+  it("restores a selection that a failed action cleared, unless the user picked again or the list changed", () => {
+    const picked = run({ type: "tick", keys: ["a", "b"], checked: true })
+
+    expect(view(selectionReducer(run(), { type: "restore", selection: picked }))).toEqual({ isAllSelected: false, selected: ["a", "b"], excluded: [] })
+    expect(view(selectionReducer(run({ type: "tick", keys: ["c"], checked: true }), { type: "restore", selection: picked }))).toEqual({ isAllSelected: false, selected: ["c"], excluded: [] })
+    expect(view(selectionReducer(run({ type: "scope", scope: "other" }), { type: "restore", selection: picked }))).toEqual({ isAllSelected: false, selected: [], excluded: [] })
+  })
+
   it("keeps the state object when clear has nothing to clear", () => {
     expect(selectionReducer(EMPTY_SELECTION, { type: "clear" })).toBe(EMPTY_SELECTION)
+  })
+
+  it.each<[string, TorrentSelectionEvent]>([
+    ["tick", { type: "tick", keys: ["a"], checked: true }],
+    ["selectOnly", { type: "selectOnly", key: "a" }],
+    ["selectAll", { type: "selectAll" }],
+    ["clear", { type: "clear" }],
+    ["endRange", { type: "endRange" }],
+    ["scope", { type: "scope", scope: "other" }],
+  ])("clears the active range run on %s", (_name, event) => {
+    const active = run(
+      { type: "selectOnly", key: "b" },
+      { type: "extendRange", startKey: "b", cursorKey: "c", rangeKeys: ["b", "c"] }
+    )
+    expect(active.rangeRun).not.toBeNull()
+    expect(selectionReducer(active, event).rangeRun).toBeNull()
   })
 })
 
@@ -271,7 +333,6 @@ describe("rememberTickedTorrents", () => {
   })
 })
 
-// regression: #3764
 describe("actionTargetInstanceIds", () => {
   const filters = {} as TorrentFilters
   const ticks = (targets: Array<{ instanceId: number; hash: string }>): ActionTarget => ({ kind: "ticks", hashes: [], targets, count: targets.length, previewTorrents: [] })

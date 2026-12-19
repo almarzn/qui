@@ -10,15 +10,8 @@ import (
 	"slices"
 )
 
-// ErrNotRetryable refuses a Retry of a Transfer that did not fail and was
-// not cancelled.
 var ErrNotRetryable = errors.New("only a failed or cancelled Transfer runs again")
 
-// Retry runs a failed or cancelled Transfer or Export run again, and returns
-// the id of the run. A Transfer that waits for its retry runs at once as the
-// same Transfer, with the data that it kept. Any other starts again as a new
-// Transfer or Export run with the same target and choices, with the checks
-// of Start, and the old row stays.
 func (s *Service) Retry(ctx context.Context, id int64) (int64, error) {
 	if s.ctx.Err() != nil {
 		return 0, errShutdown
@@ -44,7 +37,7 @@ func (s *Service) Retry(ctx context.Context, id int64) (int64, error) {
 		newID, _, err := s.Export(ctx, ExportRequest{
 			SourceInstanceID: record.SourceInstanceID,
 			TargetInstanceID: record.TargetInstanceID,
-			Hash:             m.Hash,
+			Hash:             m.Hash.String(),
 			Name:             m.Name,
 			Size:             record.Size,
 			Placement:        m.Placement,
@@ -55,22 +48,35 @@ func (s *Service) Retry(ctx context.Context, id int64) (int64, error) {
 		})
 		return newID, err
 	}
-	placement, err := s.groupPlacement(ctx, record)
+	req, err := s.requestOf(ctx, record)
 	if err != nil {
 		return 0, err
 	}
-	return s.Start(ctx, Request{
-		SourceInstanceID: record.SourceInstanceID,
-		Hash:             record.Members[0].Hash,
-		TargetInstanceID: record.TargetInstanceID,
-		Placement:        placement,
-		Options:          Options{After: record.Options.After, LeaveStopped: record.Options.LeaveStopped, ForcedWay: record.Options.ForcedWay},
-		StartedBy:        StartedByUser,
-	})
+	req.StartedBy, req.RuleID = StartedByUser, nil
+	return s.Start(ctx, req)
 }
 
-// clearRetry lets Transfer id, which waits for its retry, run now. It
-// changes nothing once the Transfer runs again or ended.
+func (s *Service) requestOf(ctx context.Context, record *Record) (Request, error) {
+	choices := record.Options.Choices
+	if choices == nil {
+		placement, err := s.groupPlacement(ctx, record)
+		if err != nil {
+			return Request{}, err
+		}
+		choices = &Choices{Placement: placement}
+	}
+	return Request{
+		SourceInstanceID: record.SourceInstanceID,
+		Hash:             record.Members[0].Hash.String(),
+		TargetInstanceID: record.TargetInstanceID,
+		Choices:          *choices,
+		Options:          Options{After: record.Options.After, LeaveStopped: record.Options.LeaveStopped, ForcedWay: record.Options.ForcedWay},
+		StartedBy:        record.StartedBy,
+		RuleID:           record.RuleID,
+		folderOfOldest:   record.Options.FolderOfOldest,
+	}, nil
+}
+
 func (s *Store) clearRetry(ctx context.Context, id int64) error {
 	if _, err := s.db.ExecContext(ctx, `UPDATE torrent_transfers SET retry_at = NULL WHERE id = ? AND state = ? AND finished_at IS NULL`,
 		id, string(StateFailed)); err != nil {
@@ -79,32 +85,25 @@ func (s *Store) clearRetry(ctx context.Context, id int64) error {
 	return nil
 }
 
-// groupPlacement returns the placement that the request of record named: the
-// target folder of the top folder of the group, with the category and tags
-// of the torrents on the target itself.
-func (s *Service) groupPlacement(ctx context.Context, record *Record) (Placement, error) {
+func (s *Service) groupPlacement(ctx context.Context, record *Record) (PlacementRequest, error) {
 	target, err := s.instance(ctx, record.TargetInstanceID)
 	if err != nil {
-		return Placement{}, err
+		return PlacementRequest{}, err
 	}
 	targetFiles, err := s.deps.Files.GetBackend(ctx, target.ID)
 	if err != nil {
-		return Placement{}, fmt.Errorf("read the files of %s: %w", target.Name, err)
+		return PlacementRequest{}, fmt.Errorf("read the files of %s: %w", target.Name, err)
 	}
 	saves := make([]string, len(record.Members))
 	for i, m := range record.Members {
 		saves[i] = m.Placement.SavePath
 	}
-	// A torrent on the Cross-seed instance of the target has no category
-	// and no tags.
 	onTarget := record.Members[max(0, slices.IndexFunc(record.Members, func(m Member) bool {
 		return m.TargetInstanceID == record.TargetInstanceID
 	}))].Placement
-	placement := Placement{Category: onTarget.Category, Tags: onTarget.Tags}
-	// A request that named no save path names none again, so the new
-	// Transfer goes to the folder that the target has for the category by then.
+	placement := PlacementRequest{Category: Given(onTarget.Category), Tags: onTarget.Tags}
 	if !record.Members[0].Placement.SavePathOfTarget {
-		placement.SavePath = topFolder(pathsOf(target, targetFiles, saves[0]), saves)
+		placement.SavePath = Given(topFolder(pathsOf(target, targetFiles, saves[0]), saves))
 	}
 	return placement, nil
 }

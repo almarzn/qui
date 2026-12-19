@@ -3,33 +3,18 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { useAuth } from "@/hooks/useAuth"
-import { AppLayout } from "@/layouts/AppLayout"
+import { AuthLayout } from "@/layouts/AuthLayout"
 import { isDemo } from "@/lib/demo"
-import { createFileRoute, Navigate, redirect } from "@tanstack/react-router"
-import { useTranslation } from "react-i18next"
+import { InShellNotFound } from "@/pages/NotFound"
+import { createFileRoute, redirect } from "@tanstack/react-router"
 
 export const Route = createFileRoute("/_authenticated")({
+  staticData: { title: null },
   beforeLoad: ({ location }) => {
-    // The demo has no backend behind any page but the torrent list.
     if (isDemo && !location.pathname.includes("/instances")) {
       throw redirect({ to: "/instances/$instanceId", params: { instanceId: "1" } })
     }
   },
   component: AuthLayout,
+  notFoundComponent: InShellNotFound,
 })
-
-function AuthLayout() {
-  const { t } = useTranslation("common")
-  const { isAuthenticated, isLoading } = useAuth()
-
-  if (isLoading) {
-    return <div className="hidden">{t("mobileNav.loading")}</div>
-  }
-
-  if (!isAuthenticated) {
-    return <Navigate to="/login" />
-  }
-
-  return <AppLayout />
-}

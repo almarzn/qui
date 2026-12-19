@@ -4,12 +4,17 @@
 package handlers
 
 import (
-	"fmt"
+	"context"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/buildinfo"
 	"github.com/autobrr/qui/internal/config"
@@ -17,10 +22,15 @@ import (
 	"github.com/autobrr/qui/internal/experimental"
 )
 
+type ProblemReportSwitch interface {
+	Enabled(ctx context.Context) (bool, error)
+}
+
 type ApplicationHandler struct {
-	appConfig    *config.AppConfig
-	experimental *experimental.Features
-	startedAt    time.Time
+	appConfig      *config.AppConfig
+	experimental   *experimental.Features
+	problemReports ProblemReportSwitch
+	startedAt      time.Time
 }
 
 type ApplicationDatabaseInfo struct {
@@ -53,17 +63,25 @@ type ApplicationInfoResponse struct {
 	ProblemReports       bool                    `json:"problemReports"`
 }
 
-func NewApplicationHandler(appConfig *config.AppConfig, experimentalFeatures *experimental.Features, startedAt time.Time) *ApplicationHandler {
+func NewApplicationHandler(appConfig *config.AppConfig, experimentalFeatures *experimental.Features, problemReports ProblemReportSwitch, startedAt time.Time) *ApplicationHandler {
 	return &ApplicationHandler{
-		appConfig:    appConfig,
-		experimental: experimentalFeatures,
-		startedAt:    startedAt,
+		appConfig:      appConfig,
+		experimental:   experimentalFeatures,
+		problemReports: problemReports,
+		startedAt:      startedAt,
 	}
 }
 
-func (h *ApplicationHandler) GetInfo(w http.ResponseWriter, _ *http.Request) {
+func (h *ApplicationHandler) GetInfo(w http.ResponseWriter, r *http.Request) {
 	if h.appConfig == nil || h.appConfig.Config == nil {
 		RespondError(w, http.StatusInternalServerError, "Application configuration is unavailable")
+		return
+	}
+
+	problemReports, err := h.problemReports.Enabled(r.Context())
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to read the application info")
+		RespondError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -92,10 +110,10 @@ func (h *ApplicationHandler) GetInfo(w http.ResponseWriter, _ *http.Request) {
 		CheckForUpdates:      cfg.CheckForUpdates,
 		Database:             databaseInfo(cfg, h.appConfig),
 		ExperimentalFeatures: h.experimental.Names(),
-		ProblemReports:       cfg.ProblemReports,
+		ProblemReports:       problemReports,
 	}
 
-	RespondJSON(w, http.StatusOK, response)
+	RespondJSON(w, r, http.StatusOK, response)
 }
 
 func shortCommit(commit string) string {
@@ -162,7 +180,7 @@ func databaseInfo(cfg *domain.Config, appCfg *config.AppConfig) ApplicationDatab
 func normalizeDatabaseEngine(raw string) string {
 	engine := strings.ToLower(strings.TrimSpace(raw))
 	switch engine {
-	case "", "sqlite":
+	case "":
 		return "sqlite"
 	case "postgresql":
 		return "postgres"
@@ -172,31 +190,24 @@ func normalizeDatabaseEngine(raw string) string {
 }
 
 func postgresTarget(cfg *domain.Config) string {
-	dsn := strings.TrimSpace(cfg.DatabaseDSN)
-	if dsn != "" {
-		if parsed, err := url.Parse(dsn); err == nil {
-			host := strings.TrimSpace(parsed.Host)
-			name := strings.TrimPrefix(strings.TrimSpace(parsed.Path), "/")
-			switch {
-			case host != "" && name != "":
-				return fmt.Sprintf("%s/%s", host, name)
-			case host != "":
-				return host
-			case name != "":
-				return name
-			}
-		}
-		return "dsn-configured"
-	}
-
 	host := strings.TrimSpace(cfg.DatabaseHost)
+	port := cfg.DatabasePort
 	name := strings.TrimSpace(cfg.DatabaseName)
 
+	if dsn := strings.TrimSpace(cfg.DatabaseDSN); dsn != "" {
+		parsed, err := pgconn.ParseConfig(dsn)
+		if err != nil {
+			return "dsn-configured"
+		}
+		host, port, name = parsed.Host, int(parsed.Port), parsed.Database
+	}
+
+	address := net.JoinHostPort(host, strconv.Itoa(port))
 	switch {
 	case host != "" && name != "":
-		return fmt.Sprintf("%s:%d/%s", host, cfg.DatabasePort, name)
+		return address + "/" + name
 	case host != "":
-		return fmt.Sprintf("%s:%d", host, cfg.DatabasePort)
+		return address
 	case name != "":
 		return name
 	default:

@@ -8,10 +8,12 @@ import { InstanceMarkIcon } from "@/components/instances/marks/InstanceMarkIcon"
 import { StreamChart } from "@/components/dashboard/StreamChart"
 import { SizeCalculatingMark } from "@/components/dashboard/UniqueSize"
 import { Button } from "@/components/ui/button"
-import { Drawer, DrawerContent, DrawerDescription, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
+import { LoadingNote } from "@/components/ui/loading-note"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { TruncatedText } from "@/components/ui/truncated-text"
 import { useDashboardOpenInstances } from "@/hooks/useDashboardOpenInstances"
 import { useMediaQuery } from "@/hooks/useMediaQuery"
 import { useQBittorrentAppInfo } from "@/hooks/useQBittorrentAppInfo"
@@ -41,12 +43,13 @@ import { cn, formatBytes, formatBytesOrFallback, formatDuration } from "@/lib/ut
 import type { TransferHistoryBytes } from "@/types"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { AlertCircle, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Database, Plus, RefreshCcw, Turtle } from "lucide-react"
-import { memo, useState, type KeyboardEvent, type ReactNode } from "react"
+import { AlertCircle, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Database, Plus, Turtle } from "lucide-react"
+import { lazy, memo, Suspense, useCallback, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react"
+
+const LazyResponsiveDialog = lazy(() => import("@/components/kit/ResponsiveDialog").then(m => ({ default: m.ResponsiveDialog })))
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
-/** The upload and the download of the last 24 hours of one instance, with its bytes for each hour. */
 export interface InstanceDay extends TransferHistoryBytes {
   hours: ChartLayer
 }
@@ -54,9 +57,7 @@ export interface InstanceDay extends TransferHistoryBytes {
 export interface InstanceListProps {
   statsData: DashboardInstanceStats[]
   layerOf: Map<number, number>
-  // Undefined when the page shows no history. An instance without history has no entry.
   days?: Map<number, InstanceDay>
-  // The upload of the last 24 hours of all instances.
   dayUploaded?: number
 }
 
@@ -65,10 +66,12 @@ function useIssueLabel() {
   return (issue: InstanceIssue) => t(`issues.${issue.kind}`, { count: issue.count })
 }
 
-/** Opens the torrent list of the instance with the filter for the issue. */
-export function IssueLink({ issue, className, children }: { issue: InstanceIssue; className?: string; children: ReactNode }) {
+type IssueLinkProps = Omit<ComponentProps<"a">, "href" | "onClick"> & { issue: InstanceIssue; children: ReactNode }
+
+export function IssueLink({ issue, className, children, ...props }: IssueLinkProps) {
   return (
     <Link
+      {...props}
       to="/instances/$instanceId"
       params={{ instanceId: String(issue.instanceId) }}
       onClick={event => {
@@ -87,7 +90,6 @@ export function IssueIcon({ issue, className }: { issue: InstanceIssue; classNam
   return <Icon className={cn("shrink-0", iconClass, className)} aria-hidden="true" />
 }
 
-/** Formats a count in the language of the app, as the captions of the chart do. */
 function useCount(): (value: number | undefined) => string {
   const { i18n } = useTranslation()
   const locale = i18n.resolvedLanguage ?? i18n.language
@@ -95,10 +97,11 @@ function useCount(): (value: number | undefined) => string {
 }
 
 function IssueCounts({ issues, links }: { issues: InstanceIssue[]; links: boolean }) {
+  const { t } = useTranslation("dashboard")
   const label = useIssueLabel()
   const count = useCount()
   return (
-    <span className="flex justify-end">
+    <span className="flex flex-wrap justify-end gap-0.5">
       {issues.map(issue => {
         const content = (
           <>
@@ -108,42 +111,42 @@ function IssueCounts({ issues, links }: { issues: InstanceIssue[]; links: boolea
           </>
         )
         const className = cn("inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-xs font-medium tabular-nums", issueClass(issue))
-        return links
-          ? <IssueLink key={issue.kind} issue={issue} className={cn(className, "hover:bg-muted")}>{content}</IssueLink>
-          : <span key={issue.kind} className={className}>{content}</span>
+        return links ? (
+          <Tooltip key={issue.kind}>
+            <TooltipTrigger asChild>
+              <IssueLink issue={issue} className={cn(className, "hover:bg-muted")}>{content}</IssueLink>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>{label(issue)}</p>
+              <p className="text-xs opacity-80">{t("issues.opensList")}</p>
+            </TooltipContent>
+          </Tooltip>
+        ) : <span key={issue.kind} className={className}>{content}</span>
       })}
     </span>
   )
 }
 
-/** The mark of the layer of an instance. data-pointed also marks the line that holds it. */
 function Swatch({ d, layer }: { d: DashboardInstanceStats; layer: number }) {
   const pointed = usePointedLayer() === layer
   const health = instanceHealth(d)
   const mark = pointed || undefined
   if (health === "offline") return <span data-pointed={mark} className="size-2.5 shrink-0 rounded-full bg-destructive" />
-  if (health === "loading") return <span data-pointed={mark} className="size-2.5 shrink-0 animate-pulse rounded-full bg-muted-foreground/50" />
+  if (health === "loading") return <LoadingNote pulse data-pointed={mark} className="size-2.5 shrink-0 rounded-full bg-muted-foreground/50" />
   return <span data-pointed={mark} className="size-2.5 shrink-0 rounded-[3px]" style={{ background: pointed ? "var(--primary)" : layerColor(layer) }} />
 }
 
-/** A mark next to the name when the numbers of the instance are not live. */
 function DataStatus({ d }: { d: DashboardInstanceStats }) {
   const { t } = useTranslation("dashboard")
   const kind = resolveDashboardDataStatusKind({
     streamError: d.streamError,
     fallbackActive: d.isDashboardStatsFallbackActive,
     cacheMetadata: d.cacheMetadata,
-    isFirstLoad: d.isLoading && !d.stats,
-    streamConnected: d.streamConnected,
   })
+  if (!kind) return null
   const status = kind === "error"
     ? { Icon: AlertCircle, className: "text-destructive", label: t("instances.streamStatus.error") }
-    : kind === "cached"
-      ? { Icon: Database, className: d.cacheMetadata?.isStale ? "text-amber-500" : "text-blue-500", label: t("instances.streamStatus.cached") }
-      : kind === "fallback"
-        ? { Icon: RefreshCcw, className: "text-muted-foreground", label: t("instances.streamStatus.fallback") }
-        : undefined
-  if (!status) return null
+    : { Icon: Database, className: d.cacheMetadata?.isStale ? "text-warning" : "text-info", label: t("instances.streamStatus.cached") }
   return (
     <Tooltip>
       <TooltipTrigger asChild openOnTap="only">
@@ -165,7 +168,6 @@ function useOfflineText() {
       case "password":
         return t("offline.password")
       case "error":
-        // The error text can hold the host, its IP address, or a path, so incognito mode hides all of it.
         return incognito ? t("offline.hidden") : t("offline.cause", { cause: formatErrorMessage(cause.message) })
       default:
         return t("offline.noAnswer")
@@ -184,19 +186,37 @@ function Speed({ value, unit, direction }: { value: number; unit: SpeedUnit; dir
 
 export function InstanceList({ statsData, layerOf, days, dayUploaded }: InstanceListProps) {
   const desktop = useMediaQuery("(min-width: 1024px)")
+  const [measuredWidth, setMeasuredWidth] = useState(0)
   const [sheetId, setSheetId] = useState<number | null>(null)
-  const sheet = statsData.find(d => d.instance.id === sheetId)
 
-  if (desktop) {
-    return <InstanceTable statsData={statsData} layerOf={layerOf} days={days} dayUploaded={dayUploaded} />
-  }
+  const containerRef = useCallback((el: HTMLDivElement | null) => {
+    if (!el || typeof ResizeObserver === "undefined") return
+    const initial = el.getBoundingClientRect().width
+    if (initial > 0) setMeasuredWidth(initial)
+    const observer = new ResizeObserver(entries => {
+      const entry = entries[0]
+      if (entry && entry.contentRect.width > 0) setMeasuredWidth(entry.contentRect.width)
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  const showTable = measuredWidth > 0 ? measuredWidth >= 600 : desktop
+  if (showTable && sheetId !== null) setSheetId(null)
+  const showDayBar = measuredWidth > 0 ? measuredWidth >= 780 : desktop
+  const sheet = showTable ? undefined : statsData.find(d => d.instance.id === sheetId)
+
   return (
-    <>
-      <InstanceLines statsData={statsData} layerOf={layerOf} onOpen={setSheetId} />
-      <Drawer open={sheet !== undefined} onOpenChange={isOpen => !isOpen && setSheetId(null)}>
-        {sheet && <InstanceSheet d={sheet} layer={layerOf.get(sheet.instance.id) ?? OTHER_LAYER} day={days?.get(sheet.instance.id)} hasHistory={days !== undefined} onClose={() => setSheetId(null)} />}
-      </Drawer>
-    </>
+    <div ref={containerRef} className="min-w-0">
+      {showTable ? (
+        <InstanceTable statsData={statsData} layerOf={layerOf} days={days} dayUploaded={dayUploaded} showDayBar={showDayBar} />
+      ) : (
+        <>
+          <InstanceLines statsData={statsData} layerOf={layerOf} onOpen={setSheetId} />
+          <InstanceSheet d={sheet} layer={sheet ? layerOf.get(sheet.instance.id) ?? OTHER_LAYER : OTHER_LAYER} day={sheet ? days?.get(sheet.instance.id) : undefined} hasHistory={days !== undefined} onClose={() => setSheetId(null)} />
+        </>
+      )}
+    </div>
   )
 }
 
@@ -218,7 +238,7 @@ function InstanceLines({ statsData, layerOf, onOpen }: { statsData: DashboardIns
               <span className="min-w-0 flex-1">
                 <span className="flex min-w-0 items-center gap-2">
                   <InstanceMarkIcon instanceId={d.instance.id} problem={!d.instance.connected} />
-                  <span className="truncate font-medium">{d.instance.name}</span>
+                  <TruncatedText openOnTap={false} className="font-medium">{d.instance.name}</TruncatedText>
                   <DataStatus d={d} />
                   {d.altSpeedEnabled && <Turtle className="size-3.5 shrink-0 text-destructive" aria-label={t("details.altSpeedOn")} />}
                   {health === "ok" && <span className="ml-auto shrink-0"><IssueCounts issues={instanceIssues(d)} links={false} /></span>}
@@ -228,10 +248,10 @@ function InstanceLines({ statsData, layerOf, onOpen }: { statsData: DashboardIns
                     <Speed value={up} unit={unit} direction="up" />
                     <Speed value={down} unit={unit} direction="down" />
                   </span>
+                ) : health === "offline" ? (
+                  <span className="block truncate text-xs text-destructive">{offlineText(d)}</span>
                 ) : (
-                  <span className={cn("block truncate text-xs", health === "offline" ? "text-destructive" : "animate-pulse text-muted-foreground")}>
-                    {health === "offline" ? offlineText(d) : t("instances.loading")}
-                  </span>
+                  <LoadingNote pulse className="block truncate text-xs text-muted-foreground">{t("instances.loading")}</LoadingNote>
                 )}
               </span>
               {health !== "loading" && <ChevronRight className="size-4 shrink-0 text-muted-foreground" />}
@@ -243,15 +263,15 @@ function InstanceLines({ statsData, layerOf, onOpen }: { statsData: DashboardIns
   )
 }
 
-function InstanceTable({ statsData, layerOf, days, dayUploaded }: InstanceListProps) {
+function InstanceTable({ statsData, layerOf, days, dayUploaded, showDayBar = true }: InstanceListProps & { showDayBar?: boolean }) {
   const { t } = useTranslation("dashboard")
   const count = useCount()
   const [unit] = useSpeedUnits()
   const offlineText = useOfflineText()
   const point = usePointLayer()
-  const columns = days ? 6 : 5
+  const hasDayColumn = Boolean(days) && showDayBar
+  const columns = hasDayColumn ? 6 : 5
   const [openIds, setOpenIds] = useDashboardOpenInstances()
-  // The rows take no click until the saved rows are read, so the read does not replace a click.
   const settled = useClientSettingsSettled()
   const ids = statsData.map(d => d.instance.id)
   const allOpen = ids.length > 0 && ids.every(id => openIds.includes(id))
@@ -260,7 +280,15 @@ function InstanceTable({ statsData, layerOf, days, dayUploaded }: InstanceListPr
   const allLabel = allOpen ? t("instances.collapseAll") : t("instances.expandAll")
 
   return (
-    <Table aria-label={t("instances.title")}>
+    <Table aria-label={t("instances.title")} className="table-fixed">
+      <colgroup>
+        <col />
+        {hasDayColumn && <col className="w-[21%]" />}
+        <col className="w-28" />
+        <col className="w-28" />
+        <col className="w-20" />
+        <col className="w-28" />
+      </colgroup>
       <TableHeader>
         <TableRow className="text-xs hover:bg-transparent">
           <TableHead className="pl-6">
@@ -276,7 +304,7 @@ function InstanceTable({ statsData, layerOf, days, dayUploaded }: InstanceListPr
               </Tooltip>
             </span>
           </TableHead>
-          {days && <TableHead>{t("instances.uploaded24h")}</TableHead>}
+          {hasDayColumn && <TableHead>{t("instances.uploaded24h")}</TableHead>}
           <TableHead className="text-right">{t("instances.upload")}</TableHead>
           <TableHead className="text-right">{t("instances.download")}</TableHead>
           <TableHead className="text-right">{t("instances.torrents")}</TableHead>
@@ -312,15 +340,15 @@ function InstanceTable({ statsData, layerOf, days, dayUploaded }: InstanceListPr
               onBlur={() => point(undefined)}
               className={cn("h-11 tabular-nums has-data-pointed:bg-muted/50", canOpen && "cursor-pointer")}
             >
-              <TableCell className="max-w-[16rem] pl-6">
-                <span className="flex min-w-0 items-center gap-2.5">
+              <TableCell className="pl-6">
+                <span className="flex min-w-0 items-center gap-2">
                   <Swatch d={d} layer={layer} />
                   <InstanceMarkIcon instanceId={id} problem={!d.instance.connected} />
                   {health === "ok" ? (
-                    <Link to="/instances/$instanceId" params={{ instanceId: String(id) }} onClick={event => event.stopPropagation()} className="truncate font-medium underline-offset-4 hover:underline">
-                      {d.instance.name}
+                    <Link to="/instances/$instanceId" params={{ instanceId: String(id) }} onClick={event => event.stopPropagation()} className="min-w-0 font-medium underline-offset-4 hover:underline">
+                      <TruncatedText openOnTap={false} className="block">{d.instance.name}</TruncatedText>
                     </Link>
-                  ) : <span className="truncate font-medium">{d.instance.name}</span>}
+                  ) : <TruncatedText className="min-w-0 font-medium">{d.instance.name}</TruncatedText>}
                   <DataStatus d={d} />
                   {health === "ok" && <AltSpeedButton instanceId={id} altSpeedEnabled={d.altSpeedEnabled} />}
                   {canOpen && <ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none", isOpen && "rotate-180")} />}
@@ -328,13 +356,13 @@ function InstanceTable({ statsData, layerOf, days, dayUploaded }: InstanceListPr
               </TableCell>
               {health === "ok" ? (
                 <>
-                  {days && (
-                    <TableCell className="w-[30%]">
-                      <span className="flex items-center gap-3">
+                  {hasDayColumn && (
+                    <TableCell>
+                      <span className="flex items-center gap-2">
                         <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted [tr[data-state=selected]_&]:bg-foreground/10">
                           <span className="block h-full rounded-full" style={{ width: `${dayUploaded ? ((day?.uploaded ?? 0) / dayUploaded) * 100 : 0}%`, background: layerColor(layer) }} />
                         </span>
-                        <span className="w-20 whitespace-nowrap text-right text-muted-foreground">{formatBytes(day?.uploaded ?? 0)}</span>
+                        <span className="w-18 shrink-0 whitespace-nowrap text-right text-muted-foreground">{formatBytes(day?.uploaded ?? 0)}</span>
                       </span>
                     </TableCell>
                   )}
@@ -347,9 +375,11 @@ function InstanceTable({ statsData, layerOf, days, dayUploaded }: InstanceListPr
                 </>
               ) : (
                 <TableCell colSpan={columns - 1} className="max-w-0 pr-6">
-                  <span className={cn("block truncate text-sm", health === "offline" ? "text-destructive" : "animate-pulse text-muted-foreground")}>
-                    {health === "offline" ? offlineText(d) : t("instances.loading")}
-                  </span>
+                  {health === "offline" ? (
+                    <span className="block truncate text-sm text-destructive">{offlineText(d)}</span>
+                  ) : (
+                    <LoadingNote pulse className="block truncate text-sm text-muted-foreground">{t("instances.loading")}</LoadingNote>
+                  )}
                 </TableCell>
               )}
             </TableRow>,
@@ -380,10 +410,6 @@ function OfflineDetails({ d, onClose }: { d: DashboardInstanceStats; onClose?: (
   )
 }
 
-/**
- * The details of an open row. A wide band shows the speeds, the chart and the facts in one line. A narrower band shows
- * the facts below the speeds and the chart.
- */
 function DetailBand({ d, layer, day, hasHistory }: { d: DashboardInstanceStats; layer: number; day?: InstanceDay; hasHistory: boolean }) {
   const { t } = useTranslation("dashboard")
   return (
@@ -412,7 +438,6 @@ function DetailBand({ d, layer, day, hasHistory }: { d: DashboardInstanceStats; 
   )
 }
 
-/** The upload, the download and the ratio of the last 24 hours, when the page shows history, and of all time. */
 function TransferTotals({ d, day, hasHistory }: { d: DashboardInstanceStats; day?: InstanceDay; hasHistory: boolean }) {
   const { t } = useTranslation("dashboard")
   const rows = [
@@ -469,7 +494,7 @@ function DetailIssues({ d }: { d: DashboardInstanceStats }) {
 function DetailFacts({ d }: { d: DashboardInstanceStats }) {
   const { t } = useTranslation("dashboard")
   const [incognito] = useIncognitoMode()
-  const { data: appInfo, versionInfo } = useQBittorrentAppInfo(d.instance.id, {
+  const { data: appInfo, versionInfo, isLoading: appInfoLoading } = useQBittorrentAppInfo(d.instance.id, {
     initialData: d.appInfo ?? undefined,
     fetchIfMissing: !d.appInfo && d.instance.connected,
   })
@@ -482,8 +507,9 @@ function DetailFacts({ d }: { d: DashboardInstanceStats }) {
   const addresses = [d.serverState?.last_external_address_v4, d.serverState?.last_external_address_v6].filter(Boolean).join(", ")
   const unknown = t("details.unknown")
   const count = useCount()
+  const pending = <Skeleton className="my-0.5 h-4 w-16" />
   const facts: Array<{ key: string; label: string; value: ReactNode; wide?: boolean }> = [
-    { key: "host", label: t("details.host"), value: incognito ? MASK : d.instance.host, wide: true },
+    { key: "host", label: t("details.host"), value: <TruncatedText className="block">{incognito ? MASK : d.instance.host}</TruncatedText>, wide: true },
     { key: "torrents", label: t("details.torrents"), value: count(d.torrentCounts?.total) },
     { key: "active", label: t("details.active"), value: count(d.torrentCounts?.status?.active) },
     { key: "downloading", label: t("details.downloading"), value: count(d.stats?.downloading) },
@@ -491,11 +517,11 @@ function DetailFacts({ d }: { d: DashboardInstanceStats }) {
     { key: "size", label: t("details.size"), value: <>{formatBytes(size.totalSize)}{size.calculating && <> <SizeCalculatingMark /></>}</> },
     { key: "free", label: t("details.freeSpace"), value: formatBytesOrFallback(free ?? -1, unknown) },
     { key: "peers", label: t("details.peers"), value: count(d.serverState?.total_peer_connections) },
-    { key: "uptime", label: t("details.uptime"), value: uptime !== undefined ? formatDuration(uptime) : unknown },
-    { key: "version", label: t("details.version"), value: version || unknown },
-    { key: "libtorrent", label: t("details.libtorrent"), value: appInfo?.buildInfo?.libtorrent || unknown },
+    { key: "uptime", label: t("details.uptime"), value: uptime !== undefined ? formatDuration(uptime) : appInfoLoading ? pending : unknown },
+    { key: "version", label: t("details.version"), value: version || (appInfoLoading ? pending : unknown) },
+    { key: "libtorrent", label: t("details.libtorrent"), value: appInfo?.buildInfo?.libtorrent || (appInfoLoading ? pending : unknown) },
     { key: "connection", label: t("details.connection"), value: connection ? t([`connection.${connection}`, "connection.other"]) : unknown },
-    { key: "addresses", label: t("details.externalAddresses"), value: addresses ? (incognito ? MASK : addresses) : unknown, wide: true },
+    { key: "addresses", label: t("details.externalAddresses"), value: addresses ? <TruncatedText className="block">{incognito ? MASK : addresses}</TruncatedText> : unknown, wide: true },
   ]
 
   return (
@@ -534,7 +560,6 @@ function useAltSpeed({ instanceId, altSpeedEnabled }: AltSpeedProps) {
   const { t } = useTranslation("dashboard")
   const [incognito] = useIncognitoMode()
   const queryClient = useQueryClient()
-  // The stream brings the new value a moment after the answer of the toggle.
   const [answer, setAnswer] = useState<boolean>()
   if (answer !== undefined && answer === altSpeedEnabled) setAnswer(undefined)
   const enabled = answer ?? altSpeedEnabled
@@ -545,7 +570,6 @@ function useAltSpeed({ instanceId, altSpeedEnabled }: AltSpeedProps) {
       setAnswer(result.enabled)
       return queryClient.invalidateQueries({ queryKey: ["torrents-list", instanceId] })
     },
-    // The error text can hold the host or its IP address, so incognito mode leaves it out.
     onError: (error: Error) => {
       setAnswer(undefined)
       toast.error(incognito ? t("common:errors.altSpeedToggleHidden") : t("common:errors.altSpeedToggle", { message: formatErrorMessage(error.message) }))
@@ -554,10 +578,6 @@ function useAltSpeed({ instanceId, altSpeedEnabled }: AltSpeedProps) {
   return { enabled, isPending, toggle: () => mutate() }
 }
 
-/**
- * Turns the alternative speed limits of the instance on or off with one click.
- * The stream renders each row several times each second. The props are plain values, so memo skips the button until one changes.
- */
 const AltSpeedButton = memo(function AltSpeedButton(props: AltSpeedProps) {
   const { t } = useTranslation("dashboard")
   const { enabled, isPending, toggle } = useAltSpeed(props)
@@ -595,32 +615,38 @@ function AltSpeedSwitch(props: AltSpeedProps) {
   )
 }
 
-function InstanceSheet({ d, layer, day, hasHistory, onClose }: { d: DashboardInstanceStats; layer: number; day?: InstanceDay; hasHistory: boolean; onClose: () => void }) {
+function InstanceSheet({ d, layer, day, hasHistory, onClose }: { d: DashboardInstanceStats | undefined; layer: number; day?: InstanceDay; hasHistory: boolean; onClose: () => void }) {
   const [incognito] = useIncognitoMode()
-  const health = instanceHealth(d)
+  if (!d) return null
   return (
-    <DrawerContent>
-      <DrawerHeader className="text-left">
-        <DrawerTitle className="flex items-center gap-2 text-xl">
-          <Swatch d={d} layer={layer} />
-          <InstanceMarkIcon instanceId={d.instance.id} problem={!d.instance.connected} className="size-5" />
-          <span className="truncate">{d.instance.name}</span>
-        </DrawerTitle>
-        <DrawerDescription className="truncate">{incognito ? MASK : d.instance.host}</DrawerDescription>
-      </DrawerHeader>
-      <div className="max-h-[70vh] space-y-4 overflow-y-auto px-4 pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
-        {health === "offline" ? <OfflineDetails d={d} onClose={onClose} /> : (
-          <>
-            <div className="space-y-1.5">
-              <DetailSpeeds d={d} />
-              <TransferTotals d={d} day={day} hasHistory={hasHistory} />
-            </div>
-            <DetailIssues d={d} />
-            <DetailFacts d={d} />
-            <DetailActions d={d} onClose={onClose} />
-          </>
+    <Suspense fallback={null}>
+      <LazyResponsiveDialog
+        kind="quick"
+        open
+        onOpenChange={isOpen => !isOpen && onClose()}
+        title={(
+          <span className="flex items-center gap-2">
+            <Swatch d={d} layer={layer} />
+            <InstanceMarkIcon instanceId={d.instance.id} problem={!d.instance.connected} className="size-5" />
+            <TruncatedText>{d.instance.name}</TruncatedText>
+          </span>
         )}
-      </div>
-    </DrawerContent>
+        description={<TruncatedText className="block">{incognito ? MASK : d.instance.host}</TruncatedText>}
+      >
+        <div className="space-y-4">
+          {instanceHealth(d) === "offline" ? <OfflineDetails d={d} onClose={onClose} /> : (
+            <>
+              <div className="space-y-1.5">
+                <DetailSpeeds d={d} />
+                <TransferTotals d={d} day={day} hasHistory={hasHistory} />
+              </div>
+              <DetailIssues d={d} />
+              <DetailFacts d={d} />
+              <DetailActions d={d} onClose={onClose} />
+            </>
+          )}
+        </div>
+      </LazyResponsiveDialog>
+    </Suspense>
   )
 }

@@ -3,52 +3,42 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { Button } from "@/components/ui/button"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
 import { useTorrentSelectionContext, useTorrentSelectionSummary } from "@/contexts/TorrentSelectionContext"
 import { useCrossSeedBlocklistActions } from "@/hooks/useCrossSeedBlocklistActions"
 import { useCrossSeedWarning } from "@/hooks/useCrossSeedWarning"
+import { prefetchUnregisteredDeleteWarning, useUnregisteredDeleteWarningQuery } from "@/hooks/useUnregisteredDeleteWarning"
 import { usePersistedCrossSeedBlocklist } from "@/hooks/usePersistedCrossSeedBlocklist"
+import { useInstancesCapabilities } from "@/hooks/useInstanceCapabilities"
 import { useInstanceMetadata } from "@/hooks/useInstanceMetadata"
 import { usePersistedDeleteFiles } from "@/hooks/usePersistedDeleteFiles"
-import { actionRefetchDelay, failedActionCount, getActionErrorMessage, invalidateInstanceCaches, removeDeletedTorrents, scheduleTorrentListRefetches, showSuccessToast, showTagUpdateError, updateTags } from "./bulk-action-requests"
+import { actionRefetchDelay, failedActionCount, getActionErrorMessage, invalidateInstanceCaches, patchComments, scheduleTorrentListRefetches, showSuccessToast, showTagUpdateError, torrentPropertiesKey, tryAgainAction, updateTags } from "./bulk-action-requests"
 import { useTorrentExporter } from "@/hooks/useTorrentExporter"
 import { api } from "@/lib/api"
-import { useIncognitoMode } from "@/lib/incognito"
-import { ALL_INSTANCES_ID } from "@/lib/instances"
+import type { BulkActionCanRun, BulkActionPick } from "@/lib/bulk-actions"
+import { beginTorrentEdit, dropTorrentEdit, settleTorrentEdit } from "@/lib/pending-torrent-edits"
+import type { DeleteLaterTerms } from "@/lib/scheduled-delete"
 import type { TagUpdatePlan } from "@/lib/tag-editor"
-import { buildTorrentActionTargets, type TorrentActionTarget } from "@/lib/torrent-action-targets"
-import { actionTargetInstanceIds, actionTargetRequest, EMPTY_ACTION_TARGET } from "@/lib/torrent-selection"
-import { anyTorrentHasTag, getCommonCategory, getCommonSavePath, getTorrentHashesWithTag } from "@/lib/torrent-utils"
-import { formatBytes } from "@/lib/utils"
-import type { CrossInstanceTorrent } from "@/types"
+import { buildTorrentActionTargets, getTorrentTargetInstanceId, type TorrentActionTarget } from "@/lib/torrent-action-targets"
+import { predictRowEdit, tagsPatch } from "@/lib/torrent-edit-predictions"
+import { actionTargetInstanceIds, actionTargetRequest, EMPTY_ACTION_TARGET, type ActionTarget } from "@/lib/torrent-selection"
+import { anyTorrentHasTag, getTorrentHashesWithTag } from "@/lib/torrent-utils"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type MouseEvent, type ReactNode } from "react"
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { ShareDialog } from "@/components/shares/ShareDialog"
-import { TransferDialog } from "@/components/transfers/TransferDialog"
-import { DeleteTorrentDialog } from "../DeleteTorrentDialog"
-import {
-  LocationWarningDialog,
-  RenameTorrentDialog,
-  SetCategoryDialog,
-  SetCommentDialog,
-  SetLocationDialog,
-  ShareLimitDialog,
-  SpeedLimitsDialog,
-  TagEditorDialog,
-  TmmConfirmDialog
-} from "../TorrentDialogs"
+import { TAG_BASELINE_KEY, tagSelectionRequest, warmTagBaseline } from "../tag-baseline"
 import { BulkActionCategoriesContext, BulkActionsContext } from "./bulk-actions-context"
-import { bulkDialogReducer, bulkRequest, CLOSED_DIALOG, deleteRequests, deleteSize, dialogLists, dialogPick, isConfirmationDialog, requestInstanceId, resolvePick, type BulkActionPick, type BulkRequestValues, type DeleteRequest } from "./bulk-action-state"
+import { canRunBulkAction } from "./bulk-action-availability"
+import { useBulkActionCommands } from "./useBulkActionCommands"
+import { useBulkDelete } from "./useBulkDelete"
+import { buildScheduleDeletePlan, useScheduleDelete } from "./useScheduleDelete"
+import { bulkDialogReducer, bulkRequest, CLOSED_DIALOG, deleteRequests, deleteSize, dialogLists, dialogPick, editTargets, isConfirmationDialog, requestInstanceId, resolvePick, type BulkRequestValues, type BulkWarmAction } from "./bulk-action-state"
+
+const BulkActionDialogsComponent = import.meta.env.MODE === "test"
+  ? (await import("./BulkActionDialogs")).BulkActionDialogs
+  : lazy(() => import("./BulkActionDialogs").then(m => ({ default: m.BulkActionDialogs })))
+
+const EMPTY_INSTANCE_IDS: readonly number[] = []
 
 type BulkRequest = ReturnType<typeof bulkRequest>
 
@@ -56,6 +46,7 @@ interface TagRequest {
   scope: number
   count: number
   plan: TagUpdatePlan
+  editTargets: TorrentActionTarget[]
   request: Parameters<typeof updateTags>[2]
 }
 
@@ -63,49 +54,59 @@ interface RenameRequest {
   instanceId: number
   hash: string
   name: string
+  editTargets: TorrentActionTarget[]
 }
 
-interface DeletePlan {
-  instanceId: number
-  block?: { hashes: string[]; targets: TorrentActionTarget[] }
-  requests: DeleteRequest[]
-}
-
-/**
- * The bulk action module (ADR 0049). It acts on the Action target that the
- * Layout publishes, opens the dialog that a pick needs, sends the requests,
- * and exports. An open dialog follows the live selection, and it closes when
- * the selection becomes empty or the Layout publishes nothing. A failed
- * request leaves it open, except the tag editor, which closes after a
- * failure, and the share limits, which close on submit. A delete clears the
- * selection when the Action target is deleted.
- */
 export function BulkActionProvider({ children }: { children: ReactNode }) {
-  const { t } = useTranslation("torrents")
+  const { t: translate } = useTranslation()
+  const t = useCallback((key: string, options?: Record<string, unknown>) => translate(key, { ns: "torrents", ...options }), [translate])
   const queryClient = useQueryClient()
-  const { dispatch: dispatchSelection } = useTorrentSelectionContext()
+  const { selection, dispatch: dispatchSelection } = useTorrentSelectionContext()
   const published = useTorrentSelectionSummary()
   const [dialog, dispatch] = useReducer(bulkDialogReducer, CLOSED_DIALOG)
 
-  // A pick reads the target at click time, so a new target does not change the value of the context.
+  const checking = useRef<AbortController | null>(null)
   const publishedRef = useRef(published)
-  useLayoutEffect(() => {
-    publishedRef.current = published
-  }, [published])
 
   if (!published?.actionTarget.count && dialog !== CLOSED_DIALOG) {
     dispatch({ type: "close" })
   }
 
-  // The closed dialog keeps its direction while it animates out.
   const tmmEnable = useRef(false)
   if (dialog.name === "toggleAutoTMM") {
     tmmEnable.current = dialog.enable
   }
 
   const instanceId = published?.instanceId ?? -1
+  const publishedInstanceIds = published?.instanceIds
   const actionTarget = published?.actionTarget ?? EMPTY_ACTION_TARGET
   const listFacts = published?.listFacts
+  const listCapabilities = listFacts?.capabilities
+  const crossInstanceTargetIds = useMemo(() => {
+    if (instanceId <= 0 || actionTarget.kind !== "ticks" || !actionTarget.targets?.length) {
+      return EMPTY_INSTANCE_IDS
+    }
+    const ids = new Set<number>()
+    for (const target of actionTarget.targets) {
+      if (target.instanceId > 0 && target.instanceId !== instanceId) {
+        ids.add(target.instanceId)
+      }
+    }
+    return ids.size > 0 ? [...ids].sort((left, right) => left - right) : EMPTY_INSTANCE_IDS
+  }, [instanceId, actionTarget])
+  const capabilityInstanceIds = useMemo(() => {
+    if (instanceId < 0) return EMPTY_INSTANCE_IDS
+    if (instanceId > 0) {
+      if (crossInstanceTargetIds.length > 0) {
+        return listCapabilities ? crossInstanceTargetIds : [instanceId, ...crossInstanceTargetIds]
+      }
+      return [instanceId]
+    }
+    return publishedInstanceIds
+  }, [instanceId, publishedInstanceIds, crossInstanceTargetIds, listCapabilities])
+  const { capabilitiesByInstance, activeInstanceIds } = useInstancesCapabilities(capabilityInstanceIds, {
+    enabled: instanceId === 0 || crossInstanceTargetIds.length > 0,
+  })
   const { data: metadata, isLoading: isMetadataLoading } = useInstanceMetadata(Math.max(instanceId, 0), {
     fallbackDelayMs: 1500,
   })
@@ -116,12 +117,16 @@ export function BulkActionProvider({ children }: { children: ReactNode }) {
     [lists.categories, allowSubcategories]
   )
 
-  const [incognitoMode] = useIncognitoMode()
-  const { exportTorrents, isExporting } = useTorrentExporter({ instanceId, incognitoMode })
+  const { exportTorrents, isExporting } = useTorrentExporter({ instanceId })
   const exportRef = useRef(exportTorrents)
   useLayoutEffect(() => {
+    publishedRef.current = published
     exportRef.current = exportTorrents
-  }, [exportTorrents])
+  }, [published, exportTorrents])
+  useLayoutEffect(() => () => {
+    checking.current?.abort()
+    checking.current = null
+  }, [selection, instanceId, listFacts?.isSwitching])
   const {
     deleteFiles,
     setDeleteFiles,
@@ -140,64 +145,53 @@ export function BulkActionProvider({ children }: { children: ReactNode }) {
     [actionTarget.previewTorrents, crossSeedWarning.affectedTorrents]
   )
 
-  // A close of the delete dialog, for any reason, stops the cross-seed check and clears its result.
   const isDeleteOpen = dialog.name === "delete"
+  const unregisteredWarning = useUnregisteredDeleteWarningQuery({
+    open: isDeleteOpen,
+    instanceId,
+    torrents: actionTarget.previewTorrents,
+    selectAll: selectAllOf(actionTarget),
+  })
   const resetCrossSeedWarning = crossSeedWarning.reset
   useEffect(() => {
     if (!isDeleteOpen) resetCrossSeedWarning()
   }, [isDeleteOpen, resetCrossSeedWarning])
 
-  const { mutate, mutateAsync, isPending: isRequestPending } = useMutation({
+  const { mutate, isPending: isRequestPending, variables: lastRequest } = useMutation({
     mutationFn: ({ scope, body }: BulkRequest) => api.bulkAction(scope, body),
-    onSuccess: (_, { body, count }) => {
+    onMutate: async ({ body, editTargets }) => {
+      dispatch({ type: "requestSent", action: body.action })
+      const editId = beginTorrentEdit(editTargets, predictRowEdit(body))
+      const rollback = body.action === "setComment" ? await patchComments(queryClient, editTargets, body.comment ?? "") : undefined
+      return { editId, rollback }
+    },
+    onSuccess: (_, { body, count }, context) => {
+      settleTorrentEdit(context.editId)
       scheduleTorrentListRefetches(queryClient, actionRefetchDelay(body.action))
       showSuccessToast(t, body.action, Math.max(1, count), undefined, "enable" in body ? body.enable : undefined)
       dispatch({ type: "requestSucceeded", action: body.action })
     },
-    onError: (error: Error, { body }) => {
-      toast.error(getActionErrorMessage(t, body.action, failedActionCount(body)), {
+    onError: (error: Error, request, context) => {
+      if (context) {
+        dropTorrentEdit(context.editId)
+        context.rollback?.()
+      }
+      toast.error(getActionErrorMessage(t, request.body.action, failedActionCount(request.body)), {
         description: error.message || t("actionToasts.unexpectedError"),
+        action: request.body.requireSingle ? undefined : tryAgainAction(t, () => mutate(request)),
       })
     },
-  })
-
-  const { mutate: mutateDelete, isPending: isDeletePending } = useMutation({
-    mutationFn: async ({ instanceId, block, requests }: DeletePlan) => {
-      if (block) {
-        await blockCrossSeedHashes(block.hashes, block.targets)
-      }
-      for (const [index, { scope, body, clientHashes, count }] of requests.entries()) {
-        try {
-          await api.bulkAction(scope, body)
-        } catch (error) {
-          toast.error(getActionErrorMessage(t, "delete", failedActionCount(body)), {
-            description: (error instanceof Error && error.message) || t("actionToasts.unexpectedError"),
-          })
-          // The server deletes on one instance after another, so a failure can follow deletes on other instances.
-          if (scope === ALL_INSTANCES_ID) {
-            scheduleTorrentListRefetches(queryClient, body.deleteFiles ? 5000 : 2000)
-            // A retry would resolve the filter again and delete torrents that joined it since.
-            if (body.selectAll) {
-              dispatch({ type: "close" })
-              dispatchSelection({ type: "clear" })
-            }
-          }
-          throw error
-        }
-        removeDeletedTorrents(queryClient, instanceId, { ...body, clientHashes, clientCount: count })
-        scheduleTorrentListRefetches(queryClient, body.deleteFiles ? 5000 : 2000)
-        showSuccessToast(t, "delete", Math.max(1, count), body.deleteFiles)
-        // The first request deletes the Action target, so a failed cross-seed request leaves nothing to retry.
-        if (index === 0) {
-          dispatch({ type: "requestSucceeded", action: "delete" })
-          dispatchSelection({ type: "clear" })
-        }
-      }
+    onSettled: (_data, _error, { body, editTargets }) => {
+      if (body.action !== "setComment") return
+      editTargets.forEach(target => queryClient.invalidateQueries({ queryKey: torrentPropertiesKey(target), exact: true }))
     },
   })
 
-  // The tag editor closes after a failure, and the toast names the step that failed.
-  const { mutate: mutateTags, isPending: isTagsPending } = useMutation({
+  const hasActionTarget = useCallback(() => Boolean(publishedRef.current?.actionTarget.count), [])
+  const mutateDelete = useBulkDelete(blockCrossSeedHashes, hasActionTarget)
+  const { schedule: mutateScheduleDelete, cancel: mutateCancelScheduledDelete } = useScheduleDelete()
+
+  const { mutate: mutateTags } = useMutation({
     mutationFn: async ({ scope, plan, request }: TagRequest) => {
       try {
         await updateTags(scope, plan, request)
@@ -206,57 +200,112 @@ export function BulkActionProvider({ children }: { children: ReactNode }) {
         throw error
       }
     },
-    onSuccess: (_, { count }) => {
+    onMutate: ({ plan, editTargets }) => {
+      dispatch({ type: "requestSent", action: "setTags" })
+      return beginTorrentEdit(editTargets, { kind: "patch", patch: tagsPatch(plan.add, plan.remove) })
+    },
+    onSuccess: (_, { count }, editId) => {
+      settleTorrentEdit(editId)
       scheduleTorrentListRefetches(queryClient, 1000)
-      dispatch({ type: "requestSucceeded", action: "setTags" })
       toast.success(t("actionToasts.updatedTags", { count: Math.max(1, count) }))
     },
-    onError: (error: Error, { count }) => {
-      dispatch({ type: "close" })
-      showTagUpdateError(t, error, count)
+    onError: (error: Error, request, editId) => {
+      if (editId !== undefined) dropTorrentEdit(editId)
+      showTagUpdateError(t, error, request.count, () => mutateTags(request))
     },
+    onSettled: () => queryClient.removeQueries({ queryKey: TAG_BASELINE_KEY }),
   })
 
-  const { mutate: mutateRename, isPending: isRenamePending } = useMutation({
+  const { mutate: mutateRename } = useMutation({
     mutationFn: ({ instanceId, hash, name }: RenameRequest) => api.renameTorrent(instanceId, hash, name),
-    onSuccess: (_, { name }) => {
-      dispatch({ type: "requestSucceeded", action: "renameTorrent" })
+    onMutate: ({ name, editTargets }) => {
+      dispatch({ type: "requestSent", action: "renameTorrent" })
+      return beginTorrentEdit(editTargets, { kind: "patch", patch: () => ({ name }) })
+    },
+    onSuccess: (_, { name }, editId) => {
+      settleTorrentEdit(editId)
       scheduleTorrentListRefetches(queryClient, 750)
       toast.success(t("actionToasts.renameTorrentSuccess", { name }))
     },
-    onError: (error: Error) => {
-      toast.error(t("actionToasts.renameTorrentFailed", { error: error.message }))
+    onError: (error: Error, request, editId) => {
+      if (editId !== undefined) dropTorrentEdit(editId)
+      toast.error(t("actionToasts.renameTorrentFailed", { error: error.message }), {
+        action: tryAgainAction(t, () => mutateRename(request)),
+      })
     },
   })
 
-  // One mutation reports only its latest call, so the two speed-limit requests need their own flag.
-  const [isSpeedLimitsPending, setIsSpeedLimitsPending] = useState(false)
-  const isPending = isRequestPending || isDeletePending || isTagsPending || isRenamePending || isSpeedLimitsPending
+  const isPending = isRequestPending && lastRequest?.body.action === "setLocation"
 
   const send = useCallback((values: BulkRequestValues) => {
     const target = publishedRef.current
-    if (target) {
-      mutate(bulkRequest(values, target))
-    }
+    if (target) mutate(bulkRequest(values, target))
   }, [mutate])
 
-  const pick = useCallback((pick: BulkActionPick) => {
+  const cancelScheduledDelete = useCallback(() => {
     const target = publishedRef.current
-    if (!target) return
-    const outcome = resolvePick(pick, target.actionTarget.count)
+    if (target) mutateCancelScheduledDelete(target)
+  }, [mutateCancelScheduledDelete])
+
+  const pick = useCallback((pick: BulkActionPick) => {
+    const list = publishedRef.current
+    if (!list || list.listFacts.isSwitching) return
+    const { actionTarget: target, listFacts } = list
+    checking.current?.abort()
+    checking.current = null
+    const outcome = resolvePick(pick, target.count, !!selection.verifiedCount && target.previewTorrents.length < 2)
+    if (!outcome) return
     if (outcome.kind === "open") {
       dispatch({ type: "open", dialog: outcome.dialog })
     } else if (outcome.kind === "export") {
-      void exportRef.current(target.actionTarget, target.listFacts.sortField, target.listFacts.sortOrder)
+      void exportRef.current(target, listFacts.sortField, listFacts.sortOrder)
+    } else if (outcome.kind === "cancelScheduledDelete") {
+      cancelScheduledDelete()
+    } else if (target.kind === "selectAll" && (outcome.pick.action === "recheck" || outcome.pick.action === "reannounce")) {
+      const action = outcome.pick.action
+      const controller = new AbortController()
+      checking.current = controller
+      void Promise.resolve(listFacts.verifySingle?.(controller, target)).then(count => {
+        if (checking.current !== controller) return
+        checking.current = null
+        if (!count) toast.error(getActionErrorMessage(t, action, 1))
+        else if (count > 1) dispatch({ type: "open", dialog: { name: action } })
+        else send({ action, requireSingle: true })
+      })
     } else {
       send(outcome.pick)
     }
-  }, [send])
+  }, [send, cancelScheduledDelete, t, selection.verifiedCount])
 
-  const value = useMemo(() => ({ pick, isPending, isExporting }), [pick, isPending, isExporting])
+  const warm = useCallback((action: BulkWarmAction) => {
+    const target = publishedRef.current
+    if (!target) return
+    if (action === "setTags") {
+      warmTagBaseline(queryClient, target.instanceId, target.actionTarget)
+      return
+    }
+    prefetchUnregisteredDeleteWarning(queryClient, target.instanceId, target.actionTarget.previewTorrents, selectAllOf(target.actionTarget))
+  }, [queryClient])
+
+  const isSwitching = listFacts?.isSwitching ?? false
+  const capabilities = useMemo(() => (
+    instanceId > 0 && listCapabilities
+      ? { ...capabilitiesByInstance, [instanceId]: listCapabilities }
+      : capabilitiesByInstance
+  ), [instanceId, listCapabilities, capabilitiesByInstance])
+  const canRun = useCallback<BulkActionCanRun>((id, target) => canRunBulkAction(id, target, {
+    instanceId,
+    isSwitching,
+    capabilitiesByInstance: capabilities,
+    activeInstanceIds,
+    pending: { setLocation: isPending, export: isExporting },
+  }), [instanceId, isSwitching, capabilities, activeInstanceIds, isPending, isExporting])
+
+  useBulkActionCommands({ onTorrentList: published !== null, getActionTarget: () => publishedRef.current?.actionTarget, canRun, pick })
+
+  const value = useMemo(() => ({ pick, warm, canRun }), [pick, warm, canRun])
   const count = actionTarget.count
   const { previewTorrents } = actionTarget
-  // Stable, because the tag editor runs its reset effect again when onOpenChange changes.
   const close = useCallback((open: boolean) => {
     if (!open) dispatch({ type: "close" })
   }, [])
@@ -271,37 +320,28 @@ export function BulkActionProvider({ children }: { children: ReactNode }) {
       return
     }
     const request = { instanceIds: published.instanceIds, ...actionTargetRequest(published.actionTarget) }
-    mutateTags({ scope: requestInstanceId(published), count: published.actionTarget.count, plan, request })
+    mutateTags({ scope: requestInstanceId(published), count: published.actionTarget.count, plan, editTargets: editTargets(published), request })
   }
 
-  const confirmSpeedLimits = async (uploadLimit: number, downloadLimit: number) => {
+  const confirmSpeedLimits = (uploadLimit: number, downloadLimit: number) => {
     if (!published) return
-    const requests: BulkRequestValues[] = []
-    if (uploadLimit >= 0) requests.push({ action: "setUploadLimit", uploadLimit })
-    if (downloadLimit >= 0) requests.push({ action: "setDownloadLimit", downloadLimit })
-    setIsSpeedLimitsPending(true)
-    const results = await Promise.allSettled(requests.map(values => mutateAsync(bulkRequest(values, published))))
-    setIsSpeedLimitsPending(false)
-    if (results.every(result => result.status === "fulfilled")) {
-      dispatch({ type: "requestSucceeded", action: "setSpeedLimits" })
-    }
+    dispatch({ type: "close" })
+    if (uploadLimit >= 0) mutate(bulkRequest({ action: "setUploadLimit", uploadLimit }, published))
+    if (downloadLimit >= 0) mutate(bulkRequest({ action: "setDownloadLimit", downloadLimit }, published))
   }
 
-  // Rename acts on the first torrent of the Action target, on the instance of the page.
   const confirmRename = (name: string) => {
-    const hash = previewTorrents[0]?.hash
-    if (!hash) return
+    const torrent = previewTorrents[0]
+    if (!torrent?.hash) return
     const trimmed = name.trim()
     if (!trimmed) {
       toast.error(t("actionToasts.renameTorrentEmpty"))
       return
     }
-    mutateRename({ instanceId, hash, name: trimmed })
+    mutateRename({ instanceId: getTorrentTargetInstanceId(torrent, instanceId), hash: torrent.hash, name: trimmed, editTargets: buildTorrentActionTargets([torrent], instanceId) })
   }
 
-  // The dialog stays open until the Action target is deleted.
-  const confirmDelete = (event: MouseEvent) => {
-    event.preventDefault()
+  const confirmDelete = () => {
     if (!published || dialog.name !== "delete") return
     const { deleteCrossSeeds } = dialog
     const crossSeedTargets = deleteCrossSeeds ? buildTorrentActionTargets(crossSeedWarning.affectedTorrents, instanceId) : []
@@ -309,11 +349,28 @@ export function BulkActionProvider({ children }: { children: ReactNode }) {
       hashes: [...getTorrentHashesWithTag(actionTarget.previewTorrents, "cross-seed"), ...(deleteCrossSeeds ? getTorrentHashesWithTag(crossSeedWarning.affectedTorrents, "cross-seed") : [])],
       targets: [...buildTorrentActionTargets(actionTarget.previewTorrents, instanceId), ...crossSeedTargets],
     } : undefined
-    mutateDelete({ instanceId, block, requests: deleteRequests(published, crossSeedTargets, deleteFiles) })
+    const requests = deleteRequests(published, crossSeedTargets, deleteFiles).map(request => ({
+      ...request,
+      editId: beginTorrentEdit(request.editTargets, predictRowEdit(request.body)),
+    }))
+    dispatch({ type: "close" })
+    dispatchSelection({ type: "clear" })
+    mutateDelete({ instanceId, block, requests, selection })
+  }
+
+  const confirmScheduleDelete = (terms: DeleteLaterTerms, scheduleDeleteFiles: boolean, scheduleBlockCrossSeeds: boolean) => {
+    if (!published || dialog.name !== "delete") return
+    const crossSeeds = dialog.deleteCrossSeeds ? crossSeedWarning.affectedTorrents : []
+    dispatch({ type: "close" })
+    mutateScheduleDelete(buildScheduleDeletePlan(published, crossSeeds, {
+      terms,
+      deleteFiles: scheduleDeleteFiles,
+      blockCrossSeeds: scheduleBlockCrossSeeds,
+    }))
   }
 
   const totalDeleteSize = useMemo(() => published ? deleteSize(published) : 0, [published])
-  const tagSelectionRequest = useMemo(() => ({ instanceId, ...actionTargetRequest(actionTarget) }), [instanceId, actionTarget])
+  const tagRequest = useMemo(() => tagSelectionRequest(instanceId, actionTarget), [instanceId, actionTarget])
   const limitInstanceIds = useMemo(() => actionTargetInstanceIds(actionTarget, instanceId), [actionTarget, instanceId])
   const singleTorrent = previewTorrents.length === 1 ? previewTorrents[0] : undefined
 
@@ -323,175 +380,51 @@ export function BulkActionProvider({ children }: { children: ReactNode }) {
         {children}
       </BulkActionCategoriesContext.Provider>
 
-      <Dialog open={dialog.name === "recheck"} onOpenChange={close}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("recheckDialog.title", { count })}</DialogTitle>
-            <DialogDescription>
-              {t("recheckDialog.description")}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => close(false)}>
-              {t("recheckDialog.cancel")}
-            </Button>
-            <Button onClick={confirm} disabled={isPending}>
-              {t("recheckDialog.confirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={dialog.name === "reannounce"} onOpenChange={close}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("reannounceDialog.title", { count })}</DialogTitle>
-            <DialogDescription>
-              {t("reannounceDialog.description")}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => close(false)}>
-              {t("reannounceDialog.cancel")}
-            </Button>
-            <Button onClick={confirm} disabled={isPending}>
-              {t("reannounceDialog.confirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <TmmConfirmDialog
-        open={dialog.name === "toggleAutoTMM"}
-        onOpenChange={close}
-        count={count}
-        enable={tmmEnable.current}
-        onConfirm={confirm}
-        isPending={isPending}
-      />
-
-      <DeleteTorrentDialog
-        open={isDeleteOpen}
-        onOpenChange={close}
-        count={count}
-        totalSize={totalDeleteSize}
-        formattedSize={formatBytes(totalDeleteSize)}
-        deleteFiles={deleteFiles}
-        onDeleteFilesChange={setDeleteFiles}
-        isDeleteFilesLocked={isDeleteFilesLocked}
-        onToggleDeleteFilesLock={toggleDeleteFilesLock}
-        deleteCrossSeeds={isDeleteOpen && dialog.deleteCrossSeeds}
-        onDeleteCrossSeedsChange={(checked) => dispatch({ type: "deleteCrossSeeds", checked })}
-        showBlockCrossSeeds={hasCrossSeedTag}
-        blockCrossSeeds={blockCrossSeeds}
-        onBlockCrossSeedsChange={setBlockCrossSeeds}
-        crossSeedWarning={crossSeedWarning}
-        onConfirm={confirmDelete}
-        isPending={isPending}
-        isAllSelected={actionTarget.kind === "selectAll"}
-        previewTorrents={actionTarget.previewTorrents}
-      />
-
-      <TagEditorDialog
-        open={dialog.name === "setTags"}
-        onOpenChange={close}
-        availableTags={lists.tags}
-        selectedTorrents={previewTorrents}
-        hashCount={count}
-        selectionRequest={tagSelectionRequest}
-        onConfirm={confirmTags}
-        isPending={isPending}
-        isLoadingTags={lists.isLoadingTags}
-      />
-
-      <SetCategoryDialog
-        open={dialog.name === "setCategory"}
-        onOpenChange={close}
-        availableCategories={lists.categories}
-        hashCount={count}
-        onConfirm={(category) => send({ action: "setCategory", category })}
-        isPending={isPending}
-        initialCategory={getCommonCategory(previewTorrents)}
-        isLoadingCategories={lists.isLoadingCategories}
-        useSubcategories={allowSubcategories}
-      />
-
-      <LocationWarningDialog
-        open={dialog.name === "locationWarning"}
-        onOpenChange={close}
-        count={count}
-        onConfirm={() => dispatch({ type: "locationWarningConfirmed" })}
-        isPending={isPending}
-      />
-
-      <SetLocationDialog
-        open={dialog.name === "setLocation"}
-        onOpenChange={close}
-        hashCount={count}
-        onConfirm={(location) => send({ action: "setLocation", location })}
-        isPending={isPending}
-        initialLocation={getCommonSavePath(previewTorrents)}
-        instanceId={instanceId}
-        capabilities={listFacts?.capabilities}
-      />
-
-      <ShareLimitDialog
-        open={dialog.name === "setShareLimit"}
-        onOpenChange={close}
-        hashCount={count}
-        torrents={previewTorrents}
-        onConfirm={(ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, shareLimitAction, shareLimitsMode) => send({ action: "setShareLimit", ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, shareLimitAction, shareLimitsMode })}
-        isPending={isPending}
-        instanceIds={limitInstanceIds}
-      />
-
-      <SpeedLimitsDialog
-        open={dialog.name === "setSpeedLimits"}
-        onOpenChange={close}
-        hashCount={count}
-        torrents={previewTorrents}
-        onConfirm={(uploadLimit, downloadLimit) => void confirmSpeedLimits(uploadLimit, downloadLimit)}
-        isPending={isPending}
-      />
-
-      <SetCommentDialog
-        open={dialog.name === "setComment"}
-        onOpenChange={close}
-        hashCount={count}
-        instanceId={(singleTorrent as CrossInstanceTorrent | undefined)?.instanceId ?? instanceId}
-        torrentHash={singleTorrent?.hash}
-        onConfirm={(comment) => send({ action: "setComment", comment })}
-        isPending={isPending}
-      />
-
-      <RenameTorrentDialog
-        open={dialog.name === "renameTorrent"}
-        onOpenChange={close}
-        currentName={previewTorrents[0]?.name}
-        onConfirm={confirmRename}
-        isPending={isPending}
-      />
-
-      {/* Mounted only while open: each dialog keeps its form state for one torrent pick. */}
-      {dialog.name === "transfer" && singleTorrent && (
-        <TransferDialog
-          open
-          onOpenChange={close}
-          onStarted={() => dispatchSelection({ type: "clear" })}
-          sourceInstanceId={(singleTorrent as CrossInstanceTorrent).instanceId ?? instanceId}
-          hash={singleTorrent.hash}
-          name={singleTorrent.name}
-        />
-      )}
-
-      {dialog.name === "share" && (
-        <ShareDialog
-          open
-          onOpenChange={close}
-          instanceId={(previewTorrents[0] as CrossInstanceTorrent | undefined)?.instanceId ?? instanceId}
-          torrents={previewTorrents.map(({ hash, name }) => ({ hash, name }))}
-        />
+      {dialog !== CLOSED_DIALOG && (
+        <Suspense fallback={null}>
+          <BulkActionDialogsComponent
+            dialog={dialog}
+            close={close}
+            confirm={confirm}
+            count={count}
+            tmmEnable={tmmEnable.current}
+            isDeleteOpen={isDeleteOpen}
+            totalDeleteSize={totalDeleteSize}
+            deleteFiles={deleteFiles}
+            setDeleteFiles={setDeleteFiles}
+            isDeleteFilesLocked={isDeleteFilesLocked}
+            toggleDeleteFilesLock={toggleDeleteFilesLock}
+            onDeleteCrossSeedsChange={(checked) => dispatch({ type: "deleteCrossSeeds", checked })}
+            hasCrossSeedTag={hasCrossSeedTag}
+            blockCrossSeeds={blockCrossSeeds}
+            setBlockCrossSeeds={setBlockCrossSeeds}
+            crossSeedWarning={crossSeedWarning}
+            unregisteredWarning={unregisteredWarning}
+            confirmDelete={confirmDelete}
+            confirmScheduleDelete={confirmScheduleDelete}
+            confirmCancelScheduledDelete={cancelScheduledDelete}
+            actionTarget={actionTarget}
+            previewTorrents={previewTorrents}
+            lists={lists}
+            tagRequest={tagRequest}
+            confirmTags={confirmTags}
+            send={send}
+            allowSubcategories={allowSubcategories}
+            isPending={isPending}
+            instanceId={instanceId}
+            capabilities={listFacts?.capabilities}
+            limitInstanceIds={limitInstanceIds}
+            confirmSpeedLimits={confirmSpeedLimits}
+            singleTorrent={singleTorrent}
+            confirmRename={confirmRename}
+            onClearSelection={() => dispatchSelection({ type: "clear" })}
+          />
+        </Suspense>
       )}
     </BulkActionsContext.Provider>
   )
+}
+
+function selectAllOf(actionTarget: ActionTarget) {
+  return actionTarget.kind === "selectAll" ? actionTarget.selectAll : undefined
 }

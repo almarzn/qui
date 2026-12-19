@@ -5,106 +5,141 @@
 
 import { useKeyboardNavigation } from "@/hooks/useKeyboardNavigation"
 import type { ViewMode } from "@/hooks/usePersistedCompactViewState"
+import { loadAheadRowCount } from "@/lib/load-more-window"
 import { viewModeRowHeight } from "@/lib/torrent-table/row-height"
+import { nextScrollWindow, type ScrollWindow } from "@/lib/torrent-table/scroll-window"
 import type { TorrentRow } from "@/components/torrents/tanstackTableFeatures"
-import { useVirtualizer, type VirtualItem, type Virtualizer } from "@tanstack/react-virtual"
-import { useCallback, useEffect, useMemo, useRef, type RefObject } from "react"
+import { useVirtualizer, type Range, type VirtualItem, type Virtualizer } from "@tanstack/react-virtual"
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
+
+const SCROLL_TOP_THRESHOLD = 300
 
 export interface UseTorrentTableVirtualizationParams {
-  /** The table's current row model rows (by value — this hook runs after the table). */
+  scrollElementRef?: RefObject<HTMLDivElement | null>
   rows: TorrentRow[]
   desktopViewMode: ViewMode
-  /** Full filtered dataset length (drives overscan and remeasure), NOT rows.length. */
   sortedTorrentsLength: number
-  /** The load-more window of useTorrentListController. */
   loadedRows: number
   hasMoreRows: boolean
   reportNearEnd: () => void
   hasLoadedAll: boolean
   isLoadingMore: boolean
+  listKey?: string
+  onScrolledPastThreshold?: (passed: boolean) => void
 }
 
 export interface TorrentTableVirtualization {
   parentRef: RefObject<HTMLDivElement | null>
   virtualizer: Virtualizer<HTMLDivElement, Element>
   virtualRows: VirtualItem[]
+  reachTop: number
+  reachBottom: number
   safeLoadedRows: number
   estimatedRowHeight: number
 }
 
-/**
- * Owns the table's row virtualization: the virtualizer instance, the scroll
- * container ref, row-height estimation, and the measure/keyboard-nav wiring.
- * useTorrentListController owns the loaded-rows window; this hook reports when
- * the user scrolls near its end.
- *
- * The `virtualizer` is returned by reference (the literal useVirtualizer result):
- * it is a dependency of several effects and of keyboard navigation, so a fresh
- * wrapper per render would loop those effects. Keep it un-wrapped.
- */
 export function useTorrentTableVirtualization({
+  scrollElementRef,
   rows,
   desktopViewMode,
-  sortedTorrentsLength,
   loadedRows,
   hasMoreRows,
   reportNearEnd,
   hasLoadedAll,
   isLoadingMore,
+  listKey,
+  onScrolledPastThreshold,
 }: UseTorrentTableVirtualizationParams): TorrentTableVirtualization {
-  const parentRef = useRef<HTMLDivElement>(null)
+  const internalRef = useRef<HTMLDivElement>(null)
+  const parentRef = scrollElementRef ?? internalRef
 
-  // In cross-seed mode the column filters run client-side, so the table can
-  // show fewer rows than the list holds.
   const safeLoadedRows = Math.min(loadedRows, rows.length)
-
-  // Compute estimated row height based on view mode - used by virtualizer and keyboard navigation
   const estimatedRowHeight = useMemo(() => viewModeRowHeight(desktopViewMode), [desktopViewMode])
 
-  // useVirtualizer must be called at the top level, not inside useMemo
+  const scrolledPastThresholdRef = useRef(false)
+  const prevListKeyRef = useRef(listKey)
+  const virtualizerRef = useRef<Virtualizer<HTMLDivElement, Element> | null>(null)
+  const windowRef = useRef<ScrollWindow | null>(null)
+  const [restEpoch, setRestEpoch] = useState(0)
+
+  const rangeExtractor = useCallback((range: Range) => {
+    void restEpoch
+    const instance = virtualizerRef.current
+    const next = nextScrollWindow(windowRef.current, {
+      startIndex: range.startIndex,
+      endIndex: range.endIndex,
+      count: range.count,
+      rowHeight: estimatedRowHeight,
+      offset: instance?.scrollOffset ?? 0,
+      time: performance.now(),
+      isScrolling: instance?.isScrolling ?? false,
+    })
+    windowRef.current = next
+    return Array.from({ length: next.end - next.start + 1 }, (_, i) => next.start + i)
+  }, [estimatedRowHeight, restEpoch])
+
+  const loadAheadRows = loadAheadRowCount(estimatedRowHeight)
+
   const virtualizer = useVirtualizer({
     count: safeLoadedRows,
     getScrollElement: () => parentRef.current,
     estimateSize: () => estimatedRowHeight,
-    // Optimized overscan based on TanStack Virtual recommendations
-    // Start small and adjust based on dataset size and performance
-    overscan: sortedTorrentsLength > 50000 ? 3 : sortedTorrentsLength > 10000 ? 5 : sortedTorrentsLength > 1000 ? 10 : 15,
-    // Provide a key to help with item tracking - use hash with index for uniqueness
+    rangeExtractor,
     getItemKey: useCallback((index: number) => {
       const row = rows[index]
       if (!row) return `loading-${index}`
       return row.id
     }, [rows]),
-    // Report the end during the scroll too. A report only after the scroll
-    // pauses lets a steady scroll reach the last loaded row and stop there.
-    // The phone cards keep that pause check (TorrentCardsMobile).
     onChange: (instance) => {
-      const vRows = instance.getVirtualItems();
-      const lastItem = vRows.at(-1);
+      const offset = instance.scrollOffset ?? 0
 
-      // A scroll position past the last row belongs to the previous list: the
-      // window shrank before the Layout scrolled back to the top.
-      const scrolledPastRows = (instance.scrollOffset ?? 0) > instance.getTotalSize()
+      if (!instance.isScrolling && windowRef.current && windowRef.current.velocity !== 0) {
+        setRestEpoch(epoch => epoch + 1)
+      }
 
-      if (!scrolledPastRows && lastItem && lastItem.index >= safeLoadedRows - 50 && hasMoreRows) {
-        reportNearEnd();
+      if (onScrolledPastThreshold) {
+        const passed = offset > SCROLL_TOP_THRESHOLD
+        if (passed !== scrolledPastThresholdRef.current) {
+          scrolledPastThresholdRef.current = passed
+          onScrolledPastThreshold(passed)
+        }
+      }
+
+      const lastVisibleIndex = instance.range?.endIndex
+      const scrolledPastRows = offset > instance.getTotalSize()
+
+      if (!scrolledPastRows && lastVisibleIndex !== undefined && lastVisibleIndex >= safeLoadedRows - loadAheadRows && hasMoreRows) {
+        reportNearEnd()
       }
     },
   })
 
-  // Force virtualizer to recalculate when the count or the data length changes
-  useEffect(() => {
-    virtualizer.measure()
-  }, [safeLoadedRows, sortedTorrentsLength, virtualizer])
+  virtualizerRef.current = virtualizer
 
-  // Recalculate virtualized row sizes when view mode changes
+  useEffect(() => {
+    if (prevListKeyRef.current === listKey) {
+      return
+    }
+    prevListKeyRef.current = listKey
+    if (scrolledPastThresholdRef.current) {
+      scrolledPastThresholdRef.current = false
+      onScrolledPastThreshold?.(false)
+    }
+    if (parentRef.current) {
+      parentRef.current.scrollTop = 0
+    }
+    virtualizer.scrollToOffset(0)
+  }, [listKey, onScrolledPastThreshold, parentRef, virtualizer])
+
   useEffect(() => {
     virtualizer.measure()
   }, [desktopViewMode, virtualizer])
 
   const virtualRows = virtualizer.getVirtualItems()
+  const reach = windowRef.current
+  const reachTop = (reach && virtualRows[reach.reachStart - reach.start]?.start) ?? 0
+  const reachBottom = (reach && virtualRows[reach.reachEnd - reach.start]?.end) ?? 0
 
-  // Set up keyboard navigation (PageUp/Down, Home/End)
   useKeyboardNavigation({
     parentRef,
     virtualizer,
@@ -119,6 +154,8 @@ export function useTorrentTableVirtualization({
     parentRef,
     virtualizer,
     virtualRows,
+    reachTop,
+    reachBottom,
     safeLoadedRows,
     estimatedRowHeight,
   }

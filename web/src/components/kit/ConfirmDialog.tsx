@@ -3,20 +3,12 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { Loader2 } from "lucide-react"
-import { useState, type ReactNode } from "react"
+import { useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 
+import { DialogActions } from "@/components/kit/DialogActions"
+import { ResponsiveDialog, type DesktopDialogSize } from "@/components/kit/ResponsiveDialog"
 import { useReturnFocus } from "@/components/kit/use-return-focus"
-import {
-  AlertDialog,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 
 interface ConfirmDialogProps {
@@ -24,31 +16,31 @@ interface ConfirmDialogProps {
   onOpenChange: (open: boolean) => void
   title: ReactNode
   description: ReactNode
-  /** The label of the button that does the step, for example "Delete". */
   confirmLabel: string
-  /** The label of the button that closes the dialog, when "Cancel" would name the step itself, for example "Keep running". */
   cancelLabel?: string
-  /**
-   * Runs on the confirm button. When it returns a promise, the button shows a spinner, and the dialog closes when the
-   * promise resolves. A rejected promise keeps the dialog open: the caller reports the error, for example in a toast.
-   */
   onConfirm: () => void | Promise<unknown>
-  /** A step that the user can undo gets the plain button color, not the red one. */
+  onCloseAutoFocus?: (event: Event) => void
   reversible?: boolean
-  /** Holds the confirm button off, for example while the facts that the description needs still load. */
   confirmDisabled?: boolean
-  /** More content between the description and the buttons, for example a checkbox. */
+  closeAtOnce?: boolean
+  size?: DesktopDialogSize
+  secondary?: ReactNode
   children?: ReactNode
 }
 
-/** The question before a step that the user cannot undo. */
-export function ConfirmDialog({ open, onOpenChange, title, description, confirmLabel, cancelLabel, onConfirm, reversible = false, confirmDisabled = false, children }: ConfirmDialogProps) {
+export function ConfirmDialog({ open, onOpenChange, title, description, confirmLabel, cancelLabel, onConfirm, onCloseAutoFocus, reversible = false, confirmDisabled = false, closeAtOnce = false, size = "sm", secondary, children }: ConfirmDialogProps) {
   const { t } = useTranslation("common")
   const [pending, setPending] = useState(false)
   const returnFocus = useReturnFocus()
+  const cancelRef = useRef<HTMLButtonElement>(null)
 
   const confirm = async () => {
     const result = onConfirm()
+    if (closeAtOnce) {
+      onOpenChange(false)
+      if (result instanceof Promise) await result.catch(() => undefined)
+      return
+    }
     if (!(result instanceof Promise)) {
       onOpenChange(false)
       return
@@ -58,29 +50,45 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirmL
       await result
       onOpenChange(false)
     } catch {
-      // The caller reports the error. The dialog stays open, so the user can try again.
+      return
     } finally {
       setPending(false)
     }
   }
 
+  const focusCancel = (event: Event) => {
+    event.preventDefault()
+    returnFocus.remember()
+    cancelRef.current?.focus()
+  }
+
   return (
-    <AlertDialog open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
-      {/* Radix focuses Cancel on open. The dialog has no Radix trigger, so focus goes back to the opener here. */}
-      <AlertDialogContent onOpenAutoFocus={returnFocus.remember} onCloseAutoFocus={returnFocus.restore}>
-        <AlertDialogHeader className="text-left">
-          <AlertDialogTitle className="[overflow-wrap:anywhere]">{title}</AlertDialogTitle>
-          <AlertDialogDescription className="[overflow-wrap:anywhere]">{description}</AlertDialogDescription>
-        </AlertDialogHeader>
-        {children}
-        <AlertDialogFooter>
-          <AlertDialogCancel className="max-sm:h-11" disabled={pending}>{cancelLabel ?? t("actions.cancel")}</AlertDialogCancel>
-          <Button variant={reversible ? "default" : "destructive"} className="max-sm:h-11" disabled={pending || confirmDisabled} onClick={() => void confirm()}>
-            {pending && <Loader2 className="animate-spin" />}
+    <ResponsiveDialog
+      kind="quick"
+      role="alertdialog"
+      size={size}
+      open={open}
+      onOpenChange={onOpenChange}
+      dismissible={!pending}
+      title={title}
+      description={description}
+      onOpenAutoFocus={focusCancel}
+      onCloseAutoFocus={(event) => {
+        onCloseAutoFocus?.(event)
+        if (!event.defaultPrevented) returnFocus.restore(event)
+      }}
+      footer={
+        <DialogActions secondary={secondary}>
+          <Button ref={cancelRef} type="button" variant="outline" disabled={pending} onClick={() => onOpenChange(false)}>
+            {cancelLabel ?? t("actions.cancel")}
+          </Button>
+          <Button type="button" variant={reversible ? "default" : "destructive"} pending={pending} disabled={confirmDisabled} onClick={() => void confirm()}>
             {confirmLabel}
           </Button>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+        </DialogActions>
+      }
+    >
+      {children}
+    </ResponsiveDialog>
   )
 }

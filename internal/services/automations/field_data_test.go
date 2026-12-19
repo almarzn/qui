@@ -31,7 +31,6 @@ func TestNeedsFor(t *testing.T) {
 		rules []*models.Automation
 		want  RuleNeeds
 	}{
-		// One row per field in conditionFieldData.
 		{name: "HARDLINK_SCOPE", rules: onTag(FieldHardlinkScope), want: RuleNeeds{HardlinkScope: true}},
 		{name: "HARDLINK_SCOPE_CROSS", rules: onTag(FieldHardlinkScopeCross), want: RuleNeeds{HardlinkCrossScope: true}},
 		{name: "HAS_MISSING_FILES", rules: onTag(FieldHasMissingFiles), want: RuleNeeds{MissingFiles: true}},
@@ -48,6 +47,9 @@ func TestNeedsFor(t *testing.T) {
 		{name: "TRACKERS", rules: onTag(FieldTrackers), want: RuleNeeds{TrackerNames: true, TrackerURLs: true}},
 		{name: "TRACKER_STATUS", rules: onTag(FieldTrackerStatus), want: RuleNeeds{TrackerEntries: true}},
 		{name: "TRACKER_MESSAGE", rules: onTag(FieldTrackerMessage), want: RuleNeeds{TrackerEntries: true}},
+		{name: "NAME EXISTS_IN", rules: enabled(&models.ActionConditions{Tags: []*models.TagAction{{Enabled: true, Condition: &RuleCondition{Field: FieldName, Operator: OperatorExistsIn, Value: "movies"}}}}), want: RuleNeeds{CategoryExistsIn: true}},
+		{name: "NAME CONTAINS_IN", rules: enabled(&models.ActionConditions{Tags: []*models.TagAction{{Enabled: true, Condition: &RuleCondition{Field: FieldName, Operator: OperatorContainsIn, Value: "movies"}}}}), want: RuleNeeds{CategoryContainsIn: true}},
+		{name: "non-NAME EXISTS_IN does not need category index", rules: enabled(&models.ActionConditions{Tags: []*models.TagAction{{Enabled: true, Condition: &RuleCondition{Field: FieldCategory, Operator: OperatorExistsIn, Value: "movies"}}}})},
 		{name: "a torrent-only field", rules: onTag(FieldName)},
 		{
 			name: "a field nested in a group",
@@ -58,7 +60,6 @@ func TestNeedsFor(t *testing.T) {
 			want: RuleNeeds{FreeSpace: true},
 		},
 
-		// One row per action.
 		{name: "speed limits", rules: enabled(&models.ActionConditions{SpeedLimits: &models.SpeedLimitAction{Enabled: true, Condition: scope}}), want: RuleNeeds{HardlinkScope: true}},
 		{name: "share limits", rules: enabled(&models.ActionConditions{ShareLimits: &models.ShareLimitsAction{Enabled: true, Condition: scope}}), want: RuleNeeds{HardlinkScope: true}},
 		{name: "pause", rules: enabled(&models.ActionConditions{Pause: &models.PauseAction{Enabled: true, Condition: scope}}), want: RuleNeeds{HardlinkScope: true}},
@@ -117,7 +118,35 @@ func TestNeedsFor(t *testing.T) {
 		{
 			name:  "tracker name in a move path",
 			rules: enabled(&models.ActionConditions{Move: &models.MoveAction{Enabled: true, Path: "/data/{{.Tracker}}"}}),
-			want:  RuleNeeds{TrackerNames: true, CrossMatch: CrossMatchNeeds{SameContent: true}},
+			want:  RuleNeeds{TrackerNames: true, TrackerURLs: true, CrossMatch: CrossMatchNeeds{SameContent: true}},
+		},
+		{
+			name:  "literal tracker folder in a move template",
+			rules: enabled(&models.ActionConditions{Move: &models.MoveAction{Enabled: true, Path: "/Trackers/{{.Name}}"}}),
+			want:  RuleNeeds{CrossMatch: CrossMatchNeeds{SameContent: true}},
+		},
+		{
+			name:  "tracker domain as tag",
+			rules: enabled(&models.ActionConditions{Tags: []*models.TagAction{{Enabled: true, UseTrackerAsTag: true}}}),
+			want:  RuleNeeds{TrackerURLs: true},
+		},
+		{
+			name:  "tracker display name as tag",
+			rules: enabled(&models.ActionConditions{Tags: []*models.TagAction{{Enabled: true, UseTrackerAsTag: true, UseDisplayName: true}}}),
+			want:  RuleNeeds{TrackerNames: true, TrackerURLs: true},
+		},
+		{
+			name:  "tracker group on an action",
+			rules: enabled(&models.ActionConditions{Category: &models.CategoryAction{Enabled: true, GroupID: GroupTrackerReleaseItem}}),
+			want:  RuleNeeds{TrackerURLs: true},
+		},
+		{
+			name: "custom tracker group in a condition",
+			rules: enabled(&models.ActionConditions{
+				Grouping: &models.GroupingConfig{Groups: []models.GroupDefinition{{ID: "site", Keys: []string{groupKeyTrackerDomain}}}},
+				Tags:     []*models.TagAction{{Enabled: true, Condition: &RuleCondition{Field: models.FieldGroupSize, GroupID: "site"}}},
+			}),
+			want: RuleNeeds{TrackerURLs: true},
 		},
 		{
 			name:  "preserve cross-seeds delete",
@@ -159,11 +188,9 @@ func TestNeedsFor(t *testing.T) {
 	}
 }
 
-// Without an eval context, no field that needs extra data has it. A field that
-// the shortcut in conditionDataKnown leaves out reports known here.
 func TestConditionDataKnown_NoContextIsUnknown(t *testing.T) {
-	for field, data := range conditionFieldData {
-		if data.known != nil {
+	for field, spec := range ConditionFields {
+		if spec.known != nil {
 			require.False(t, conditionDataKnown(field, "hash", nil), field)
 		}
 	}

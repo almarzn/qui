@@ -6,6 +6,7 @@ package filesmanager
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -47,7 +48,7 @@ func testBatchReadsMatchViews(t *testing.T, open testDBOpener) {
 		var files []CachedFile
 		var infos []SyncInfo
 		for instanceID := 1; instanceID <= 2; instanceID++ {
-			for _, hash := range []string{"aaa111", "bbb222", "ccc333"} {
+			for _, hash := range []string{testHash("aaa111"), testHash("bbb222"), testHash("ccc333")} {
 				for idx := range 3 {
 					f := baseFile()
 					f.InstanceID = instanceID
@@ -62,14 +63,14 @@ func testBatchReadsMatchViews(t *testing.T, open testDBOpener) {
 		}
 		other := baseFile()
 		other.InstanceID = 2
-		other.TorrentHash = "only-on-2"
+		other.TorrentHash = testHash("only-on-2")
 		files = append(files, other)
-		infos = append(infos, SyncInfo{InstanceID: 2, TorrentHash: "only-on-2", FileCount: 1})
+		infos = append(infos, SyncInfo{InstanceID: 2, TorrentHash: testHash("only-on-2"), FileCount: 1})
 
 		require.NoError(t, repo.UpsertCache(ctx, files, nil))
 		require.NoError(t, repo.UpsertCache(ctx, nil, infos))
 
-		input := []string{"ccc333", "aaa111", "missing", "only-on-2", "AAA111", "ccc333", "bbb222"}
+		input := []string{testHash("ccc333"), testHash("aaa111"), testHash("missing"), testHash("only-on-2"), strings.ToUpper(testHash("aaa111")), testHash("ccc333"), testHash("bbb222")}
 
 		for instanceID := 1; instanceID <= 2; instanceID++ {
 			args := make([]any, 0, 1+len(input))
@@ -83,6 +84,24 @@ func testBatchReadsMatchViews(t *testing.T, open testDBOpener) {
 			gotFiles := queryRows(ctx, t, db, fmt.Sprintf(filesBatchQuery, placeholders), args)
 			require.NotEmpty(t, wantFiles)
 			require.Equal(t, wantFiles, gotFiles, "files rows, instance %d", instanceID)
+
+			batchFiles, err := repo.GetFilesBatch(ctx, instanceID, input)
+			require.NoError(t, err)
+			for hash, cached := range batchFiles {
+				for i := 1; i < len(cached); i++ {
+					require.Less(t, cached[i-1].FileIndex, cached[i].FileIndex, "GetFilesBatch order for %s on instance %d", hash, instanceID)
+				}
+			}
+
+			batchEntries, err := repo.getEntriesBatch(ctx, instanceID, input)
+			require.NoError(t, err)
+			require.Len(t, batchEntries, len(batchFiles))
+			for hash, entry := range batchEntries {
+				require.Len(t, entry.files, len(batchFiles[hash]))
+				for i := 1; i < len(entry.files); i++ {
+					require.Less(t, entry.files[i-1].FileIndex, entry.files[i].FileIndex, "getEntriesBatch order for %s on instance %d", hash, instanceID)
+				}
+			}
 
 			wantSync := queryRows(ctx, t, db, fmt.Sprintf(viewSyncInfoBatchQuery, placeholders), args)
 			gotSync := queryRows(ctx, t, db, fmt.Sprintf(syncInfoBatchQuery, placeholders), args)

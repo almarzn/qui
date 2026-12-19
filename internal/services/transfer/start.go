@@ -5,6 +5,7 @@ package transfer
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,25 +18,25 @@ import (
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/services/crossseed"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
-// Request is the Transfer of one torrent.
 type Request struct {
 	SourceInstanceID int
 	Hash             string
 	TargetInstanceID int
-	// Placement is where the torrent lands. An empty save path is the save
-	// path of the category on the target, or its default save path for no
-	// category. ContentLayout is ignored: the target gets the layout that is
-	// on disk.
-	Placement Placement
+	Choices
 	Options   Options
 	StartedBy StartedBy
 	RuleID    *int
+
+	groups         GroupFinder
+	replanning     int64
+	folderOfOldest bool
+	read           map[infohash.Hash]*source
 }
 
-// RefusalError is why qui does not start a Transfer, for the user. It wraps a
-// sentinel such as ErrMoving when a caller must tell the case apart.
 type RefusalError struct {
 	Reason string
 	err    error
@@ -45,73 +46,75 @@ func (r *RefusalError) Error() string { return r.Reason }
 
 func (r *RefusalError) Unwrap() error { return r.err }
 
-// ErrMoving is the refusal of a torrent that qBittorrent is moving, alone or
-// as a member of the group. The Transfer can start once the move ends.
-var ErrMoving = errors.New("qBittorrent is moving this torrent")
+var (
+	ErrMoving     = errors.New("qBittorrent is moving this torrent")
+	errIncomplete = errors.New("the torrent is not complete")
+)
 
-// refuse builds a refusal. A %w verb keeps its error for errors.Is.
 func refuse(format string, args ...any) error {
 	err := fmt.Errorf(format, args...)
 	return &RefusalError{Reason: err.Error(), err: errors.Unwrap(err)}
 }
 
 const (
-	reasonV2      = "v2 and hybrid torrents are unsupported"
-	reasonSkipped = "Torrents with skipped files are unsupported"
+	reasonSameInstance = "The Transfer source and the Transfer target are the same instance."
+	reasonV2           = "v2 and hybrid torrents are unsupported"
+	reasonSkipped      = "Torrents with skipped files are unsupported"
 )
 
-// planned is the Transfer to record, with the Shared-file group as check
-// read it.
 type planned struct {
-	record *Record
-	group  []*source
-	// stay holds the hashes of the cross-seeds on hardlinks that stay on the
-	// source.
-	stay []string
-	// versions holds those of stay that have the same files as the torrent
-	// of the request. Only a Transfer that a rule starts has them.
-	versions []string
+	record     *Record
+	group      []*source
+	stay       []infohash.Hash
+	left       []infohash.Hash
+	leftAtPath int
+	versions   []infohash.Hash
+	linked     func(context.Context) int
 }
 
-// check runs the entry checks and plans the Transfer.
+func (s *Service) endpoints(ctx context.Context, req Request) (source, target *models.Instance, way Way, err error) {
+	if source, err = s.instance(ctx, req.SourceInstanceID); err != nil {
+		return nil, nil, "", err
+	}
+	if target, err = s.instance(ctx, req.TargetInstanceID); err != nil {
+		return nil, nil, "", err
+	}
+	for _, inst := range []*models.Instance{source, target} {
+		if err := s.supported(ctx, inst); err != nil {
+			return nil, nil, "", err
+		}
+	}
+	if way, err = checkWay(source, target, req.Options.ForcedWay); err != nil {
+		return nil, nil, "", err
+	}
+	return source, target, way, nil
+}
+
 func (s *Service) check(ctx context.Context, req Request) (*planned, error) {
-	hash := strings.ToLower(strings.TrimSpace(req.Hash))
-	if hash == "" {
+	if strings.TrimSpace(req.Hash) == "" {
 		return nil, refuse("Name the torrent to transfer.")
 	}
+	hash, _ := infohash.Parse(req.Hash)
 	if req.SourceInstanceID == req.TargetInstanceID {
-		return nil, refuse("The Transfer source and the Transfer target are the same instance.")
+		return nil, refuse(reasonSameInstance)
 	}
 	if err := s.waitsForUser(ctx, req, hash); err != nil {
 		return nil, err
 	}
-	source, err := s.instance(ctx, req.SourceInstanceID)
+	source, target, way, err := s.endpoints(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	target, err := s.instance(ctx, req.TargetInstanceID)
-	if err != nil {
-		return nil, err
-	}
-	for _, inst := range []*models.Instance{source, target} {
-		if err := s.supported(ctx, inst); err != nil {
-			return nil, err
-		}
-	}
-	way, err := checkWay(source, target, req.Options.ForcedWay)
-	if err != nil {
-		return nil, err
-	}
-	if s.deps.Store.IsHelper(source.ID, hash) {
+	if s.deps.Store.HelperKind(source.ID, hash) != "" {
 		return nil, refuse("qui added this torrent for a Transfer or a Share.")
 	}
 
-	src, err := s.readSource(ctx, source.ID, hash)
+	src, err := s.sourceOf(ctx, req.read, source.ID, hash)
 	if err != nil {
 		return nil, err
 	}
 	if src == nil {
-		return nil, refuse("%s has no torrent %s.", source.Name, hash)
+		return nil, refuse("%s has no torrent %s.", source.Name, cmp.Or(hash.String(), strings.TrimSpace(req.Hash)))
 	}
 	if err := src.movable(); err != nil {
 		return nil, err
@@ -121,37 +124,28 @@ func (s *Service) check(ctx context.Context, req Request) (*planned, error) {
 	} else if onTarget {
 		return nil, refuse("Already on the target: %s has this torrent.", target.Name)
 	}
-	group, stay, err := s.groupOf(ctx, source.ID, src, way)
+	group, stay, left, atPath, err := s.groupToTake(ctx, req, source.ID, hash, src, way)
 	if err != nil {
 		return nil, err
 	}
-	others := make([]string, 0, len(group)-1)
-	for _, member := range group[1:] {
-		others = append(others, member.torrent.Hash)
-	}
-	versions, err := s.ruleChecks(ctx, req, source, src, stay, others)
+	versions, err := s.ruleChecks(ctx, req, source, src, stay, hashesOf(group)[1:])
 	if err != nil {
 		return nil, err
+	}
+	folderFrom := src
+	if req.folderOfOldest {
+		folderFrom = oldestOf(group)
 	}
 
-	placement := req.Placement
-	placement.ContentLayout, placement.AutoTMM = "", false
-	placement.SavePathOfTarget = placement.SavePath == ""
 	targetFiles, err := s.deps.Files.GetBackend(ctx, target.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read the files of %s: %w", target.Name, err)
 	}
-	if placement.SavePathOfTarget {
-		if placement.SavePath, placement.AutoTMM, err = s.categorySavePath(ctx, target, targetFiles, placement.Category); err != nil {
-			return nil, err
-		}
+	placement, folderOf, err := s.groupFolder(ctx, req.Placement, target, targetFiles, group, folderFrom)
+	if err != nil {
+		return nil, err
 	}
-	td := pathsOf(target, targetFiles, placement.SavePath)
-	if !td.IsAbs(placement.SavePath) {
-		return nil, refuse("The save path %q on %s is not an absolute path.", placement.SavePath, target.Name)
-	}
-	placement.SavePath = td.Clean(placement.SavePath)
-	members, err := s.members(ctx, source, target, group, placement)
+	members, err := s.members(ctx, source, target, group, hash, placement, req.Placement, folderOf)
 	if err != nil {
 		return nil, err
 	}
@@ -160,22 +154,28 @@ func (s *Service) check(ctx context.Context, req Request) (*planned, error) {
 	}
 
 	options := req.Options
+	options.FolderOfOldest = req.folderOfOldest
 	if options.After == "" {
 		options.After = AfterRemoveWithFiles
 	}
-	if !slices.Contains([]After{AfterRemoveWithFiles, AfterKeepFiles, AfterKeepSeeding}, options.After) {
+	if !slices.Contains(Afters, options.After) {
 		return nil, refuse("Unknown choice for after the transfer: %q.", options.After)
 	}
-	leaveFilesToSource(members, way, options.After)
+	options.Choices = keptChoices(req.Choices, group)
+	leftAtPath := len(atPath)
+	for _, hash := range slices.Concat(stay, left) {
+		if !slices.Contains(atPath, hash) {
+			options.LeavesLinked = append(options.LeavesLinked, hash.String())
+		}
+	}
+	var linked func(context.Context) int
+	options.LeftEntry, linked = s.leftLinksOf(source.ID, target, way, targetFiles, group, members)
+	leaveFilesToSource(members, way, options.After, len(stay)+len(left) > 0)
 	startedBy := req.StartedBy
 	if startedBy == "" {
 		startedBy = StartedByUser
 	}
-	var logged []LogLine
-	if len(stay) > 0 {
-		logged = []LogLine{{At: s.deps.Now(), Message: stayLine(len(stay), source, target)}}
-	}
-	return &planned{stay: stay, versions: versions, group: group, record: &Record{
+	return &planned{stay: stay, left: left, leftAtPath: leftAtPath, versions: versions, group: group, linked: linked, record: &Record{
 		Kind:             KindTransfer,
 		Way:              way,
 		State:            StateWaiting,
@@ -187,18 +187,64 @@ func (s *Service) check(ctx context.Context, req Request) (*planned, error) {
 		TargetEndpoint:   fsops.EndpointOf(target),
 		Options:          options,
 		Steps:            []Step{{Name: "start", At: s.deps.Now()}},
-		Log:              logged,
+		Log:              s.stayLog(len(stay), len(left), leftAtPath, source, target),
 		Members:          members,
 		Size:             src.torrent.Size,
 	}}, nil
 }
 
-// leaveFilesToSource keeps the members of a Transfer with no copy on manual
-// management when the source keeps seeding. The target reads the files of the
-// source then. A target that manages the torrent moves them when the folder
-// of its category changes, and the source would lose them.
-func leaveFilesToSource(members []Member, way Way, after After) {
-	if way != WayNone || after != AfterKeepSeeding {
+func (s *Service) leftLinksOf(sourceID int, target *models.Instance, way Way, targetFiles fsops.Backend, group []*source,
+	members []Member) (bool, func(context.Context) int) {
+	none := func(context.Context) int { return 0 }
+	if !slices.ContainsFunc(group, func(src *source) bool {
+		return slices.ContainsFunc(s.deps.Store.LeftCrossSeeds(sourceID, src.hash), func(e LeftCrossSeed) bool { return e.TargetInstanceID == target.ID })
+	}) {
+		return false, none
+	}
+	if way != WayLocal && way != WaySFTP {
+		return true, none
+	}
+	return true, func(ctx context.Context) int {
+		land := map[string]bool{}
+		for i, src := range group {
+			links, _ := s.linksFor(ctx, sourceID, src.hash, target, targetFiles.Paths(), src.files)
+			linksLand(ctx, targetFiles, members[i].Placement.SavePath, links, land)
+		}
+		return len(land)
+	}
+}
+
+func (s *Service) groupFolder(ctx context.Context, req PlacementRequest, target *models.Instance, targetFiles fsops.Backend, group []*source,
+	picked *source) (placement Placement, folderOf func(category string) string, err error) {
+	placement = Placement{SavePath: req.SavePath.Value()}
+	placement.SavePathOfTarget = placement.SavePath == "" && !req.SavePath.IsFromSource()
+	switch {
+	case req.SavePath.IsFromSource():
+		if placement.SavePath, err = folderOfGroup(pathsOf(target, targetFiles, picked.torrent.SavePath), group, target); err != nil {
+			return Placement{}, nil, err
+		}
+	case placement.SavePathOfTarget:
+		if folderOf, placement.SavePath, placement.AutoTMM, err = s.categoryFolders(ctx, target, targetFiles, req, group, picked); err != nil {
+			return Placement{}, nil, err
+		}
+	}
+	td := pathsOf(target, targetFiles, placement.SavePath)
+	if !td.IsAbs(placement.SavePath) {
+		return Placement{}, nil, refuse("The save path %q on %s is not an absolute path.", placement.SavePath, target.Name)
+	}
+	placement.SavePath = td.Clean(placement.SavePath)
+	return placement, folderOf, nil
+}
+
+func leaveFilesToSource(members []Member, way Way, after After, othersStay bool) {
+	switch after {
+	case AfterKeepSeeding, AfterKeepStopped:
+	case AfterRemoveWithFiles, AfterKeepFiles:
+		if !othersStay {
+			return
+		}
+	}
+	if way != WayNone {
 		return
 	}
 	for i := range members {
@@ -206,37 +252,37 @@ func leaveFilesToSource(members []Member, way Way, after After) {
 	}
 }
 
-// ruleChecks runs the checks that only a Transfer of a rule gets, and returns
-// ErrStays or ErrWaitsForUser when the rule must not start it. versions holds
-// the torrents of stay that have the same files as first.
-func (s *Service) ruleChecks(ctx context.Context, req Request, source *models.Instance, first *source, stay, others []string) (versions []string, err error) {
+func hashesOf(group []*source) []infohash.Hash {
+	hashes := make([]infohash.Hash, len(group))
+	for i, src := range group {
+		hashes[i] = src.hash
+	}
+	return hashes
+}
+
+func (s *Service) ruleChecks(ctx context.Context, req Request, source *models.Instance, first *source, stay, others []infohash.Hash) (versions []infohash.Hash, err error) {
 	if req.StartedBy != StartedByRule {
 		return nil, nil
 	}
 	if versions, err = s.versionsOf(ctx, source, first, stay); err != nil {
 		return nil, err
 	}
-	if err := s.alreadyPasses(ctx, req.SourceInstanceID, req.TargetInstanceID, versions); err != nil {
+	if err := s.alreadyPasses(ctx, req, versions); err != nil {
 		return nil, err
 	}
 	return versions, s.waitsForUser(ctx, req, others...)
 }
 
-// alreadyPasses returns ErrStays when a Transfer holds one of versions, the
-// cross-seeds on hardlinks that have the same files and that this Transfer
-// leaves on the source, or the target has one. A rule matches each torrent of
-// such a set, and a Transfer torrent passes the same files for each Transfer
-// that starts.
-func (s *Service) alreadyPasses(ctx context.Context, sourceID, targetID int, versions []string) error {
+func (s *Service) alreadyPasses(ctx context.Context, req Request, versions []infohash.Hash) error {
 	if len(versions) == 0 {
 		return nil
 	}
-	if slices.ContainsFunc(versions, func(hash string) bool { return s.deps.Store.IsClaimed(sourceID, hash) }) {
+	if slices.ContainsFunc(versions, s.heldByOther(&req)) {
 		return ErrStays
 	}
-	_, onTarget, err := s.deps.Sync.HasTorrentByAnyHash(ctx, targetID, versions)
+	_, onTarget, err := s.deps.Sync.HasTorrentByAnyHash(ctx, req.TargetInstanceID, versions)
 	if err != nil {
-		return fmt.Errorf("read the torrents of instance %d: %w", targetID, err)
+		return fmt.Errorf("read the torrents of instance %d: %w", req.TargetInstanceID, err)
 	}
 	if onTarget {
 		return ErrStays
@@ -244,9 +290,7 @@ func (s *Service) alreadyPasses(ctx context.Context, sourceID, targetID int, ver
 	return nil
 }
 
-// waitsForUser returns ErrWaitsForUser for a Transfer that a rule starts when
-// the last Transfer of one of the torrents failed for good.
-func (s *Service) waitsForUser(ctx context.Context, req Request, hashes ...string) error {
+func (s *Service) waitsForUser(ctx context.Context, req Request, hashes ...infohash.Hash) error {
 	if req.StartedBy != StartedByRule {
 		return nil
 	}
@@ -270,7 +314,6 @@ func (s *Service) instance(ctx context.Context, id int) (*models.Instance, error
 	return inst, nil
 }
 
-// supported refuses an instance before qBittorrent 5.1.
 func (s *Service) supported(ctx context.Context, inst *models.Instance) error {
 	client, err := s.deps.Sync.GetClient(ctx, inst.ID)
 	if err != nil {
@@ -282,8 +325,6 @@ func (s *Service) supported(ctx context.Context, inst *models.Instance) error {
 	return nil
 }
 
-// checkWay picks a copy through qui when qui reaches the files of a side on
-// its own disk, and else a Transfer torrent between the clients.
 func checkWay(source, target *models.Instance, forced Way) (Way, error) {
 	from, to := models.FilesystemAccessMode(source), models.FilesystemAccessMode(target)
 	switch forced {
@@ -314,29 +355,53 @@ func checkWay(source, target *models.Instance, forced Way) (Way, error) {
 	return "", refuse("Unknown way: %q.", forced)
 }
 
-// categorySavePath is the folder where the qBittorrent of target saves a
-// torrent of category under automatic management, and its default save path
-// for no category. It also reports whether automatic management is the mode
-// that target gives a new torrent.
-func (s *Service) categorySavePath(ctx context.Context, target *models.Instance, files fsops.Backend, category string) (folder string, automatic bool, err error) {
+func (s *Service) categoryFolders(ctx context.Context, target *models.Instance, files fsops.Backend, req PlacementRequest, group []*source,
+	picked *source) (folderOf func(category string) string, savePath string, automatic bool, err error) {
+	category, _ := req.categoryAndTagsOf(&picked.torrent)
+	if leavesFolder(category) {
+		return nil, "", false, refuse("%s", categoryLeaves(category, picked.torrent.Name, target))
+	}
 	prefs, err := s.deps.Sync.GetAppPreferences(ctx, target.ID)
 	if err != nil {
-		return "", false, fmt.Errorf("read the default save path of %s: %w", target.Name, err)
+		return nil, "", false, fmt.Errorf("read the default save path of %s: %w", target.Name, err)
 	}
-	if category == "" {
-		return prefs.SavePath, prefs.AutoTmmEnabled, nil
+	if !slices.ContainsFunc(group, func(src *source) bool {
+		category, _ := req.categoryAndTagsOf(&src.torrent)
+		return category != ""
+	}) {
+		return func(string) string { return prefs.SavePath }, prefs.SavePath, prefs.AutoTmmEnabled, nil
 	}
-	folder, err = s.deps.Sync.CategorySaveFolder(ctx, pathsOf(target, files, prefs.SavePath), target.ID, &prefs, category)
+	folders, err := s.deps.Sync.CategorySaveFolders(ctx, pathsOf(target, files, prefs.SavePath), target.ID, &prefs)
 	if err != nil {
-		return "", false, fmt.Errorf("read the save path of category %q on %s: %w", category, target.Name, err)
+		return nil, "", false, fmt.Errorf("read the save paths of the categories on %s: %w", target.Name, err)
 	}
-	return folder, prefs.AutoTmmEnabled, nil
+	folderOf = func(category string) string {
+		if category == "" {
+			return prefs.SavePath
+		}
+		return folders(category)
+	}
+	return folderOf, folderOf(category), prefs.AutoTmmEnabled, nil
 }
 
-// pathsOf is the path dialect of the save paths of inst: the dialect of its
-// files, or for an instance whose files qui cannot reach, the one that the
-// form of savePath shows. A Windows qBittorrent behind a Linux qui still
-// reports Windows paths.
+func folderOfGroup(td fsops.PathDialect, group []*source, target *models.Instance) (string, error) {
+	saves := make([]string, len(group))
+	for i, src := range group {
+		if !td.IsAbs(src.torrent.SavePath) {
+			return "", refuse("The save path %q on %s is not an absolute path.", src.torrent.SavePath, target.Name)
+		}
+		saves[i] = td.Clean(src.torrent.SavePath)
+	}
+	top := topFolder(td, saves)
+	if td.Dir(top) == top && slices.ContainsFunc(saves, func(save string) bool { return save != top }) {
+		i := slices.IndexFunc(saves, func(save string) bool { return save != saves[0] })
+		return "", refuse("%s and %s share files, but their save paths %q and %q have no common folder below the root of the filesystem. "+
+			`Give a save path, or turn off "Move its cross-seeds too" to leave the cross-seeds on the source.`,
+			group[0].torrent.Name, group[i].torrent.Name, saves[0], saves[i])
+	}
+	return top, nil
+}
+
 func pathsOf(inst *models.Instance, files fsops.Backend, savePath string) fsops.PathDialect {
 	if models.FilesystemAccessMode(inst) == models.FilesystemModeNone {
 		return fsops.ClientPaths(savePath)
@@ -344,8 +409,6 @@ func pathsOf(inst *models.Instance, files fsops.Backend, savePath string) fsops.
 	return files.Paths()
 }
 
-// seesSameFiles reports whether each file of the group, at its place on the
-// target, is the file of the source, as the endpoint module tells it.
 func (s *Service) seesSameFiles(ctx context.Context, source, target *models.Instance, targetFiles fsops.Backend, group []*source, members []Member) bool {
 	srcFiles, err := s.deps.Files.GetBackend(ctx, source.ID)
 	if err != nil {
@@ -367,29 +430,40 @@ func (s *Service) seesSameFiles(ctx context.Context, source, target *models.Inst
 	return true
 }
 
-// source is the torrent on the Transfer source as one fresh read found it.
 type source struct {
+	hash    infohash.Hash
 	torrent qbt.Torrent
 	files   qbt.TorrentFiles
 	export  []byte
 	info    *metainfo.Info
 }
 
-// readSource reads the torrent, its files and its .torrent fresh, and
-// returns nil when the instance does not have the torrent.
-func (s *Service) readSource(ctx context.Context, instanceID int, hash string) (*source, error) {
+func (s *Service) sourceOf(ctx context.Context, read map[infohash.Hash]*source, instanceID int, hash infohash.Hash) (*source, error) {
+	if src, ok := read[hash]; ok {
+		return src, nil
+	}
+	return s.readSource(ctx, instanceID, hash)
+}
+
+func (s *Service) readSource(ctx context.Context, instanceID int, hash infohash.Hash) (*source, error) {
 	torrent, err := s.torrent(ctx, instanceID, hash)
 	if err != nil || torrent == nil {
 		return nil, err
 	}
-	files, err := s.deps.Sync.GetTorrentFiles(qbittorrent.WithForceFilesRefresh(ctx), instanceID, hash)
+	files, err := s.deps.Sync.GetTorrentFiles(ctx, instanceID, hash.String(), qbittorrent.FileListRead{Freshness: qbittorrent.FilesFresh(), Failures: true})
+	if errors.Is(err, qbt.ErrTorrentNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read the files of the torrent: %w", err)
 	}
 	if files == nil {
 		return nil, nil
 	}
-	export, _, _, err := s.deps.Sync.ExportTorrent(ctx, instanceID, hash)
+	export, _, _, err := s.deps.Sync.ExportTorrent(ctx, instanceID, hash.String())
+	if errors.Is(err, qbt.ErrTorrentNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("export the torrent: %w", err)
 	}
@@ -401,10 +475,10 @@ func (s *Service) readSource(ctx context.Context, instanceID int, hash string) (
 	if err != nil {
 		return nil, fmt.Errorf("decode the exported torrent: %w", err)
 	}
-	return &source{torrent: *torrent, files: *files, export: export, info: &info}, nil
+	id, _ := infohash.Parse(torrent.Hash)
+	return &source{hash: id, torrent: *torrent, files: *files, export: export, info: &info}, nil
 }
 
-// movable refuses a torrent that a Transfer cannot move.
 func (src *source) movable() error {
 	if src.torrent.State == qbt.TorrentStateMoving {
 		return &RefusalError{Reason: fmt.Sprintf("qBittorrent is moving %s. A Transfer can start once the move ends.", src.torrent.Name),
@@ -417,7 +491,7 @@ func (src *source) movable() error {
 		return refuse(reasonSkipped)
 	}
 	if src.torrent.Progress < 1 || slices.ContainsFunc(src.files, func(f qbt.TorrentFile) bool { return f.Progress < 1 }) {
-		return refuse("Only complete torrents can move, and %s is not complete.", src.torrent.Name)
+		return &RefusalError{Reason: fmt.Sprintf("Only complete torrents can move, and %s is not complete.", src.torrent.Name), err: errIncomplete}
 	}
 	plan, err := planFiles(src.info, src.files)
 	if err != nil {
@@ -430,16 +504,12 @@ func (src *source) movable() error {
 	return nil
 }
 
-// torrent reads one torrent from a fresh sync, nil when it is not there.
-func (s *Service) torrent(ctx context.Context, instanceID int, hash string) (*qbt.Torrent, error) {
+func (s *Service) torrent(ctx context.Context, instanceID int, hash infohash.Hash) (*qbt.Torrent, error) {
 	return s.read(ctx, instanceID, hash, true)
 }
 
-// read reads one torrent, nil when it is not there. A read that is not fresh
-// takes the Sync snapshot, and syncs only when that is older than
-// Config.SnapshotAge.
-func (s *Service) read(ctx context.Context, instanceID int, hash string, fresh bool) (*qbt.Torrent, error) {
-	filter := qbittorrent.TorrentRefFilter{Hashes: []string{hash}}
+func (s *Service) read(ctx context.Context, instanceID int, hash infohash.Hash, fresh bool) (*qbt.Torrent, error) {
+	filter := qbittorrent.TorrentRefFilter{Hashes: []infohash.Hash{hash}}
 	var torrents []*qbt.Torrent
 	var err error
 	if fresh {
@@ -457,18 +527,21 @@ func (s *Service) read(ctx context.Context, instanceID int, hash string, fresh b
 	return &t, nil
 }
 
-func (s *Service) has(ctx context.Context, instanceID int, hash string) (bool, error) {
+func (s *Service) has(ctx context.Context, instanceID int, hash infohash.Hash) (bool, error) {
 	torrent, err := s.torrent(ctx, instanceID, hash)
 	return torrent != nil, err
 }
 
-// othersRead reports whether a torrent outside hashes reads their files: on
-// the instance, and on another instance. A torrent that qui could not check
-// counts as read.
-func (s *Service) othersRead(ctx context.Context, instanceID int, hashes []string) (bool, error) {
-	res, err := s.deps.Groups.FindDeleteMatches(ctx, map[int][]string{instanceID: hashes})
-	if err != nil {
-		return true, err
+func (s *Service) othersRead(ctx context.Context, fresh qbittorrent.FreshSnapshot, hashes []string) ([]crossseed.LocalMatch, error) {
+	if err := s.deps.Sync.RequireSnapshotAsNewAs(ctx, fresh); err != nil {
+		return nil, err
 	}
-	return len(res.Matches) > 0 || len(res.Unchecked) > 0, nil
+	res, err := s.deps.Groups.FindDeleteMatches(ctx, map[int][]string{fresh.InstanceID(): hashes})
+	if err != nil {
+		return nil, err
+	}
+	if len(res.Unchecked) > 0 {
+		return nil, fmt.Errorf("qui cannot check the torrents of %s: %s", res.Unchecked[0].InstanceName, res.Unchecked[0].Reason)
+	}
+	return res.Matches, nil
 }

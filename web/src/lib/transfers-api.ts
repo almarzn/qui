@@ -3,17 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { apiRequest } from "@/lib/api"
+import { apiRequest, serializeFilters } from "@/lib/api"
+import { queryOptions } from "@tanstack/react-query"
+import type { ActionTargetRequest } from "@/lib/torrent-selection"
+import type { SavePath, TorrentCategory, TorrentHash, TorrentName, TorrentTag, TransferAfter, TransferWayChoice } from "@/types"
 
 export type TransferKind = "transfer" | "export"
 export type TransferWay = "sftp" | "local" | "none" | "bittorrent"
 export type TransferState = "waiting" | "copying" | "checking" | "finishing" | "done" | "failed" | "cancelled"
-export type TransferAfter = "removeWithFiles" | "keepFiles" | "keepSeeding"
-/** The way that the user picks in the Transfer dialog. */
-export type TransferWayChoice = "auto" | "copy" | "bittorrent"
-/** A filter chip of the Transfers page. "all" shows every row. */
 export type TransferFilter = "all" | "active" | "waiting" | "finished" | "failed"
-/** A step that the Transfers page takes on many rows at once. */
 export type TransferBulkAction = "retry" | "cancel" | "remove"
 
 export interface TransferHint {
@@ -24,38 +22,32 @@ export interface TransferHint {
 export interface TransferProgress {
   done: number
   total: number
-  /** Bytes a second over the last 10 seconds. */
   speed: number
 }
 
 export interface TransferRow {
   id: number
   kind: TransferKind
-  /** Empty for an Export run, which copies nothing. */
   way: TransferWay | ""
   state: TransferState
   startedBy: "user" | "rule"
   ruleId: number | null
-  /** Empty when no rule started the run, or the rule is gone. */
   ruleName: string
   sourceInstanceId: number
   targetInstanceId: number
-  hash: string
-  name: string
-  /** The torrent of the request with its cross-seeds. */
+  hash: TorrentHash
+  name: TorrentName
   torrents: number
-  /** The size of the torrent of the request at the start, in bytes. 0 when unknown. */
   size: number
   after: TransferAfter
   leaveStopped: boolean
-  /** Set while a failure waits for its retry. */
   retryAt: string | null
   failureClass: "" | "temporary" | "permanent"
   failureReason: string
   createdAt: string
   finishedAt: string | null
   hints: TransferHint[]
-  /** Set only while the files pass. */
+  step: string
   progress: TransferProgress | null
 }
 
@@ -68,16 +60,18 @@ export interface TransferCounts {
 
 export interface TransferList {
   rows: TransferRow[]
+  batchIds: number[]
   counts: TransferCounts
 }
 
 export interface TransferMember {
-  hash: string
-  name: string
+  hash: TorrentHash
+  name: TorrentName
   targetInstanceId: number
-  savePath: string
-  category: string
-  tags: string[]
+  savePath: SavePath
+  sourceSavePath: SavePath
+  category: TorrentCategory
+  tags: TorrentTag[]
 }
 
 export interface TransferStep {
@@ -98,35 +92,72 @@ export interface TransferDetail extends TransferRow {
   members: TransferMember[]
 }
 
-/** The body of a start and of a summary. */
 export interface TransferRequest {
   sourceInstanceId: number
   hash: string
   targetInstanceId: number
-  savePath: string
+  savePath: SavePath
+  savePathFromSource: boolean
   category: string
-  tags: string[]
+  categoryFromSource: boolean
+  tags: TorrentTag[]
+  tagsFromSource: boolean
+  leaveCrossSeeds: boolean
   after: TransferAfter
   leaveStopped: boolean
   way: TransferWayChoice
 }
 
-/**
- * A bulk step names the rows by id, or picks every row behind a filter chip, on every page. A retry plans each
- * Transfer again, so it takes ids only.
- */
+export type TransferChoices = Omit<TransferRequest, "hash">
+
+export type TransferDefaults = Omit<TransferChoices, "sourceInstanceId" | "targetInstanceId"> & { targetInstanceId: number | null }
+
+export type TransferBatchRequest = TransferChoices & ActionTargetRequest
+
+export interface TransferBatchSummary {
+  torrents: number
+  bytes: number
+  bytesKnown: boolean
+  way: TransferWay
+  free: number
+  freeKnown: boolean
+  freeAt: string
+  otherFolders: boolean
+  noFileAccess: boolean
+  linkedTorrents: number
+}
+
+export type TransferBatchSkipKind = "held" | "moving" | "incomplete" | "refused" | "failed" | "other"
+
+export interface TransferBatchSkip {
+  kind: TransferBatchSkipKind
+  reason: string
+  torrents: number
+}
+
+export interface TransferBatch {
+  id: number
+  sourceInstanceId: number
+  targetInstanceId: number
+  total: number
+  planned: number
+  started: number
+  transfers: number
+  skipped: TransferBatchSkip[]
+  running: boolean
+  stopped: boolean
+  startedAt: string
+  endedAt: string | null
+}
+
 export type TransferBulkRequest =
   | { action: TransferBulkAction; ids: number[] }
   | { action: Exclude<TransferBulkAction, "retry">; filter: TransferFilter }
 
 export interface TransferBulkResult {
-  /** The rows that took the step. */
   done: number
-  /** The rows that the step does not fit, for example a cancel of a row that ended. */
   skipped: number
-  /** The rows where qui refused the step or an error stopped it. */
   failed: number
-  /** Each reason that qui gave for a refusal, once. */
   reasons: string[]
 }
 
@@ -137,15 +168,16 @@ export interface TransferSummary {
   free: number
   freeKnown: boolean
   noFileAccess: boolean
-  /** The cross-seeds on hardlinks that stay on the source, because a Transfer torrent makes no hardlinks. */
   stayOnSource: number
+  crossSeedsLeft: number
+  crossSeedsLeftAtPath: number
+  linkedFiles: number
   hints: TransferHint[]
+  newCategories: TorrentCategory[]
 }
 
-/** The number of rows on a page of the Transfers list. */
 export const transferPageSize = 50
 
-/** The query of one page of the Transfers list. The Transfers page and the badge of the sidebar share it. */
 export const transferListQuery = (filter: TransferFilter, page: number, pageSize = transferPageSize) => ({
   queryKey: ["transfers", "list", filter, page, pageSize],
   queryFn: () => transfersApi.list(filter, page, pageSize),
@@ -153,8 +185,11 @@ export const transferListQuery = (filter: TransferFilter, page: number, pageSize
 
 const json = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) })
 
+function batchBody(req: TransferBatchRequest) {
+  return "filters" in req ? { ...req, filters: serializeFilters(req.filters) } : req
+}
+
 export const transfersApi = {
-  /** One page of the rows behind filter, the newest first. Page 0 is the first page. */
   list: (filter: TransferFilter, page: number, pageSize = transferPageSize) => {
     const query = new URLSearchParams({ limit: String(pageSize), offset: String(page * pageSize) })
     if (filter !== "all") query.set("filter", filter)
@@ -167,4 +202,19 @@ export const transfersApi = {
   cancel: (id: number) => apiRequest<void>(`/transfers/${id}/cancel`, { method: "POST" }),
   remove: (id: number) => apiRequest<void>(`/transfers/${id}`, { method: "DELETE" }),
   bulk: (req: TransferBulkRequest) => apiRequest<TransferBulkResult>("/transfers/bulk", json(req)),
+  batches: () => apiRequest<{ boot: number; batches: TransferBatch[] }>("/transfers/batches"),
+  batchSummary: (req: TransferBatchRequest) => apiRequest<TransferBatchSummary>("/transfers/batches/summary", json(batchBody(req))),
+  startBatch: (req: TransferBatchRequest) => apiRequest<TransferBatch>("/transfers/batches", json(batchBody(req))),
+  stopBatch: (id: number) => apiRequest<void>(`/transfers/batches/${id}/stop`, { method: "POST" }),
+  dismissBatch: (id: number) => apiRequest<void>(`/transfers/batches/${id}`, { method: "DELETE" }),
+  defaults: () => apiRequest<TransferDefaults>("/transfers/defaults"),
+  saveDefaults: (defaults: TransferDefaults) => apiRequest<TransferDefaults>("/transfers/defaults", { method: "PUT", body: JSON.stringify(defaults) }),
 }
+
+export const transferDefaultsQuery = queryOptions({
+  queryKey: ["transferDefaults"],
+  queryFn: transfersApi.defaults,
+  staleTime: Infinity,
+})
+
+export const transferBatchesQueryKey = ["transfers", "batches"] as const

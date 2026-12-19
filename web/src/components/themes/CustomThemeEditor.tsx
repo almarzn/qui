@@ -9,16 +9,7 @@ import { AlertTriangle, Eye, Loader2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from "@/components/ui/alert-dialog"
+import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
 import { Button } from "@/components/ui/button"
 import { FieldHelp } from "@/components/ui/field-help"
 import { Input } from "@/components/ui/input"
@@ -26,12 +17,12 @@ import { Label } from "@/components/ui/label"
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Textarea } from "@/components/ui/textarea"
 import { useDebounce } from "@/hooks/useDebounce"
-import { useIsMobile } from "@/hooks/useMediaQuery"
+import { focusPanelOnTouch, useIsMobile } from "@/hooks/useMediaQuery"
 import { refreshCustomThemes } from "@/hooks/useCustomThemes"
 import { APIError, api } from "@/lib/api"
 import { readThemeName, themeIdFromName, writeThemeName } from "@/lib/custom-theme-editor"
 import { CUSTOM_THEME_PREFIX } from "@/lib/custom-themes"
-import { isDefaultThemeVisit } from "@/lib/theme-storage"
+import { isDefaultThemeVisit, storedThemeId } from "@/lib/theme-storage"
 import { endCustomThemePreview, findPreviewProblem, findThemeProblem, previewCustomTheme } from "@/lib/custom-theme-preview"
 import { setTheme } from "@/utils/theme"
 
@@ -65,7 +56,6 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
     case "name":
       return { ...state, name: action.name, phase: clearedError(state.phase) }
     case "css": {
-      // Only a new @name fills the field, so an edit elsewhere in the CSS keeps a name that the user typed.
       const header = readThemeName(action.css)
       return {
         ...state,
@@ -85,7 +75,6 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
   }
 }
 
-// An edit makes a refused save stale, so its message gives way to the live status.
 function clearedError(phase: EditorPhase): EditorPhase {
   return phase.kind === "editing" ? { kind: "editing", error: null } : phase
 }
@@ -107,11 +96,6 @@ interface CustomThemeEditorProps {
   onClose: () => void
 }
 
-/**
- * Edits one custom theme with a live preview in this browser. Closing it in
- * any way paints the active theme again; a saved new theme becomes the active
- * theme of the slot that the picker changes.
- */
 export function CustomThemeEditor({ target, onClose }: CustomThemeEditorProps) {
   const { t } = useTranslation("settings")
   const queryClient = useQueryClient()
@@ -123,10 +107,8 @@ export function CustomThemeEditor({ target, onClose }: CustomThemeEditorProps) {
   const previewCss = useDebounce(state.css, PREVIEW_DELAY_MS)
   const previewProblem = useMemo(() => findPreviewProblem(previewCss), [previewCss])
   const [openedCss] = useState(state.css)
-  // A default theme visit is for repair, and the saved CSS can hide the page, so only a change previews.
   const waitsForChange = isDefaultThemeVisit() && previewCss === openedCss
 
-  // CSS with a problem leaves the last good preview on the page.
   useEffect(() => {
     if (waitsForChange) void endCustomThemePreview()
     else previewCustomTheme(previewCss)
@@ -156,18 +138,18 @@ export function CustomThemeEditor({ target, onClose }: CustomThemeEditorProps) {
       return
     }
 
+    const themeAtSave = storedThemeId()
+    toast.success(t("themes.custom.editor.saved"))
+    onClose()
     try {
       await refreshCustomThemes(queryClient)
     } catch {
       toast.error(t("themes.custom.editor.savedNotLoaded"))
-      onClose()
       return
     }
-    if (target.kind === "new") {
+    if (target.kind === "new" && storedThemeId() === themeAtSave) {
       await setTheme(`${CUSTOM_THEME_PREFIX}${savedId}`)
     }
-    toast.success(t("themes.custom.editor.saved"))
-    onClose()
   }
 
   return (
@@ -183,6 +165,7 @@ export function CustomThemeEditor({ target, onClose }: CustomThemeEditorProps) {
           side={isMobile ? "bottom" : "right"}
           className={isMobile ? "h-[85dvh] gap-3" : "w-full gap-3 sm:max-w-xl"}
           onInteractOutside={(event) => event.preventDefault()}
+          onOpenAutoFocus={focusPanelOnTouch}
         >
           <SheetHeader className="pb-0">
             <SheetTitle>
@@ -237,12 +220,11 @@ export function CustomThemeEditor({ target, onClose }: CustomThemeEditorProps) {
                   </span>
                 </p>
               )}
-              {/* Stays mounted so that a screen reader hears each change of the status. */}
               <div role="status">
                 {state.phase.kind === "editing" && state.phase.error ? null : previewProblem && previewProblem.kind !== "empty" ? (
-                  <p className="flex items-start gap-1.5 text-xs text-yellow-700 dark:text-yellow-400">
+                  <p className="flex items-start gap-1.5 text-xs text-warning">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>{t(PROBLEM_KEYS[previewProblem.kind], "line" in previewProblem ? { line: previewProblem.line } : undefined)}</span>
+                    <span>{t(PROBLEM_KEYS[previewProblem.kind], "line" in previewProblem ? { line: previewProblem.line } : {})}</span>
                   </p>
                 ) : (
                   <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -272,27 +254,19 @@ export function CustomThemeEditor({ target, onClose }: CustomThemeEditorProps) {
         </SheetContent>
       </Sheet>
 
-      <AlertDialog
+      <ConfirmDialog
         open={state.phase.kind === "confirm-replace"}
         onOpenChange={(open) => {
           if (!open) dispatch({ type: "keep-editing" })
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("themes.custom.editor.replaceTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("themes.custom.editor.replaceDescription", { filename: `${id}.css` })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("common:actions.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void save(true)}>
-              {t("themes.custom.editor.replace")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        title={t("themes.custom.editor.replaceTitle")}
+        description={t("themes.custom.editor.replaceDescription", { filename: `${id}.css` })}
+        cancelLabel={t("common:actions.cancel")}
+        confirmLabel={t("themes.custom.editor.replace")}
+        onConfirm={() => {
+          void save(true)
+        }}
+      />
     </>
   )
 }

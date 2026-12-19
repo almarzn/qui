@@ -4,234 +4,71 @@
  */
 
 import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
+import { ListFilter } from "@/components/kit/ListFilter"
+import { useListFilter } from "@/components/kit/use-list-filter"
 import { Section } from "@/components/kit/Section"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TruncatedText } from "@/components/ui/truncated-text"
+import { ThemesPlaceholder } from "@/components/themes/ThemesPlaceholder"
 import { themes, getThemeById, type Theme } from "@/config/themes"
 import { useHasPremiumAccess } from "@/hooks/useLicense.ts"
 import { useBuiltinThemes } from "@/hooks/useBuiltinThemes"
 import { useCustomThemes } from "@/hooks/useCustomThemes"
+import { useThemeCatalog } from "@/hooks/useThemeCatalog"
 import { useThemeVisibility } from "@/hooks/useThemeVisibility"
 import { useTheme } from "@/hooks/useTheme"
 import { getThemeVariation } from "@/utils/theme"
-import { buildThemeCatalog, themeGroup, themeMatchesSearch, type ThemeGroup } from "@/lib/theme-catalog"
-import { themeThumbnailPalette, themeVariationColors, type ThemeThumbnailPalette } from "@/lib/theme-thumbnail"
+import { THEME_GROUPS, themeGroup, themeMatchesSearch, type ThemeGroup } from "@/lib/theme-catalog"
+import { themeThumbnailPalette, themeVariationColors } from "@/lib/theme-thumbnail"
 import { ThemeLayoutSettings } from "@/components/themes/ThemeLayoutSettings"
-import { useThemeTargetHint } from "@/hooks/useThemeTargetHint"
 import { ThemeMenuDialog } from "@/components/themes/ThemeMenuDialog"
-import { ThemeThumbnail } from "@/components/themes/ThemeThumbnail"
 import { CustomThemeEditor, type CustomThemeEditorTarget } from "@/components/themes/CustomThemeEditor"
+import { CurrentTheme } from "@/components/themes/CurrentTheme"
+import { CustomThemeActions, ThemeTile, type CustomThemeFileRef } from "@/components/themes/ThemeTile"
 import { CopyButton } from "@/components/ui/copy-button"
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger
-} from "@/components/ui/dropdown-menu"
 import { api } from "@/lib/api"
 import { CUSTOM_THEME_PREFIX, type CustomThemeFile } from "@/lib/custom-themes"
 import { useDefaultThemeVisit } from "@/lib/theme-storage"
 import { buildThemePrompt } from "@/lib/theme-prompt"
-import { cn, copyTextToClipboard } from "@/lib/utils"
+import { copyTextToClipboard } from "@/lib/utils"
 import { refreshCustomThemes } from "@/hooks/useCustomThemes"
-import { Lock, Check, AlertTriangle, WifiOff, RefreshCw, Plus, Sparkles, Pencil, Trash2, Info, MoreVertical, Search, ListChecks, ChevronDown, ChevronUp } from "lucide-react"
-import { useId, useLayoutEffect, useRef, useState } from "react"
+import { Lock, AlertTriangle, WifiOff, RefreshCw, Plus, Sparkles, Info, Search, ListChecks, ChevronDown, ChevronUp } from "lucide-react"
+import { useCallback, useId, useRef, useState, useSyncExternalStore } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
-interface CustomThemeFileRef {
-  id: string
-  label: string
-  css: string
-}
-
-interface CustomThemeActionsProps {
-  file: CustomThemeFileRef
-  onEdit: (file: CustomThemeFileRef) => void
-  onRemove: (file: CustomThemeFileRef) => void
-  className?: string
-}
-
-function CustomThemeActions({ file, onEdit, onRemove, className }: CustomThemeActionsProps) {
-  const { t } = useTranslation("settings")
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          variant="ghost"
-          size="icon"
-          className={cn("size-6 shrink-0", className)}
-          aria-label={t("themes.custom.actionsFor", { theme: file.label })}
-        >
-          <MoreVertical />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
-        <DropdownMenuItem onClick={() => onEdit(file)}>
-          <Pencil />
-          {t("themes.custom.edit")}
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem variant="destructive" onClick={() => onRemove(file)}>
-          <Trash2 />
-          {t("themes.custom.remove")}
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
-}
-
-interface ThemeTileProps {
-  theme: Theme
-  palette: ThemeThumbnailPalette
-  variations: Array<{ id: string; color: string }>
-  isSelected: boolean
-  onSelect: () => void
-  customFile?: CustomThemeFileRef
-  onEdit: (file: CustomThemeFileRef) => void
-  onRemove: (file: CustomThemeFileRef) => void
-}
-
-function ThemeTile({ theme, palette, variations, isSelected, onSelect, customFile, onEdit, onRemove }: ThemeTileProps) {
-  const { t } = useTranslation("settings")
-  return (
-    <li className="relative">
-      <Tooltip disabled={!theme.description}>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            aria-pressed={isSelected}
-            onClick={onSelect}
-            className={cn(
-              "flex w-full flex-col gap-1.5 rounded-lg border bg-card p-1.5 text-left outline-none transition-colors hover:border-muted-foreground/50 focus-visible:ring-[3px] focus-visible:ring-ring/50",
-              isSelected && "border-primary ring-1 ring-primary hover:border-primary"
-            )}
-          >
-            <span className="relative block">
-              <ThemeThumbnail palette={palette} className={cn(theme.locked && "opacity-60")} />
-              {variations.length > 1 && (
-                <span className="pointer-events-none absolute bottom-1.5 left-1.5 flex -space-x-1">
-                  {variations.slice(0, 3).map((v) => (
-                    <span key={v.id} aria-hidden="true" className="size-2.5 rounded-full ring-2 ring-background/80" style={{ backgroundColor: v.color }} />
-                  ))}
-                  <span className="sr-only">{t("themes.selector.variationCount", { count: variations.length })}</span>
-                </span>
-              )}
-            </span>
-            <span className={cn("flex min-w-0 items-center gap-1 px-0.5 text-xs font-medium", customFile && "pr-6")}>
-              <span className="line-clamp-2 break-words">{theme.name}</span>
-              {isSelected && <Check aria-hidden="true" className="size-3.5 shrink-0 text-primary" />}
-              {theme.locked && (
-                <>
-                  <Lock aria-hidden="true" className="ml-auto size-3 shrink-0 text-muted-foreground" />
-                  <span className="sr-only">{t("themes.selector.needsLicense")}</span>
-                </>
-              )}
-            </span>
-          </button>
-        </TooltipTrigger>
-        <TooltipContent>{theme.description}</TooltipContent>
-      </Tooltip>
-      {customFile && (
-        <CustomThemeActions file={customFile} onEdit={onEdit} onRemove={onRemove} className="absolute right-1 bottom-1 max-sm:size-8 max-sm:-right-0.5 max-sm:-bottom-1" />
-      )}
-    </li>
-  )
-}
-
-interface CurrentThemeProps {
-  theme: Theme
-  palette: ThemeThumbnailPalette
-  dark: boolean
-  variation: string | null
-  onVariationSelect: (variationId: string) => void
-}
-
-function CurrentTheme({ theme, palette, dark, variation, onVariationSelect }: CurrentThemeProps) {
-  const { t } = useTranslation("settings")
-  const hint = useThemeTargetHint()
-  const variations = themeVariationColors(theme, dark)
-  const titleId = useId()
-
-  return (
-    <section aria-labelledby={titleId} className="flex items-center gap-4">
-      <ThemeThumbnail palette={palette} className="w-48 shrink-0 shadow-sm max-sm:hidden" />
-      <div className="min-w-0 space-y-1.5">
-        <p className="text-xs text-muted-foreground">{t("themes.current.label")}</p>
-        <h3 id={titleId} className="truncate text-lg font-semibold leading-tight">{theme.name}</h3>
-        {theme.description && <p className="text-sm text-muted-foreground sm:line-clamp-2">{theme.description}</p>}
-        {variations.length > 0 && (
-          <div role="group" aria-label={t("themes.current.colors")} className="flex flex-wrap gap-1 pt-1 max-sm:gap-0">
-            {variations.map((v) => (
-              <Tooltip key={v.id}>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    aria-pressed={variation === v.id}
-                    aria-label={v.id}
-                    onClick={() => onVariationSelect(v.id)}
-                    className="grid size-7 place-items-center rounded-full outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 max-sm:size-11"
-                  >
-                    <span
-                      className={cn(
-                        "size-6 rounded-full ring-offset-2 ring-offset-card max-sm:size-8",
-                        variation === v.id ? "ring-2 ring-foreground" : "ring-1 ring-border"
-                      )}
-                      style={{ backgroundColor: v.color }}
-                    />
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent>{v.id}</TooltipContent>
-              </Tooltip>
-            ))}
-          </div>
-        )}
-        {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
-      </div>
-    </section>
-  )
-}
-
-/** The number of columns that a CSS grid lays out now, or null before the browser lays it out. */
 function useGridColumns(grid: HTMLElement | null): number | null {
-  const [columns, setColumns] = useState<number | null>(null)
-  useLayoutEffect(() => {
-    if (!grid) return
-    const measure = () => {
-      const tracks = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(track => track.endsWith("px"))
-      setColumns(tracks.length > 0 ? tracks.length : null)
-    }
-    measure()
-    const observer = new ResizeObserver(measure)
+  const subscribe = useCallback((onChange: () => void) => {
+    if (!grid) return () => {}
+    const observer = new ResizeObserver(onChange)
     observer.observe(grid)
     return () => observer.disconnect()
   }, [grid])
-  return columns
+  const getSnapshot = useCallback(() => {
+    if (!grid) return null
+    const tracks = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(track => track.endsWith("px"))
+    return tracks.length > 0 ? tracks.length : null
+  }, [grid])
+  return useSyncExternalStore(subscribe, getSnapshot, () => null)
 }
 
 const COLLAPSED_ROWS = 2
-// Before the first measure, the grid assumes this many columns, so it draws a few tiles too many instead of every theme.
 const UNMEASURED_COLUMNS = 8
 
 function editorKey(target: CustomThemeEditorTarget): string {
   return target.kind === "edit" ? `edit:${target.id}` : "new"
 }
 
-type ThemeFilter = "all" | ThemeGroup
-
 interface ThemeSelectorProps {
-  /** Opens Choose menu themes once, for a link to the dialog. */
   openMenu?: boolean
-  onMenuOpened?: () => void
+  onMenuClosed?: () => void
 }
 
-export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorProps) {
+export function ThemeSelector({ openMenu = false, onMenuClosed }: ThemeSelectorProps) {
   const { t } = useTranslation("settings")
   const { theme: currentTheme, currentTheme: appliedTheme, dark, setTheme, setVariation } = useTheme()
   const { hasPremiumAccess, isLoading, isError } = useHasPremiumAccess()
@@ -241,22 +78,21 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
     directory: customThemesDirectory,
     isFetching: customThemesFetching,
     isError: customThemesError,
-    refetch: refetchCustomThemes,
   } = useCustomThemes()
-  // Subscribe so the picker re-renders when the async theme registry lands.
+  const queryClient = useQueryClient()
+  const reloadCustomThemes = useMutation({ mutationFn: () => refreshCustomThemes(queryClient), networkMode: "always" })
   const builtins = useBuiltinThemes()
   const [visibility, setThemesShown, replaceThemeVisibility] = useThemeVisibility()
   const defaultThemeVisit = useDefaultThemeVisit()
-  const queryClient = useQueryClient()
   const [query, setQuery] = useState("")
-  const [filter, setFilter] = useState<ThemeFilter>("all")
   const [editorTarget, setEditorTarget] = useState<CustomThemeEditorTarget | null>(null)
-  // The editor that is already open for this target stays, so its draft and a running save keep their session.
   const openEditor = (next: CustomThemeEditorTarget) =>
     setEditorTarget(current => (current && editorKey(current) === editorKey(next) ? current : next))
   const editorRequest = useRef(0)
   const [removeTarget, setRemoveTarget] = useState<CustomThemeFileRef | null>(null)
   const [expanded, setExpanded] = useState(false)
+  const groups = customThemes.length > 0 ? THEME_GROUPS : THEME_GROUPS.filter(group => group !== "custom")
+  const groupFilter = useListFilter("themes", groups, { onPick: () => setExpanded(false) })
   const [grid, setGrid] = useState<HTMLUListElement | null>(null)
   const columns = useGridColumns(grid)
   const toggleRef = useRef<HTMLButtonElement>(null)
@@ -267,7 +103,6 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
     onSuccess: async () => {
       setRemoveTarget(null)
       toast.success(t("themes.custom.removed"))
-      // A failed reload shows as the load error of the box.
       await refreshCustomThemes(queryClient).catch(() => undefined)
     },
     onError: (error) => {
@@ -289,19 +124,20 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
     const id = theme.id.slice(CUSTOM_THEME_PREFIX.length)
     return { id, label: theme.name, css: theme.rawCss }
   }
-  // Edit reads the file again, because it can have changed by hand on the server, and a save of an old copy would undo that change.
   const editTheme = async (file: CustomThemeFileRef) => {
     const request = ++editorRequest.current
+    const loading = toast.loading(t("themes.custom.editOpening", { theme: file.label }))
     let fresh: CustomThemeFile[]
     try {
       fresh = await refreshCustomThemes(queryClient)
     } catch (error) {
+      toast.dismiss(loading)
       if (request === editorRequest.current) {
         toast.error(t("themes.custom.editLoadFailed", { message: error instanceof Error ? error.message : String(error) }))
       }
       return
     }
-    // A later New theme or Edit wins over this one.
+    toast.dismiss(loading)
     if (request !== editorRequest.current) return
     const current = fresh.find(theme => theme.id === file.id)
     openEditor({ kind: "edit", id: file.id, filename: current?.filename ?? `${file.id}.css`, css: current?.css ?? file.css })
@@ -311,29 +147,22 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
     openEditor({ kind: "new" })
   }
 
-  // The server is the authority: a premium theme without a license arrives as
-  // a locked stub with no CSS, so the locked flag is the gate.
   const isThemeUnlocked = (themeId: string) => !getThemeById(themeId)?.locked
 
   const premiumThemes = themes.filter(theme => theme.isPremium)
-  const themeCatalog = buildThemeCatalog(themes, customThemes)
+  const themeCatalog = useThemeCatalog(customThemes)
   const lockedCount = themeCatalog.filter(theme => theme.locked).length
   const paletteOf = (theme: Theme) => themeThumbnailPalette(theme, dark, getThemeVariation(theme.id))
-  // Before the theme lists load, the registry can lack the theme in use. The applied theme then stands in for it.
   const activeTheme = getThemeById(currentTheme) ?? appliedTheme
 
   const searching = query.trim() !== ""
   const matches = themeCatalog.filter(theme => themeMatchesSearch(theme, query))
   const countOf = (group: ThemeGroup) => matches.filter(theme => themeGroup(theme) === group).length
-  const filters: ThemeFilter[] = customThemes.length > 0 ? ["all", "free", "licensed", "custom"] : ["all", "free", "licensed"]
-  const activeFilter = filters.includes(filter) ? filter : "all"
-  const shownThemes = activeFilter === "all" ? matches : matches.filter(theme => themeGroup(theme) === activeFilter)
-  // Two rows of tiles keep the cards below in reach. A search shows every match.
+  const shownThemes = matches.filter(theme => groupFilter.matches(themeGroup(theme)))
   const collapsedCount = (columns ?? UNMEASURED_COLUMNS) * COLLAPSED_ROWS
   const canCollapse = !searching && shownThemes.length > collapsedCount
   const visibleThemes = canCollapse && !expanded ? shownThemes.slice(0, collapsedCount) : shownThemes
-  const filterLabels: Record<ThemeFilter, string> = {
-    all: t("themes.groups.all"),
+  const groupLabels: Record<ThemeGroup, string> = {
     free: t("themes.groups.free"),
     licensed: t("themes.groups.licensed"),
     custom: t("themes.groups.custom"),
@@ -341,7 +170,6 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
 
   const toggleExpanded = () => {
     setExpanded(!expanded)
-    // After a collapse the button moves up, so it stays in view.
     if (expanded) requestAnimationFrame(() => toggleRef.current?.scrollIntoView({ block: "nearest" }))
   }
 
@@ -374,23 +202,8 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
 
   if (isLoading) {
     return (
-      // Not a Section query: Section would show a failed license check as a load error, and this tab shows the themes then.
-      <Section title={t("themes.selector.title")} description={t("themes.selector.loadingDescription")}>
-        <div className="animate-pulse space-y-4">
-          <div className="flex items-center gap-4">
-            <div className="aspect-[16/10] w-24 shrink-0 rounded-md bg-muted sm:w-48" />
-            <div className="w-full max-w-64 space-y-2">
-              <div className="h-3 w-1/4 rounded bg-muted" />
-              <div className="h-5 w-1/2 rounded bg-muted" />
-              <div className="h-3 w-full rounded bg-muted" />
-            </div>
-          </div>
-          <div className="grid grid-cols-3 gap-2 border-t pt-4 sm:grid-cols-5 sm:gap-3">
-            {[...Array(10)].map((_, i) => (
-              <div key={i} className="aspect-[16/12] rounded-lg bg-muted max-sm:[&:nth-child(n+7)]:hidden" />
-            ))}
-          </div>
-        </div>
+      <Section title={t("themes.selector.title")} description={t("themes.selector.description")}>
+        <ThemesPlaceholder />
       </Section>
     )
   }
@@ -415,7 +228,7 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
             onShownChange={setThemesShown}
             onReplace={replaceThemeVisibility}
             openRequested={openMenu}
-            onOpenRequestHandled={onMenuOpened}
+            onRequestedClose={onMenuClosed}
           />
         }
       >
@@ -436,7 +249,7 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
           />
 
           {isError && !hasPremiumAccess && (
-            <div className="flex items-center gap-2 p-3 rounded-md bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 text-yellow-800 dark:text-yellow-200">
+            <div className="flex items-center gap-2 p-3 rounded-md bg-warning/10 border border-warning/30 text-warning">
               <WifiOff className="h-4 w-4 flex-shrink-0" />
               <p className="text-sm">
                 {t("themes.selector.verificationUnavailable")}
@@ -446,7 +259,7 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
 
           {builtins.isSuccess && premiumThemes.length === 0 && (
             <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed p-3">
-              <Badge variant="outline" className="border-orange-200 bg-orange-50 text-orange-600 dark:border-orange-800 dark:bg-orange-950/20 dark:text-orange-400">
+              <Badge variant="warning">
                 <AlertTriangle className="mr-1 h-3 w-3" />
                 {t("themes.selector.notLoaded")}
               </Badge>
@@ -458,8 +271,12 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
           )}
 
           <div className="@container space-y-3 border-t pt-4">
-            <div className="flex flex-col gap-2 @3xl:flex-row @3xl:items-center @3xl:justify-between">
-              <div className="relative @3xl:w-60">
+            <ListFilter
+              filter={groupFilter}
+              label={t("themes.selector.filterLabel")}
+              options={groups.map(value => ({ value, label: groupLabels[value], count: countOf(value) }))}
+            >
+              <div className="relative min-w-0 grow">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   type="search"
@@ -473,34 +290,9 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
                   className="pl-8"
                 />
               </div>
-              <div role="group" aria-label={t("themes.selector.filterLabel")} className="flex flex-wrap gap-1 sm:gap-1.5">
-                {filters.map((value) => {
-                  const active = activeFilter === value
-                  return (
-                    <button
-                      key={value}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => {
-                        setFilter(value)
-                        setExpanded(false)
-                      }}
-                      className={cn(
-                        "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-sm outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 max-sm:h-9 max-sm:gap-1 max-sm:px-2",
-                        active
-                          ? "border-primary/50 bg-primary/10 font-medium text-foreground"
-                          : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                      )}
-                    >
-                      {filterLabels[value]}
-                      <span className="text-muted-foreground tabular-nums">{value === "all" ? matches.length : countOf(value)}</span>
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
+            </ListFilter>
 
-            {!hasPremiumAccess && lockedCount > 0 && (activeFilter === "all" || activeFilter === "licensed") && (
+            {!hasPremiumAccess && lockedCount > 0 && groupFilter.matches("licensed") && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2">
                 <p className="flex items-center gap-2 text-sm text-muted-foreground">
                   <Lock className="size-4 shrink-0" />
@@ -602,10 +394,10 @@ export function ThemeSelector({ openMenu = false, onMenuOpened }: ThemeSelectorP
                   variant="ghost"
                   size="xs"
                   className="ml-auto shrink-0 max-sm:h-9"
-                  onClick={() => refetchCustomThemes()}
-                  disabled={customThemesFetching}
+                  onClick={() => reloadCustomThemes.mutate()}
+                  disabled={reloadCustomThemes.isPending}
                 >
-                  <RefreshCw className={customThemesFetching ? "animate-spin" : undefined} />
+                  <RefreshCw className={reloadCustomThemes.isPending ? "animate-spin" : undefined} />
                   {t("themes.custom.refresh")}
                 </Button>
               </div>

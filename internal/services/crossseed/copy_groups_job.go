@@ -4,12 +4,12 @@
 package crossseed
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"hash/maphash"
 	"maps"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,79 +18,51 @@ import (
 
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
 const (
-	copyGroupsTick = 30 * time.Second
-	// copyGroupsSettle is how long the job waits after a sync changed a
-	// torrent, so that one tick takes the changes of a burst of syncs.
-	copyGroupsSettle = 2 * time.Second
-	// copyGroupsListWait bounds a torrent list read: with no client, GetClient
-	// can wait 60 s on a login that ignores the context.
-	copyGroupsListWait = 10 * time.Second
-	// copyGroupsSliceFrom is the number of changed torrents above which a run
-	// compares them in copyGroupsSlices searches, so that it holds the file
-	// lists of one slice and not of the library.
+	copyGroupsTick      = 30 * time.Second
+	copyGroupsSettle    = 2 * time.Second
+	copyGroupsListWait  = 10 * time.Second
 	copyGroupsSliceFrom = 5000
 	copyGroupsSlices    = 5
 )
 
-// copyGroupsSync is what the Copy groups job reads and writes (ADR 0005).
 type copyGroupsSync interface {
 	ReadInstanceTorrents(ctx context.Context, instanceID int) ([]qbittorrent.CrossInstanceTorrentView, error)
-	GetTorrentFilesBatch(ctx context.Context, instanceID int, hashes []string) (map[string]qbt.TorrentFiles, error)
+	GetTorrentFilesBatch(ctx context.Context, instanceID int, hashes []string, read qbittorrent.FileListRead) (map[string]qbt.TorrentFiles, error)
 	LastSuccessfulSync(ctx context.Context, instanceID int) time.Time
 	SetCopyGroups(groups *qbittorrent.CopyGroups)
 }
 
-// copyGroupsJob keeps the Copy groups of the torrent list current from the
-// start of qui. It looks at the torrents when a sync changed one of them, and
-// on each tick.
 type copyGroupsJob struct {
-	svc  *Service
-	sync copyGroupsSync
-	key  []byte
-	seed maphash.Seed
-	// interval is copyGroupsTick, except in tests that run on a real clock.
-	interval time.Duration
-	// sliceFrom is copyGroupsSliceFrom, except in tests.
+	svc       *Service
+	sync      copyGroupsSync
+	key       []byte
+	seed      maphash.Seed
+	interval  time.Duration
 	sliceFrom int
 
-	mu sync.Mutex
-	// cancel is nil until StartCopyGroups and after StopCopyGroups.
-	cancel     context.CancelFunc
-	rebuilding bool
-	// wake starts a tick before the ticker does.
-	wake chan struct{}
-	// seen holds each torrent as the last sync of its instance gave it.
-	seen map[int]map[string]copyGroupsPrint
-	// settling: a sync changed a torrent, and the tick for it waits for copyGroupsSettle.
-	settling bool
-	// firstReadEnded: an instance ended its first read after the last rebuild started.
-	firstReadEnded bool
-	// tickSkipped: a tick came while the rebuild ran, so it started no rebuild.
-	tickSkipped bool
-	listing     map[int]bool
-	firstReads  map[int]bool
-	// record holds the instances that ended a first read. No instance leaves it.
-	record map[int]struct{}
-	// fingerprints holds no value for an instance whose last read failed.
+	mu                sync.Mutex
+	cancel            context.CancelFunc
+	rebuilding        bool
+	wake              chan struct{}
+	seen              map[int]map[string]copyGroupsPrint
+	settling          bool
+	firstReadEnded    bool
+	tickSkipped       bool
+	listing           map[int]bool
+	firstReads        map[int]bool
+	record            map[int]struct{}
 	fingerprints      map[int]uint64
 	marks, builtMarks uint64
-	// links holds what the last rebuild found. A rebuild compares only the
-	// torrents that changed since then.
-	links *CopyLinks
-	// allForgotten is the mark of the last change that makes links of no use.
-	allForgotten uint64
-	// forgotten holds the mark of each torrent that qui changed after its links
-	// were found.
-	forgotten map[string]uint64
-	// ids is the last published map. It is nil before the first publish.
-	ids map[int]map[string]uint64
-	// parts holds the last published Shared parts.
-	parts map[int]map[string][]qbittorrent.SharedPart
-	// failed holds the time after which an unreadable torrent is read again.
-	failed map[int]map[string]time.Time
+	links             *CopyLinks
+	allForgotten      uint64
+	forgotten         map[string]uint64
+	ids               map[int]map[string]uint64
+	parts             map[int]map[string][]qbittorrent.SharedPart
+	failed            map[int]map[string]time.Time
 }
 
 func newCopyGroupsJob(svc *Service, sync copyGroupsSync) *copyGroupsJob {
@@ -104,12 +76,8 @@ func newCopyGroupsJob(svc *Service, sync copyGroupsSync) *copyGroupsJob {
 	}
 }
 
-// StartCopyGroups starts the Copy groups job. Its runs use ctx.
 func (s *Service) StartCopyGroups(ctx context.Context) {
 	j := s.copyGroups
-	if j == nil {
-		return
-	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.cancel == nil {
@@ -118,12 +86,8 @@ func (s *Service) StartCopyGroups(ctx context.Context) {
 	}
 }
 
-// StopCopyGroups ends the runs of the Copy groups job. The map stays.
 func (s *Service) StopCopyGroups() {
 	j := s.copyGroups
-	if j == nil {
-		return
-	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.cancel != nil {
@@ -132,15 +96,10 @@ func (s *Service) StopCopyGroups() {
 	j.cancel = nil
 }
 
-// CopyGroupsSyncSink returns the consumer of sync updates that wakes the Copy
-// groups job.
 func (s *Service) CopyGroupsSyncSink() qbittorrent.SyncEventSink {
 	return s.copyGroups
 }
 
-// HandleSyncUpdate wakes the job when a sync added or removed a torrent, or
-// changed what the group search reads of one. The first sync of an instance
-// wakes it at once.
 func (j *copyGroupsJob) HandleSyncUpdate(instanceID int, update qbt.SyncUpdate) {
 	if j == nil {
 		return
@@ -154,11 +113,11 @@ func (j *copyGroupsJob) HandleSyncUpdate(instanceID int, update qbt.SyncUpdate) 
 		j.seen[instanceID] = seen
 	}
 	changed := false
-	for _, hash := range update.Changes.Torrents {
-		torrent, ok := update.Snapshot.Torrent(hash)
-		if !ok {
+	for i, torrent := range qbittorrent.NewHashIndex(update.Snapshot).Torrents(infohash.ParseAll(update.Changes.Torrents)) {
+		if torrent == nil {
 			continue
 		}
+		hash := update.Changes.Torrents[i]
 		if now := newCopyGroupsPrint(torrent); seen[hash] != now {
 			seen[hash] = now
 			changed = true
@@ -184,13 +143,10 @@ func (j *copyGroupsJob) HandleSyncUpdate(instanceID int, update qbt.SyncUpdate) 
 	}
 }
 
-// HandleTrackerHealthUpdated is part of qbittorrent.SyncEventSink.
 func (j *copyGroupsJob) HandleTrackerHealthUpdated(int) {}
 
-// HandleSyncError is part of qbittorrent.SyncEventSink.
 func (j *copyGroupsJob) HandleSyncError(int, error) {}
 
-// forget makes the next tick rebuild the map and read the torrent again.
 func (j *copyGroupsJob) forget(instanceID int, hash string) {
 	if j == nil {
 		return
@@ -198,10 +154,9 @@ func (j *copyGroupsJob) forget(instanceID int, hash string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.marks++
-	j.forgotten[cacheKeyForTorrentFiles(instanceID, hash)] = j.marks
+	j.forgotten[torrentFileKey(instanceID, hash)] = j.marks
 }
 
-// forgetAll makes the next tick rebuild the map and read every torrent again.
 func (j *copyGroupsJob) forgetAll() {
 	if j == nil {
 		return
@@ -212,7 +167,6 @@ func (j *copyGroupsJob) forgetAll() {
 	j.allForgotten = j.marks
 }
 
-// knownLinks returns the links that a run can start from. The caller holds mu.
 func (j *copyGroupsJob) knownLinks() *CopyLinks {
 	if j.builtMarks < j.allForgotten {
 		return nil
@@ -252,16 +206,12 @@ type copyGroupsRun struct {
 	torrents     map[int][]qbittorrent.CrossInstanceTorrentView
 	fingerprints map[int]uint64
 	marks        uint64
-	// links is nil for a run that compares every torrent.
-	links  *CopyLinks
-	failed map[int]map[string]time.Time
-	read   []int
-	prev   map[int]map[string]uint64
-	// offline holds the recorded instances that the run does not read.
-	offline []int
-	// retry: nothing moved, so the run rebuilds only if a due failed torrent
-	// reads or its file batch fails.
-	retry bool
+	links        *CopyLinks
+	failed       map[int]map[string]time.Time
+	read         []int
+	prev         map[int]map[string]uint64
+	offline      []int
+	retry        bool
 }
 
 func (j *copyGroupsJob) tick(ctx context.Context) bool {
@@ -269,16 +219,14 @@ func (j *copyGroupsJob) tick(ctx context.Context) bool {
 		return false
 	}
 
-	instances, err := j.svc.instanceStore.List(ctx)
+	instances, err := j.svc.resolveInstances(ctx, nil)
 	if err != nil {
 		log.Debug().Err(err).Msg("crossseed: Copy groups keep the last map, because the instances could not be listed")
 		return true
 	}
-	var active []int
-	for _, instance := range instances {
-		if instance.IsActive {
-			active = append(active, instance.ID)
-		}
+	active := make([]int, len(instances))
+	for i, instance := range instances {
+		active[i] = instance.ID
 	}
 	j.mu.Lock()
 	maps.DeleteFunc(j.seen, func(id int, _ map[string]copyGroupsPrint) bool { return !slices.Contains(active, id) })
@@ -323,10 +271,9 @@ func (j *copyGroupsJob) tick(ctx context.Context) bool {
 		}
 	}
 	for _, id := range first {
-		go j.firstRead(ctx, id, known, run.links)
+		go j.firstRead(ctx, id, known, run.links, run.marks)
 	}
 	if len(run.torrents) == 0 && j.ids == nil && listFailed && !slices.ContainsFunc(active, func(id int) bool { return synced[id] }) {
-		// No instance can sync, so the list shows flat rows and no hint.
 		j.ids = map[int]map[string]uint64{}
 		j.sync.SetCopyGroups(qbittorrent.NewCopyGroups(j.ids, nil, nil))
 	}
@@ -343,7 +290,6 @@ func (j *copyGroupsJob) tick(ctx context.Context) bool {
 	return true
 }
 
-// readLists leaves out an instance whose read did not return in time.
 func (j *copyGroupsJob) readLists(ctx context.Context, instanceIDs []int) map[int]copyGroupsList {
 	results := make(chan copyGroupsList, len(instanceIDs))
 	waiting := 0
@@ -380,14 +326,10 @@ func (j *copyGroupsJob) readLists(ctx context.Context, instanceIDs []int) map[in
 	return lists
 }
 
-// copyGroupsPrint is what the group search reads of a torrent outside its
-// file list. A torrent with a new print is a changed torrent.
 type copyGroupsPrint struct {
 	hash, name, category, savePath, contentPath string
 	size                                        int64
-	// wanted is the size of the files that qBittorrent downloads. It moves
-	// when the user selects or deselects a file, and the Shared parts read it.
-	wanted int64
+	wanted                                      int64
 }
 
 func newCopyGroupsPrint(t *qbt.Torrent) copyGroupsPrint {
@@ -402,15 +344,8 @@ func (j *copyGroupsJob) fingerprint(torrents []qbittorrent.CrossInstanceTorrentV
 	return sum
 }
 
-// filesContext reads cached file lists at any age until the torrent's maindata
-// entry moves: file sizes never change for a hash, and a change through qui
-// clears the row.
-func filesContext(ctx context.Context) context.Context {
-	ctx = qbittorrent.WithFileFetchLimit(ctx, localReadFetchSlots)
-	return qbittorrent.WithFilesUntilChanged(ctx)
-}
+var copyGroupsFileRead = qbittorrent.FileListRead{Freshness: qbittorrent.FilesUntilChanged(), FetchLimit: localReadFetchSlots}
 
-// readFiles returns the next retry time of each torrent it could not read.
 func (j *copyGroupsJob) readFiles(ctx context.Context, instanceID int, torrents []qbittorrent.CrossInstanceTorrentView) (map[string]qbt.TorrentFiles, map[string]time.Time, error) {
 	failed := map[string]time.Time{}
 	var hashes []string
@@ -418,14 +353,16 @@ func (j *copyGroupsJob) readFiles(ctx context.Context, instanceID int, torrents 
 	now := time.Now()
 	for i := range torrents {
 		t := torrents[i].Torrent
-		hash := normalizeHash(t.Hash)
+		hash := t.Hash
 		if t.ContentPath == "" {
 			continue
 		}
 		hashes = append(hashes, hash)
 		wanted = append(wanted, t)
 	}
-	files, err := j.sync.GetTorrentFilesBatch(filesContext(ctx), instanceID, hashes)
+	read := copyGroupsFileRead
+	read.OnStale = j.forget
+	files, err := j.sync.GetTorrentFilesBatch(ctx, instanceID, hashes, read)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, nil, ctxErr
 	}
@@ -433,7 +370,7 @@ func (j *copyGroupsJob) readFiles(ctx context.Context, instanceID int, torrents 
 		return nil, nil, err
 	}
 	for _, t := range wanted {
-		hash := normalizeHash(t.Hash)
+		hash := t.Hash
 		if len(files[hash]) > 0 {
 			continue
 		}
@@ -446,22 +383,22 @@ func (j *copyGroupsJob) readFiles(ctx context.Context, instanceID int, torrents 
 	return files, failed, nil
 }
 
-// firstRead stores the file lists of one instance that its groups with the
-// torrents of known need, so that a rebuild reads them from the cache.
-func (j *copyGroupsJob) firstRead(ctx context.Context, instanceID int, known map[int][]qbittorrent.CrossInstanceTorrentView, links *CopyLinks) {
+func (j *copyGroupsJob) firstRead(ctx context.Context, instanceID int, known map[int][]qbittorrent.CrossInstanceTorrentView, links *CopyLinks, startMarks uint64) {
 	ctx, cancel := context.WithTimeout(ctx, localReadFillTimeout)
 	defer cancel()
 	failed := map[string]time.Time{}
 	settings, err := j.svc.GetAutomationSettings(ctx)
+	var computed *CopyLinks
 	if err == nil {
-		_, _, err = j.findInSlices(ctx, known, func(ctx context.Context, id int, torrents []qbittorrent.CrossInstanceTorrentView) (map[string]qbt.TorrentFiles, error) {
+		seed := linksForOtherInstances(known, instanceID, links)
+		_, computed, err = j.findInSlices(ctx, known, func(ctx context.Context, id int, torrents []qbittorrent.CrossInstanceTorrentView) (map[string]qbt.TorrentFiles, error) {
 			if id != instanceID {
 				return nil, nil
 			}
 			files, unread, err := j.readFiles(ctx, id, torrents)
 			maps.Copy(failed, unread)
 			return files, err
-		}, links, settings.CategoryMappingRules, func() {})
+		}, seed, settings.CategoryMappingRules, func() {})
 	}
 
 	j.mu.Lock()
@@ -471,6 +408,9 @@ func (j *copyGroupsJob) firstRead(ctx context.Context, instanceID int, known map
 		log.Debug().Err(err).Int("instanceID", instanceID).Msg("crossseed: the first Copy groups read of an instance stopped")
 		return
 	}
+	if j.links == nil && !j.rebuilding && len(j.record) == 0 && startMarks >= j.allForgotten && j.builtMarks >= j.allForgotten && computed != nil {
+		j.links = computed.forInstance(instanceID)
+	}
 	j.failed[instanceID] = failed
 	j.record[instanceID] = struct{}{}
 	j.firstReadEnded = true
@@ -479,23 +419,32 @@ func (j *copyGroupsJob) firstRead(ctx context.Context, instanceID int, known map
 	}
 }
 
-// copyGroupsReader answers FindCopyGroups with the file lists of one run. It
-// reads each torrent one time, also when the run starts FindCopyGroups again.
+func linksForOtherInstances(known map[int][]qbittorrent.CrossInstanceTorrentView, instanceID int, links *CopyLinks) *CopyLinks {
+	prints := map[string]copyGroupsPrint{}
+	for id, list := range known {
+		if id == instanceID {
+			continue
+		}
+		prefix := strconv.Itoa(id) + "|"
+		for i := range list {
+			prints[prefix+list[i].Hash] = newCopyGroupsPrint(list[i].Torrent)
+		}
+	}
+	var reads localReads
+	if links != nil {
+		reads = links.reads
+	}
+	return &CopyLinks{prints: prints, reads: reads}
+}
+
 type copyGroupsReader struct {
-	job   *copyGroupsJob
-	files map[int]map[string]qbt.TorrentFiles
-	// failed holds the next retry time of each torrent that the run does not
-	// read: its last read failed and its retry time is later, or its read
-	// failed in this run.
-	failed map[int]map[string]time.Time
-	// broken is the instance whose file batch failed.
+	job      *copyGroupsJob
+	files    map[int]map[string]qbt.TorrentFiles
+	failed   map[int]map[string]time.Time
 	broken   int
 	isBroken bool
 }
 
-// newCopyGroupsReader starts with the reads of retried, so the run does not
-// fetch those torrents again. A failed torrent that the run does not ask for
-// keeps its retry time.
 func newCopyGroupsReader(j *copyGroupsJob, run copyGroupsRun, retried map[int]copyGroupsRead) *copyGroupsReader {
 	r := &copyGroupsReader{job: j, files: map[int]map[string]qbt.TorrentFiles{}, failed: map[int]map[string]time.Time{}}
 	now := time.Now()
@@ -520,7 +469,7 @@ func newCopyGroupsReader(j *copyGroupsJob, run copyGroupsRun, retried map[int]co
 func (r *copyGroupsReader) read(ctx context.Context, instanceID int, torrents []qbittorrent.CrossInstanceTorrentView) (map[string]qbt.TorrentFiles, error) {
 	files, failed := r.files[instanceID], r.failed[instanceID]
 	torrents = slices.DeleteFunc(slices.Clone(torrents), func(t qbittorrent.CrossInstanceTorrentView) bool {
-		hash := normalizeHash(t.Hash)
+		hash := t.Hash
 		_, unread := failed[hash]
 		return unread || len(files[hash]) > 0
 	})
@@ -537,14 +486,12 @@ func (r *copyGroupsReader) read(ctx context.Context, instanceID int, torrents []
 	return files, nil
 }
 
-// nextSlice forgets the file lists, so that the run holds the lists of one slice.
 func (r *copyGroupsReader) nextSlice() {
 	for _, files := range r.files {
 		clear(files)
 	}
 }
 
-// drop forgets the instance whose file batch failed.
 func (r *copyGroupsReader) drop(instanceID int) {
 	delete(r.files, instanceID)
 	delete(r.failed, instanceID)
@@ -628,9 +575,6 @@ func (j *copyGroupsJob) rebuild(ctx context.Context, run copyGroupsRun) {
 		Dur("elapsed", time.Since(started)).Msg("crossseed: Copy groups rebuilt")
 }
 
-// findInSlices is FindCopyGroups. Above j.sliceFrom changed torrents it
-// compares them in copyGroupsSlices searches, so that a search holds the file
-// lists of one slice. It calls nextSlice between two slices.
 func (j *copyGroupsJob) findInSlices(
 	ctx context.Context,
 	torrents map[int][]qbittorrent.CrossInstanceTorrentView,
@@ -639,126 +583,14 @@ func (j *copyGroupsJob) findInSlices(
 	rules []models.CategoryMappingRule,
 	nextSlice func(),
 ) ([]CopyGroup, *CopyLinks, error) {
-	isChanged := func(t qbittorrent.CrossInstanceTorrentView) bool {
-		return last == nil || last.prints[cacheKeyForTorrentFiles(t.InstanceID, t.Hash)] != newCopyGroupsPrint(t.Torrent)
-	}
-	changed := 0
-	for _, list := range torrents {
-		for i := range list {
-			if isChanged(list[i]) {
-				changed++
-			}
-		}
-	}
-	if changed <= j.sliceFrom {
-		return j.svc.FindCopyGroups(ctx, torrents, read, last, rules, j.key)
-	}
-	size := (changed + copyGroupsSlices - 1) / copyGroupsSlices
-
-	prints := make(map[string]copyGroupsPrint, changed)
-	for _, list := range torrents {
-		for i := range list {
-			prints[cacheKeyForTorrentFiles(list[i].InstanceID, list[i].Hash)] = newCopyGroupsPrint(list[i].Torrent)
-		}
-	}
-	links := last
-	if links == nil {
-		links = &CopyLinks{}
-	}
-	var unread []string
-	var groups []CopyGroup
-	for n, slice := range copyGroupSlices(torrents, isChanged, size) {
-		if n > 0 {
-			nextSlice()
-		}
-		// Each torrent outside the slice counts as not changed in this search.
-		for _, t := range slice {
-			delete(prints, cacheKeyForTorrentFiles(t.InstanceID, t.Hash))
-		}
-		var err error
-		groups, links, err = j.svc.FindCopyGroups(ctx, torrents, read,
-			&CopyLinks{prints: prints, pairs: links.pairs, shared: links.shared, sizes: links.sizes, reads: links.reads}, rules, j.key)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, t := range slice {
-			prints[cacheKeyForTorrentFiles(t.InstanceID, t.Hash)] = newCopyGroupsPrint(t.Torrent)
-		}
-		for key := range prints {
-			if _, ok := links.prints[key]; !ok {
-				unread = append(unread, key)
-			}
-		}
-	}
-	for _, key := range unread {
-		delete(links.prints, key)
-	}
-	return groups, links, nil
+	return j.svc.findCopyGroups(ctx, torrents, read, last, rules, j.key, j.sliceFrom, nextSlice)
 }
 
-// copyGroupSlices splits the changed torrents into slices of about size
-// torrents. A search reads the whole shared-path group of a changed torrent,
-// so the changed torrents of a group stay in one slice. Copies have like
-// names, so the slices follow the names.
-func copyGroupSlices(torrents map[int][]qbittorrent.CrossInstanceTorrentView, isChanged func(qbittorrent.CrossInstanceTorrentView) bool, size int) [][]qbittorrent.CrossInstanceTorrentView {
-	byName := func(a, b qbittorrent.CrossInstanceTorrentView) int {
-		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.InstanceID, b.InstanceID), cmp.Compare(a.Hash, b.Hash))
-	}
-	var sets [][]qbittorrent.CrossInstanceTorrentView
-	for _, list := range torrents {
-		parent := make([]int, len(list))
-		for i := range parent {
-			parent[i] = i
-		}
-		root := func(i int) int {
-			for parent[i] != i {
-				parent[i] = parent[parent[i]]
-				i = parent[i]
-			}
-			return i
-		}
-		for _, group := range sharedPathGroups(list) {
-			group = slices.DeleteFunc(group, func(i int) bool { return !isChanged(list[i]) })
-			for _, i := range group {
-				parent[root(i)] = root(group[0])
-			}
-		}
-		members := map[int][]qbittorrent.CrossInstanceTorrentView{}
-		for i := range list {
-			if isChanged(list[i]) {
-				members[root(i)] = append(members[root(i)], list[i])
-			}
-		}
-		for _, set := range members {
-			slices.SortFunc(set, byName)
-		}
-		sets = slices.AppendSeq(sets, maps.Values(members))
-	}
-	slices.SortFunc(sets, func(a, b []qbittorrent.CrossInstanceTorrentView) int { return byName(a[0], b[0]) })
-
-	var all [][]qbittorrent.CrossInstanceTorrentView
-	var slice []qbittorrent.CrossInstanceTorrentView
-	for _, set := range sets {
-		slice = append(slice, set...)
-		if len(slice) >= size {
-			all, slice = append(all, slice), nil
-		}
-	}
-	if len(slice) > 0 {
-		all = append(all, slice)
-	}
-	return all
-}
-
-// copyGroupsRead holds what a retry read for one instance, so the rebuild of
-// the same run does not fetch those torrents again.
 type copyGroupsRead struct {
 	files  map[string]qbt.TorrentFiles
 	failed map[string]time.Time
 }
 
-// retryReads reports whether the run must rebuild: a due failed torrent read,
-// or a file batch failed. It returns the reads of the instances it finished.
 func (j *copyGroupsJob) retryReads(ctx context.Context, run copyGroupsRun) (map[int]copyGroupsRead, bool) {
 	now := time.Now()
 	read := false
@@ -767,7 +599,7 @@ func (j *copyGroupsJob) retryReads(ctx context.Context, run copyGroupsRun) (map[
 		var due []qbittorrent.CrossInstanceTorrentView
 		hashes := map[string]bool{}
 		for _, t := range run.torrents[id] {
-			hash := normalizeHash(t.Hash)
+			hash := t.Hash
 			if retryAt, ok := run.failed[id][hash]; ok && !now.Before(retryAt) {
 				due = append(due, t)
 				hashes[hash] = true
@@ -782,7 +614,6 @@ func (j *copyGroupsJob) retryReads(ctx context.Context, run copyGroupsRun) (map[
 			return nil, false
 		}
 		if err != nil {
-			// The rebuild reads the batch of this instance again and keeps its entries.
 			return retried, true
 		}
 		for hash := range hashes {
@@ -801,8 +632,6 @@ func (j *copyGroupsJob) retryReads(ctx context.Context, run copyGroupsRun) (map[
 	return nil, false
 }
 
-// oldGroupIDs links the torrents that shared an old group with an offline
-// instance. Two such ids that join keep the lower one.
 type oldGroupIDs struct {
 	prev   map[int]map[string]uint64
 	parent map[uint64]uint64
@@ -845,9 +674,6 @@ func (o *oldGroupIDs) join(group CopyGroup) {
 	}
 }
 
-// keepOfflineGroups builds the map from the groups of the instances that the
-// run read. An offline instance keeps its entries, and the torrents that shared
-// an old group with it stay linked under that id, also on the offline instance.
 func keepOfflineGroups(groups []CopyGroup, torrents map[int][]qbittorrent.CrossInstanceTorrentView, prev map[int]map[string]uint64, offline []int) map[int]map[string]uint64 {
 	old := newOldGroupIDs(prev, offline)
 	for _, group := range groups {
@@ -863,7 +689,7 @@ func keepOfflineGroups(groups []CopyGroup, torrents map[int][]qbittorrent.CrossI
 	}
 	for instanceID, list := range torrents {
 		for i := range list {
-			hash := normalizeHash(list[i].Hash)
+			hash := list[i].Hash
 			if id, ok := old.id(instanceID, hash); ok {
 				set(instanceID, hash, id)
 			}

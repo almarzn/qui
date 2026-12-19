@@ -15,22 +15,22 @@ import { useDateTimeFormatters } from "@/hooks/useDateTimeFormatters"
 import {
   useActivateLicense,
   useDeleteLicense,
-  useHasPremiumAccess,
-  useLicenseDetails
+  useLicenseDetails,
+  usePremiumAccess
 } from "@/hooks/useLicense"
 import { themeLicenseCheckoutUrl } from "@/lib/license-checkout"
 import { getLicenseErrorKey } from "@/lib/license-errors"
 import { QUI_DISCORD_URL, SUPPORT_CRYPTOCURRENCY_URL } from "@/lib/support-constants"
 import { copyTextToClipboard } from "@/lib/utils"
 import { useForm } from "@tanstack/react-form"
-import { AlertTriangle, Bitcoin, Copy, ExternalLink, Heart, Key, RefreshCw, Sparkles, Trash2 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { AlertTriangle, Bitcoin, ChevronRight, Copy, ExternalLink, Heart, Key, RefreshCw, Sparkles, Trash2 } from "lucide-react"
+import { useCallback, useMemo, useState } from "react"
 import { Trans, useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { LICENSE_PORTAL_URL, SUPPORTER_PRODUCT_NAME } from "@/lib/dodo-constants"
 import { LicenseError, LicensePortalLink } from "./LicenseError"
+import { useCheckoutReturn } from "./useCheckoutReturn"
 
-// Helper function to mask license keys for display
 function maskLicenseKey(key: string): string {
   if (key.length <= 8) {
     return "***"
@@ -52,32 +52,30 @@ export function LicenseManager({
   const { formatDate } = useDateTimeFormatters()
   const [selectedLicenseKey, setSelectedLicenseKey] = useState<string | null>(null)
 
-  const { hasPremiumAccess, isSupporter, isLoading } = useHasPremiumAccess()
-  const { data: licenses } = useLicenseDetails()
+  const premiumQuery = usePremiumAccess()
+  const hasPremiumAccess = premiumQuery.data?.hasPremiumAccess ?? false
+  const isSupporter = premiumQuery.data?.isSupporter ?? false
+  const licenseDetailsQuery = useLicenseDetails()
+  const licenses = licenseDetailsQuery.data
   const activateLicense = useActivateLicense()
   const deleteLicense = useDeleteLicense()
   const { reset: resetActivation, isError: activationFailed } = activateLicense
-  // The card and the dialog share one activate mutation. Clear a failed activation when the dialog opens or closes.
-  // Never reset a pending one: that enables the activate buttons again, and a second click sends a second activation.
   const setAddLicenseOpen = useCallback((open: boolean) => {
     if (activationFailed) {
       resetActivation()
     }
     setShowAddLicense(open)
   }, [activationFailed, resetActivation])
-  // The support dialog shows the supporter key. This card shows the theme license.
   const primaryLicense = licenses?.find((license) => license.productName !== SUPPORTER_PRODUCT_NAME)
   const supporterKey = licenses?.find((license) => license.productName === SUPPORTER_PRODUCT_NAME)
   const hasStoredLicense = Boolean(primaryLicense)
 
-  // An offline license comes back without user action when the license server answers, so it needs no re-activation.
   const isOfflineLicense = (primaryLicense ?? supporterKey)?.status === "offline"
   const hasInvalidLicense = primaryLicense ? primaryLicense.status !== "active" && !isOfflineLicense : false
   const showPurchase = !hasPremiumAccess && !hasInvalidLicense && !isOfflineLicense
   let accessTitle = t("themes.license.status.unlockTitle")
   let accessDescription = t("themes.license.status.unlockDescription")
   if (isSupporter && primaryLicense?.status !== "active") {
-    // With no active theme license, the access comes from the supporter key.
     accessTitle = t("themes.license.status.supporterTitle")
     accessDescription = t("themes.license.status.supporterDescription")
   } else if (hasPremiumAccess) {
@@ -103,24 +101,12 @@ export function LicenseManager({
     setAddLicenseOpen(true)
   }, [setAddLicenseOpen])
 
-  useEffect(() => {
-    if (checkoutStatus !== "success") {
-      return
-    }
-
-    const normalizedPaymentStatus = checkoutPaymentStatus?.toLowerCase()
-
-    if (normalizedPaymentStatus === "succeeded" || normalizedPaymentStatus === "success") {
-      openAddLicenseDialog()
-      toast.success(t("themes.license.toasts.paymentCompleted"))
-    } else if (normalizedPaymentStatus) {
-      toast.error(t("themes.license.toasts.paymentNotCompleted"))
-    } else {
-      toast.success(t("themes.license.toasts.returnedFromCheckout"))
-    }
-
-    onCheckoutConsumed?.()
-  }, [checkoutPaymentStatus, checkoutStatus, onCheckoutConsumed, openAddLicenseDialog, t])
+  useCheckoutReturn({
+    checkoutStatus,
+    paymentStatus: checkoutPaymentStatus,
+    onPaid: openAddLicenseDialog,
+    onConsumed: onCheckoutConsumed,
+  })
 
   const form = useForm({
     defaultValues: {
@@ -135,23 +121,13 @@ export function LicenseManager({
 
   const activationErrorKey = getLicenseErrorKey(activateLicense.error)
 
-  if (isLoading) {
-    return (
-      // Not a Section query: Section would show a failed license check as a load error, and this tab shows the license then.
-      <Section title={t("themes.license.loadingTitle")} description={t("themes.license.loadingDescription")}>
-        <div className="animate-pulse space-y-2">
-          <div className="h-4 bg-muted rounded w-3/4"></div>
-          <div className="h-4 bg-muted rounded w-1/2"></div>
-        </div>
-      </Section>
-    )
-  }
-
   return (
     <>
       <Section
         title={t("themes.license.managementTitle")}
         description={t("themes.license.managementDescription")}
+        queries={[premiumQuery, licenseDetailsQuery]}
+        loadingShape="facts"
         actions={canAddLicense ? (
           <Button size="sm" onClick={() => setAddLicenseOpen(true)}>
             <Key className="sm:mr-2" />
@@ -159,9 +135,7 @@ export function LicenseManager({
           </Button>
         ) : undefined}
       >
-        {/* Premium License Status */}
         <div className="rounded-lg bg-muted/30 p-3">
-          {/* Status header */}
           <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
             <div className="flex items-start gap-3">
               <Sparkles className={hasPremiumAccess ? "h-5 w-5 text-primary flex-shrink-0 mt-0.5" : "h-5 w-5 text-muted-foreground flex-shrink-0 mt-0.5"} />
@@ -206,7 +180,6 @@ export function LicenseManager({
             </div>
           </div>
 
-          {/* Discord perk */}
           {hasPremiumAccess && (
             <div className="mt-3 border-t border-border/50 pt-3 animate-in fade-in duration-300 motion-reduce:animate-none">
               <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-muted-foreground">
@@ -249,7 +222,6 @@ export function LicenseManager({
             </div>
           )}
 
-          {/* License key details */}
           {primaryLicense && (
             <div className="mt-3 border-t border-border/50 pt-3 space-y-2">
               <div className="font-mono text-xs break-all text-muted-foreground">
@@ -270,7 +242,7 @@ export function LicenseManager({
                   {activateLicense.isError ? (
                     <LicenseError error={activateLicense.error} className="text-xs mt-2" />
                   ) : (
-                    <div className="text-xs text-amber-600 dark:text-amber-500 mt-2 flex items-start gap-1">
+                    <div className="text-xs text-warning mt-2 flex items-start gap-1">
                       <AlertTriangle className="h-3 w-3 flex-shrink-0 mt-0.5" />
                       <span>
                         <Trans ns="settings" i18nKey="themes.license.invalid.dodo" components={{ portal: <LicensePortalLink /> }} />
@@ -298,13 +270,12 @@ export function LicenseManager({
         </div>
       </Section>
 
-      {/* Delete License Confirmation Dialog */}
       <ConfirmDialog
         open={selectedLicenseKey !== null}
         onOpenChange={(open) => !open && setSelectedLicenseKey(null)}
         title={t("themes.license.deleteDialog.title")}
         description={t("themes.license.deleteDialog.description")}
-        confirmLabel={t("themes.license.actions.remove")}
+        confirmLabel={t("themes.license.deleteDialog.confirm")}
         onConfirm={() => {
           if (selectedLicenseKey) return deleteLicense.mutateAsync(selectedLicenseKey)
         }}
@@ -407,7 +378,6 @@ export function LicenseManager({
         description={t("themes.license.paymentDialog.description")}
       >
         <div className="space-y-4">
-          {/* Step 1: Checkout */}
           <div className="rounded-lg border bg-background p-4 space-y-3">
             <div className="flex items-center gap-2">
               <div className="flex items-center justify-center h-6 w-6 rounded-full bg-primary text-primary-foreground text-xs font-medium">1</div>
@@ -429,57 +399,59 @@ export function LicenseManager({
                 </Button>
               </li>
 
-              <li className="space-y-2">
-                <p className="inline-flex items-center gap-1 text-sm font-medium">
-                  {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoTitle")}
-                  <Bitcoin className="h-4 w-4 text-orange-500" />
-                </p>
-                <p className="text-xs font-medium text-muted-foreground">
-                  {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoDescription")}
-                </p>
-                <ol className="space-y-1 text-xs text-muted-foreground list-decimal pl-5">
-                  <li>
-                    {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.readmePrefix")}{" "}
-                    <a
-                      href={SUPPORT_CRYPTOCURRENCY_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 underline underline-offset-4 hover:text-foreground"
-                    >
-                      README
-                      <ExternalLink className="h-3 w-3" />
+              <li>
+                <details className="group space-y-2">
+                  <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-sm font-medium [&::-webkit-details-marker]:hidden">
+                    <ChevronRight className="h-4 w-4 transition-transform group-open:rotate-90" aria-hidden />
+                    {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoTitle")}
+                    <Bitcoin className="h-4 w-4 text-orange-500" />
+                  </summary>
+                  <p className="text-xs font-medium text-muted-foreground">
+                    {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoDescription")}
+                  </p>
+                  <ol className="space-y-1 text-xs text-muted-foreground list-decimal pl-5">
+                    <li>
+                      {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.readmePrefix")}{" "}
+                      <a
+                        href={SUPPORT_CRYPTOCURRENCY_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 underline underline-offset-4 hover:text-foreground"
+                      >
+                        README
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                      {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.readmeSuffix")}
+                    </li>
+                    <li>
+                      {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.verifyPrefix")}{" "}
+                      <a
+                        href="https://crypto.getqui.com"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 underline underline-offset-4 hover:text-foreground"
+                      >
+                        crypto.getqui.com
+                        <ExternalLink className="h-3 w-3" />
+                      </a>{" "}{t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.verifySuffix")}
+                    </li>
+                    <li>{t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.applyCode")}</li>
+                    <li>{t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.completeCheckout")}</li>
+                  </ol>
+                  <Button size="sm" variant="outline" asChild>
+                    <a href={checkoutUrl}>
+                      <ExternalLink className="h-4 w-4 mr-2" />
+                      {t("themes.license.actions.openDodoCheckout")}
                     </a>
-                    {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.readmeSuffix")}
-                  </li>
-                  <li>
-                    {t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.verifyPrefix")}{" "}
-                    <a
-                      href="https://crypto.getqui.com"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 underline underline-offset-4 hover:text-foreground"
-                    >
-                      crypto.getqui.com
-                      <ExternalLink className="h-3 w-3" />
-                    </a>{" "}{t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.verifySuffix")}
-                  </li>
-                  <li>{t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.applyCode")}</li>
-                  <li>{t("themes.license.paymentDialog.steps.choosePaymentMethod.cryptoSteps.completeCheckout")}</li>
-                </ol>
-                <Button size="sm" variant="outline" asChild>
-                  <a href={checkoutUrl}>
-                    <ExternalLink className="h-4 w-4 mr-2" />
-                    {t("themes.license.actions.openDodoCheckout")}
-                  </a>
-                </Button>
-                <p className="text-xs text-muted-foreground">
-                  {t("themes.license.paymentDialog.steps.choosePaymentMethod.xmrHelp")}
-                </p>
+                  </Button>
+                  <p className="text-xs text-muted-foreground">
+                    {t("themes.license.paymentDialog.steps.choosePaymentMethod.xmrHelp")}
+                  </p>
+                </details>
               </li>
             </ul>
           </div>
 
-          {/* Step 2: Find license key */}
           <div className="rounded-lg border bg-background p-4 space-y-3">
             <div className="flex items-center gap-2">
               <div className="flex items-center justify-center h-6 w-6 rounded-full bg-primary text-primary-foreground text-xs font-medium">2</div>
@@ -498,7 +470,6 @@ export function LicenseManager({
             </div>
           </div>
 
-          {/* Step 3: Enter License */}
           <div className="rounded-lg border bg-background p-4">
             <div className="flex items-center gap-2">
               <div className="flex items-center justify-center h-6 w-6 rounded-full bg-primary text-primary-foreground text-xs font-medium">3</div>

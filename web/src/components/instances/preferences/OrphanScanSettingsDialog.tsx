@@ -3,15 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { Button } from "@/components/ui/button"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
+import { DialogActions } from "@/components/kit/DialogActions"
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
 import { useTranslation } from "react-i18next"
 import { OrphanScanSettingsForm } from "./OrphanScanSettingsForm"
 
@@ -36,30 +29,31 @@ export function OrphanScanSettingsDialog({
 }: OrphanScanSettingsDialogProps) {
   const { t } = useTranslation("instances")
 
+  if (!open) return null
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl max-h-[90dvh] flex flex-col">
-        <DialogHeader>
-          <DialogTitle>{t("preferences.orphanScan.configureTitle")}</DialogTitle>
-          <DialogDescription>{instanceName ?? "Instance"}</DialogDescription>
-        </DialogHeader>
-
-        <div className="flex-1 overflow-y-auto pr-1">
-          <OrphanScanSettingsForm
-            instanceId={instanceId}
-            isRemote={isRemote}
-            hasIdentity={hasIdentity}
-            formId={FORM_ID}
-            onSuccess={() => onOpenChange(false)}
-          />
-        </div>
-
-        <DialogFooter className="border-t pt-4">
-          <Button type="submit" form={FORM_ID}>
-            {t("preferences.orphanScan.saveChanges")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <OrphanScanSettingsForm
+      key={instanceId}
+      instanceId={instanceId}
+      isRemote={isRemote}
+      hasIdentity={hasIdentity}
+      formId={FORM_ID}
+      onSuccess={() => onOpenChange(false)}
+    >
+      {({ body, footer, pending }) => (
+        <ResponsiveDialog
+          kind="form"
+          size="wide"
+          open={open}
+          onOpenChange={onOpenChange}
+          dismissible={!pending}
+          title={t("preferences.orphanScan.configureTitle")}
+          description={instanceName ?? t("preferences.dialog.tabs.instance")}
+          footer={footer && <DialogActions>{footer}</DialogActions>}
+        >
+          {body}
+        </ResponsiveDialog>
+      )}
+    </OrphanScanSettingsForm>
   )
 }

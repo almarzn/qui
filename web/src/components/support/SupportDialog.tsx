@@ -3,95 +3,230 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
+import { useHandoff } from "@/components/kit/use-handoff"
+import { useReturnFocus } from "@/components/kit/use-return-focus"
 import { LicenseError, LicensePortalLink } from "@/components/themes/LicenseError"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
-import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@/components/ui/drawer"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { useActivateLicense, useDeleteLicense, useHasPremiumAccess, useLicenseDetails } from "@/hooks/useLicense"
 import { useIsPhone } from "@/hooks/useMediaQuery"
 import { isDemo } from "@/lib/demo"
-import { DODO_CUSTOMER_PORTAL_URL, DODO_SUPPORTER_PLANS, SUPPORTER_PRODUCT_NAME, THEME_LICENSE_MIN_PRICE } from "@/lib/dodo-constants"
+import {
+  DODO_CUSTOMER_PORTAL_URL,
+  DODO_LIFETIME_CHECKOUT_URL,
+  DODO_LIFETIME_PLANS,
+  DODO_SUPPORTER_PLANS,
+  SUPPORTER_PRODUCT_NAME,
+  THEME_LICENSE_MIN_PRICE
+} from "@/lib/dodo-constants"
 import { themeLicenseCheckoutUrl } from "@/lib/license-checkout"
 import { RELEASE_MAP_DAYS } from "@/lib/release-days"
 import { cn } from "@/lib/utils"
-import { ArrowUpRight, Check, Heart, X } from "lucide-react"
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
+import { ArrowUpRight, Check, Heart } from "lucide-react"
+import { useId, useRef, useState, type FormEvent, type RefObject } from "react"
 import { Trans, useTranslation } from "react-i18next"
-import { setSupportOpen, useSupportOpen } from "./open"
-import { answerReminder, hideShortcut, turnOffReminder, useSupportReminder } from "./reminder"
+import { useSupportReminderDays } from "./open"
+import { hideShortcut, turnOffReminder, useSupportReminder } from "./reminder"
 
 type SupportDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
 }
 
+type ConfirmPhase =
+  | { step: "idle" }
+  | { step: "closingMain" }
+  | { step: "open"; key: string }
+  | { step: "closingConfirm" }
+
 const LICENSE_PLAN = "license"
 const LINK = "-my-2 py-2 underline underline-offset-4 hover:text-foreground"
-const PHONE_BOTTOM = "pb-[calc(1.25rem+env(safe-area-inset-bottom))]"
 
-// Focus goes to the dialog itself, not to its first control: a screen reader starts at
-// the title, and no control shows a focus ring that the user did not ask for.
 function focusContent(event: Event) {
   event.preventDefault()
-  if (event.target instanceof HTMLElement) event.target.focus()
+  if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus()
 }
 
-/** The one support dialog of the app. openSupport opens it from any place. */
-export function SupportDialogRoot() {
-  return <SupportDialog open={useSupportOpen()} onOpenChange={setSupportOpen} />
-}
-
-/** A dialog on a wide screen, and a bottom sheet on a phone. */
 export function SupportDialog({ open, onOpenChange }: SupportDialogProps) {
   const { t } = useTranslation("common")
-  const isPhone = useIsPhone()
-
-  if (isPhone) {
-    return (
-      <Drawer open={open} onOpenChange={onOpenChange}>
-        <DrawerContent className="max-h-[94dvh] outline-none" onOpenAutoFocus={focusContent}>
-          <DrawerTitle className="sr-only">{t("support.title")}</DrawerTitle>
-          <DrawerDescription className="sr-only">{t("support.description")}</DrawerDescription>
-          <DrawerClose asChild>
-            <button
-              type="button"
-              aria-label={t("actions.close")}
-              className="absolute top-0 right-1 flex h-11 w-11 items-center justify-center rounded-full text-muted-foreground hover:text-foreground"
-            >
-              <X className="h-5 w-5" />
-            </button>
-          </DrawerClose>
-          <div className="mt-5 min-h-0 flex-1 overflow-y-auto px-5">
-            <SupportBody onClose={() => onOpenChange(false)} />
-          </div>
-        </DrawerContent>
-      </Drawer>
-    )
+  const phone = useIsPhone()
+  const { isSupporter } = useHasPremiumAccess()
+  const deleteLicense = useDeleteLicense()
+  const state = useSupportState(open)
+  const [confirmPhase, setConfirmPhase] = useState<ConfirmPhase>({ step: "idle" })
+  const [wasOpen, setWasOpen] = useState(open)
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (confirmPhase.step !== "idle") setConfirmPhase({ step: "idle" })
   }
 
+  const returnFocus = useReturnFocus()
+  const removeKeyRef = useRef<HTMLButtonElement>(null)
+  const returningFromConfirm = useRef(false)
+
+  const mainHandoff = useHandoff((next) => {
+    if (!next) setConfirmPhase({ step: "closingMain" })
+  })
+  const confirmHandoff = useHandoff((next) => {
+    if (!next) setConfirmPhase({ step: "closingConfirm" })
+  })
+
+  const close = () => onOpenChange(false)
+  const requestRemoveKey = (licenseKey: string) => {
+    mainHandoff.handOff(() => setConfirmPhase({ step: "open", key: licenseKey }))
+  }
+  const handleConfirmOpenChange = (next: boolean) => {
+    if (next) return
+    confirmHandoff.handOff(() => {
+      returningFromConfirm.current = true
+      setConfirmPhase({ step: "idle" })
+    })
+  }
+
+  const mainOpen = open && confirmPhase.step === "idle"
+  const confirmOpen = open && confirmPhase.step === "open"
+  const confirmingKey = confirmPhase.step === "open" ? confirmPhase.key : null
+  const title = isSupporter ? t("support.supporter.title") : state.addingKey ? t("support.addKey") : t("support.heading")
+  const description = isSupporter ? t("support.supporter.thanks") : state.addingKey ? t("support.key.help") : t("support.intro")
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="max-h-[calc(100dvh-2rem)] overflow-y-auto outline-none sm:max-w-lg"
-        overlayClassName="backdrop-blur-sm"
-        onOpenAutoFocus={focusContent}
+    <>
+      <ResponsiveDialog
+        kind="quick"
+        size="default"
+        closeButton
+        open={mainOpen}
+        onOpenChange={(next) => {
+          if (!next) {
+            mainHandoff.cancel()
+            onOpenChange(false)
+          }
+        }}
+        headerStart={isSupporter ? <Heart className="size-4 shrink-0 fill-current text-red-500" /> : undefined}
+        title={title}
+        description={description}
+        onOpenAutoFocus={(event) => {
+          if (returningFromConfirm.current) {
+            returningFromConfirm.current = false
+            event.preventDefault()
+            if (removeKeyRef.current?.isConnected) removeKeyRef.current.focus()
+            else if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus()
+            return
+          }
+          returnFocus.remember()
+          focusContent(event)
+        }}
+        onCloseAutoFocus={(event) => {
+          if (open) mainHandoff.onCloseAutoFocus(event)
+          else mainHandoff.cancel()
+          if (!event.defaultPrevented) returnFocus.restore(event)
+        }}
+        footer={phone && !isSupporter && !state.addingKey ? <Checkout planId={state.planId} onAddKey={() => state.setAddingKey(true)} /> : undefined}
       >
-        <DialogTitle className="sr-only">{t("support.title")}</DialogTitle>
-        <DialogDescription className="sr-only">{t("support.description")}</DialogDescription>
-        <SupportBody onClose={() => onOpenChange(false)} />
-      </DialogContent>
-    </Dialog>
+        <SupportBody
+          state={state}
+          inlineCheckout={!phone}
+          onClose={close}
+          removeKeyRef={removeKeyRef}
+          removePending={deleteLicense.isPending}
+          onRequestRemoveKey={requestRemoveKey}
+        />
+      </ResponsiveDialog>
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={handleConfirmOpenChange}
+        onCloseAutoFocus={(event) => {
+          if (open) confirmHandoff.onCloseAutoFocus(event)
+          else confirmHandoff.cancel()
+        }}
+        title={t("support.removeKeyConfirm.title")}
+        description={t("support.removeKeyConfirm.description")}
+        confirmLabel={t("support.removeKeyConfirm.confirm")}
+        onConfirm={() => (confirmingKey ? deleteLicense.mutateAsync(confirmingKey) : undefined)}
+      />
+    </>
   )
 }
 
-function Heading({ children }: { children: ReactNode }) {
-  return <h2 className="flex items-center gap-2 pr-8 pb-2 text-lg leading-7 font-semibold tracking-tight sm:text-xl">{children}</h2>
+type SupportState = {
+  planId: string
+  setPlanId: (planId: string) => void
+  addingKey: boolean
+  setAddingKey: (addingKey: boolean) => void
+  reminderDays: number | null
 }
 
-// One square is one day, and one column is one week. The newest week is at the right.
+function useSupportState(open: boolean): SupportState {
+  const reminderDays = useSupportReminderDays()
+  const [planId, setPlanId] = useState<string>(DODO_SUPPORTER_PLANS[0].id)
+  const [addingKey, setAddingKey] = useState(false)
+  const [wasOpen, setWasOpen] = useState(open)
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (open) {
+      setPlanId(DODO_SUPPORTER_PLANS[0].id)
+      setAddingKey(false)
+    }
+  }
+  return { planId, setPlanId, addingKey, setAddingKey, reminderDays }
+}
+
+function useSupporterPlan(planId: string) {
+  const { hasPremiumAccess } = useHasPremiumAccess()
+  const { data: licenses } = useLicenseDetails()
+  const themeLicense = licenses?.find((license) => license.productName !== SUPPORTER_PRODUCT_NAME)
+  const licensed = hasPremiumAccess || Boolean(themeLicense)
+  const selectedId = licensed && planId === LICENSE_PLAN ? DODO_SUPPORTER_PLANS[0].id : planId
+  const yearlyPlan = DODO_SUPPORTER_PLANS.find((plan) => plan.id === selectedId)
+  const lifetimePlan = DODO_LIFETIME_PLANS.find((plan) => plan.id === selectedId)
+  return { licenses, licensed, selectedId, yearlyPlan, lifetimePlan }
+}
+
+function Checkout({ planId, onAddKey }: { planId: string; onAddKey: () => void }) {
+  const { t } = useTranslation("common")
+  const { licenses, yearlyPlan, lifetimePlan } = useSupporterPlan(planId)
+  const supporterPlan = yearlyPlan ?? lifetimePlan
+  const openKeyForm = isDemo ? undefined : onAddKey
+
+  return (
+    <div className="space-y-2">
+      <Button className="h-12 w-full justify-between px-4 aria-disabled:pointer-events-none aria-disabled:opacity-50 sm:h-11" asChild>
+        {supporterPlan ? (
+          <a href={supporterPlan.url} target="_blank" rel="noopener noreferrer" onClick={openKeyForm}>
+            <span className="font-medium">{t("support.checkout")}</span>
+            <span className="tabular-nums opacity-90">
+              {t(yearlyPlan ? "support.plans.yearly" : "support.plans.once", { price: supporterPlan.price })}
+            </span>
+          </a>
+        ) : (
+          <a href={licenses ? themeLicenseCheckoutUrl() : undefined} aria-disabled={!licenses || undefined}>
+            <span className="font-medium">{t("support.checkout")}</span>
+            <span className="tabular-nums opacity-90">{t("support.fromPrice", { price: THEME_LICENSE_MIN_PRICE })}</span>
+          </a>
+        )}
+      </Button>
+      <p className="text-xs leading-5 text-muted-foreground">
+        {yearlyPlan && t("support.terms.yearly", { price: yearlyPlan.price })}
+        {lifetimePlan && (
+          <Trans
+            ns="common"
+            i18nKey="support.terms.once"
+            values={{ price: lifetimePlan.price }}
+            components={{
+              amount: <a href={DODO_LIFETIME_CHECKOUT_URL} target="_blank" rel="noopener noreferrer" className={LINK} onClick={openKeyForm} />,
+            }}
+          />
+        )}
+        {!supporterPlan && t("support.terms.license", { price: THEME_LICENSE_MIN_PRICE })}
+      </p>
+    </div>
+  )
+}
+
 function ReleaseMap({ days }: { days: number[] }) {
   const { t } = useTranslation("common")
   const releaseDays = new Set(days)
@@ -116,31 +251,35 @@ function ReleaseMap({ days }: { days: number[] }) {
   )
 }
 
-function SupportBody({ onClose }: { onClose: () => void }) {
+function SupportBody({
+  state,
+  inlineCheckout,
+  onClose,
+  removeKeyRef,
+  removePending,
+  onRequestRemoveKey,
+}: {
+  state: SupportState
+  inlineCheckout: boolean
+  onClose: () => void
+  removeKeyRef: RefObject<HTMLButtonElement | null>
+  removePending: boolean
+  onRequestRemoveKey: (licenseKey: string) => void
+}) {
   const { t } = useTranslation("common")
-  const isPhone = useIsPhone()
-  const { hasPremiumAccess, isSupporter } = useHasPremiumAccess()
+  const { isSupporter } = useHasPremiumAccess()
   const reminder = useSupportReminder()
-  // The body mounts on each open. The count stays for this open, also after the answer below ends the reminder.
-  const [reminderDays] = useState(reminder.due ? reminder.days : null)
-  const { data: licenses } = useLicenseDetails()
-  const deleteLicense = useDeleteLicense()
-  const [addingKey, setAddingKey] = useState(false)
-  const [planId, setPlanId] = useState<string>(DODO_SUPPORTER_PLANS[0].id)
-
-  // An open of the dialog while the reminder is due answers the reminder for a year.
-  useEffect(() => {
-    if (reminder.due) answerReminder()
-  }, [reminder.due])
+  const { planId, setPlanId, addingKey, setAddingKey, reminderDays } = state
+  const { licenses, licensed, selectedId, yearlyPlan, lifetimePlan } = useSupporterPlan(planId)
 
   const supporterKey = licenses?.find((license) => license.productName === SUPPORTER_PRODUCT_NAME)
-  const themeLicense = licenses?.find((license) => license.productName !== SUPPORTER_PRODUCT_NAME)
   const removeKey = supporterKey && (
     <button
+      ref={removeKeyRef}
       type="button"
       className={LINK}
-      disabled={deleteLicense.isPending}
-      onClick={() => deleteLicense.mutate(supporterKey.licenseKey)}
+      disabled={removePending}
+      onClick={() => onRequestRemoveKey(supporterKey.licenseKey)}
     >
       {t("support.removeKey")}
     </button>
@@ -148,13 +287,8 @@ function SupportBody({ onClose }: { onClose: () => void }) {
 
   if (isSupporter) {
     return (
-      <div className={cn("space-y-4", isPhone && PHONE_BOTTOM)}>
-        <Heading>
-          <Heart className="h-4 w-4 fill-current text-red-500" />
-          {t("support.supporter.title")}
-        </Heading>
-        <p className="text-sm leading-6 text-muted-foreground">{t("support.supporter.thanks")}</p>
-        <p className="text-xs leading-5 text-muted-foreground max-sm:text-[13px]">
+      <div className="space-y-4">
+        <p className="text-xs leading-5 text-muted-foreground max-sm:text-13">
           <Trans ns="common" i18nKey="support.supporter.detail" components={{ portal: <LicensePortalLink /> }} />
         </p>
         <Button variant="outline" className="h-11 w-full justify-between px-4 sm:h-10" asChild>
@@ -163,28 +297,18 @@ function SupportBody({ onClose }: { onClose: () => void }) {
             <ArrowUpRight className="h-3.5 w-3.5" />
           </a>
         </Button>
-        <p className="text-xs leading-5 text-muted-foreground max-sm:text-[13px]">{removeKey}</p>
+        {removeKey && <p className="text-xs leading-5 text-muted-foreground max-sm:text-13">{removeKey}</p>}
       </div>
     )
   }
 
   if (addingKey) {
-    return (
-      <div className={cn("space-y-4", isPhone && PHONE_BOTTOM)}>
-        <Heading>{t("support.addKey")}</Heading>
-        <SupporterKeyForm onDone={() => setAddingKey(false)} />
-      </div>
-    )
+    return <SupporterKeyForm onDone={() => setAddingKey(false)} />
   }
 
-  // As in Settings, a server with a stored theme license gets no offer to buy the license again, also when the license is not valid.
-  const licensed = hasPremiumAccess || Boolean(themeLicense)
-  // The license plan can go away after the user picks it, when the license list loads. The first yearly plan then takes its place.
-  const selectedId = licensed && planId === LICENSE_PLAN ? DODO_SUPPORTER_PLANS[0].id : planId
-  const supporterPlan = DODO_SUPPORTER_PLANS.find((plan) => plan.id === selectedId)
   const releaseDays = import.meta.env.VITE_RELEASE_DAYS ?? []
 
-  const row = (id: string, title: string, note: string, tag?: string) => (
+  const row = (id: string, title: string, note: string) => (
     <label
       key={id}
       className={cn(
@@ -197,39 +321,37 @@ function SupportBody({ onClose }: { onClose: () => void }) {
         <span className="block text-sm font-medium tabular-nums">{title}</span>
         <span className="block text-xs leading-5 text-muted-foreground">{note}</span>
       </span>
-      {tag && <span className="shrink-0 rounded-full border border-foreground/20 px-2 py-0.5 text-[11px] text-muted-foreground">{tag}</span>}
     </label>
   )
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="space-y-2">
-        <Heading>{t("support.heading")}</Heading>
-        {reminderDays !== null && (
-          <p className="text-xs leading-5 text-muted-foreground">{t("support.reminder.serverDays", { count: reminderDays })}</p>
-        )}
-        <p className="text-sm leading-5 text-muted-foreground sm:leading-6">{t("support.intro")}</p>
-        {licensed && (
-          <p className="flex items-start gap-2 text-sm leading-5 sm:leading-6">
-            <Check className="mt-0.5 h-4 w-4 shrink-0 text-green-500 sm:mt-1" />
-            {t("support.licensed")}
-          </p>
-        )}
-        {supporterKey?.status === "invalid" && (
-          <div className="space-y-1.5 rounded-md border px-3 py-2 text-xs leading-5 text-muted-foreground max-sm:text-[13px]">
-            <p>
-              <Trans ns="common" i18nKey="support.ended" components={{ portal: <LicensePortalLink /> }} />
+      {(reminderDays !== null || licensed || supporterKey?.status === "invalid") && (
+        <div className="space-y-2">
+          {reminderDays !== null && (
+            <p className="text-xs leading-5 text-muted-foreground">{t("support.reminder.serverDays", { count: reminderDays })}</p>
+          )}
+          {licensed && (
+            <p className="flex items-start gap-2 text-sm leading-5 sm:leading-6">
+              <Check className="mt-0.5 h-4 w-4 shrink-0 text-success sm:mt-1" />
+              {t("support.licensed")}
             </p>
-            {/* A payment that failed makes the key invalid too, and the customer portal is where the user fixes it. */}
-            <p className="flex flex-wrap gap-x-4">
-              <a href={DODO_CUSTOMER_PORTAL_URL} target="_blank" rel="noopener noreferrer" className={LINK}>
-                {t("support.supporter.manage")}
-              </a>
-              {removeKey}
-            </p>
-          </div>
-        )}
-      </div>
+          )}
+          {supporterKey?.status === "invalid" && (
+            <div className="space-y-1.5 rounded-md border px-3 py-2 text-xs leading-5 text-muted-foreground max-sm:text-13">
+              <p>
+                <Trans ns="common" i18nKey="support.ended" components={{ portal: <LicensePortalLink /> }} />
+              </p>
+              <p className="flex flex-wrap gap-x-4">
+                <a href={DODO_CUSTOMER_PORTAL_URL} target="_blank" rel="noopener noreferrer" className={LINK}>
+                  {t("support.supporter.manage")}
+                </a>
+                {removeKey}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
 
       {releaseDays.length > 0 && <ReleaseMap days={releaseDays} />}
 
@@ -239,38 +361,22 @@ function SupportBody({ onClose }: { onClose: () => void }) {
           t("support.plans.yearly", { price: plan.price }),
           t(licensed ? "support.plans.yearlyNote" : "support.plans.yearlyNoteWithLicense", { price: plan.monthlyPrice })
         ))}
+        {DODO_LIFETIME_PLANS.map((plan) => row(
+          plan.id,
+          t("support.plans.once", { price: plan.price }),
+          t(licensed ? "support.plans.lifetimeNote" : "support.plans.lifetimeNoteWithLicense")
+        ))}
         {!licensed && row(
           LICENSE_PLAN,
           t("support.plans.license", { price: THEME_LICENSE_MIN_PRICE }),
-          t("support.plans.licenseNote"),
-          t("support.plans.onePayment")
+          t("support.plans.licenseNote")
         )}
       </RadioGroup>
 
-      {/* On a phone, the checkout button stays in view under the text that scrolls. */}
-      <div className={cn("space-y-2", isPhone && "sticky bottom-0 order-last -mx-5 border-t bg-background px-5 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]")}>
-        <Button className="h-12 w-full justify-between px-4 aria-disabled:pointer-events-none aria-disabled:opacity-50 sm:h-11" asChild>
-          {supporterPlan ? (
-            // The demo has no server that can take a key.
-            <a href={supporterPlan.url} target="_blank" rel="noopener noreferrer" onClick={isDemo ? undefined : () => setAddingKey(true)}>
-              <span className="font-medium">{t("support.checkout")}</span>
-              <span className="tabular-nums opacity-90">{t("support.plans.yearly", { price: supporterPlan.price })}</span>
-            </a>
-          ) : (
-            // Without the license list, the server can have a stored theme license that the dialog does not know.
-            <a href={licenses ? themeLicenseCheckoutUrl() : undefined} aria-disabled={!licenses || undefined}>
-              <span className="font-medium">{t("support.checkout")}</span>
-              <span className="tabular-nums opacity-90">{t("support.fromPrice", { price: THEME_LICENSE_MIN_PRICE })}</span>
-            </a>
-          )}
-        </Button>
-        <p className="text-xs leading-5 text-muted-foreground">
-          {supporterPlan ? t("support.terms.yearly", { price: supporterPlan.price }) : t("support.terms.license", { price: THEME_LICENSE_MIN_PRICE })}
-        </p>
-      </div>
+      {inlineCheckout && <Checkout planId={planId} onAddKey={() => setAddingKey(true)} />}
 
-      <div className="space-y-2.5 text-xs leading-5 text-muted-foreground max-sm:space-y-3 max-sm:text-[13px]">
-        <p>{supporterPlan ? t("support.perks.yearly") : t("support.perks.license")}</p>
+      <div className="space-y-2.5 text-xs leading-5 text-muted-foreground max-sm:space-y-3 max-sm:text-13">
+        <p>{yearlyPlan || lifetimePlan ? t("support.perks.yearly") : t("support.perks.license")}</p>
         {!isDemo && (
           <p>
             {t("support.existing")}{" "}
@@ -279,9 +385,7 @@ function SupportBody({ onClose }: { onClose: () => void }) {
             </button>
           </p>
         )}
-        {/* The notice above has this action for a key that is not valid. A key in another state, such as offline, gets it here. */}
         {supporterKey && supporterKey.status !== "invalid" && <p>{removeKey}</p>}
-        {/* Settings, where both come back, is not in the demo. */}
         {!isDemo && reminder.settled && !reminder.shortcutHidden && (
           <p>
             <Trans
@@ -321,7 +425,6 @@ function SupporterKeyForm({ onDone }: { onDone: () => void }) {
 
   return (
     <form className="space-y-4" onSubmit={submit}>
-      <p className="text-sm leading-6 text-muted-foreground">{t("support.key.help")}</p>
       <div className="space-y-2">
         <Label htmlFor={inputId}>{t("support.key.label")}</Label>
         <Input
@@ -338,8 +441,8 @@ function SupporterKeyForm({ onDone }: { onDone: () => void }) {
         <Button type="button" variant="outline" className="h-11 flex-1 sm:h-10" disabled={activateLicense.isPending} onClick={onDone}>
           {t("support.key.back")}
         </Button>
-        <Button type="submit" className="h-11 flex-1 sm:h-10" disabled={!key.trim() || activateLicense.isPending}>
-          {t("support.key.submit")}
+        <Button type="submit" className="h-11 flex-1 sm:h-10" disabled={!key.trim()} pending={activateLicense.isPending}>
+          {activateLicense.isPending ? t("support.key.activating") : t("support.key.submit")}
         </Button>
       </div>
     </form>

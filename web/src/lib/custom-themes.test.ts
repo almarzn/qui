@@ -6,6 +6,7 @@
 import { describe, it, expect } from "vitest"
 import { parseCustomThemes, isCustomThemeId, decideCustomThemeAction, CUSTOM_THEME_PREFIX, type CustomThemeDecisionInput } from "./custom-themes"
 import type { Theme } from "@/config/themes"
+import { themeLook } from "@/utils/themeLook"
 
 const validCss = `/* @name: Ocean
  * @description: Calm blue
@@ -20,7 +21,6 @@ const missingName = `/* @description: no name here */
 .dark { --primary: darkred; --background: #111; }
 `
 
-// Missing the required .dark block - parseThemeCSS returns null.
 const invalidCss = `/* @name: Broken */
 :root { --primary: red; }
 `
@@ -36,13 +36,12 @@ describe("parseCustomThemes", () => {
     expect(theme.id).toBe(`${CUSTOM_THEME_PREFIX}ocean`)
     expect(theme.name).toBe("Ocean")
     expect(theme.description).toBe("Calm blue")
-    expect(theme.lightOnly).toBe(true)
+    expect(themeLook(theme, true).dark).toBe(false)
     expect(theme.isCustom).toBe(true)
     expect(theme.isPremium).toBe(true)
     expect(theme.rawCss).toBe(validCss)
     expect(theme.cssVars.light["--primary"]).toBe("oklch(0.5 0.1 250)")
     expect(theme.cssVars.dark["--background"]).toBe("#000000")
-    // Custom themes never carry variations.
     expect(theme.variations).toBeUndefined()
   })
 
@@ -137,15 +136,13 @@ describe("decideCustomThemeAction", () => {
     ).toBe("register-and-reapply")
   })
 
-  // Regression for the Codex finding: editing the active theme's CSS and hitting
-  // Refresh must re-apply the new CSS even though the theme id is unchanged.
   it("re-applies when the active custom theme's CSS changed on refresh", () => {
     expect(
       decideCustomThemeAction({
         ...base,
         storedThemeId: "custom:ocean",
         themes: [{ ...ocean, rawCss: ":root{--primary:teal}" }],
-        appliedCustomCss: ":root{--primary:blue}", // old, stale CSS still injected
+        appliedCustomCss: ":root{--primary:blue}",
       })
     ).toBe("register-and-reapply")
   })

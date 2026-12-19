@@ -1,15 +1,15 @@
 {
   "page": {
-    "title": "Transferències",
-    "description": "Segueix el que qui mou entre instàncies i el que comparteixes amb altres persones."
+    "title": "Transferències"
   },
   "tabs": {
     "transfers": "Transferències",
-    "shares": "Comparticions"
+    "shares": "Comparticions",
+    "running_one": "{{count}} en curs",
+    "running_other": "{{count}} en curs"
   },
   "chips": {
     "label": "Mostra",
-    "all": "Totes",
     "active": "Actives",
     "waiting": "En espera",
     "finished": "Acabades",
@@ -33,11 +33,12 @@
     "byDeletedRule": "Per una regla suprimida",
     "retryAt": "Nou intent {{time}}",
     "timeLeft": "Falten {{time}}",
-    "unknownInstance": "Instància {{id}}"
+    "unknownInstance": "Instància {{id}}",
+    "bytes": "{{done}} de {{total}}"
   },
   "ways": {
     "sftp": "Còpia per SFTP",
-    "local": "Còpia al disc de qui",
+    "local": "Enllaç o còpia al disc de qui",
     "none": "Sense còpia",
     "bittorrent": "BitTorrent",
     "fallback": "Mètode desconegut"
@@ -50,7 +51,8 @@
     "done": "Feta",
     "failed": "Fallida",
     "cancelled": "Cancel·lada",
-    "fallback": "Estat desconegut"
+    "fallback": "Estat desconegut",
+    "cancelling": "S'està cancel·lant…"
   },
   "hints": {
     "tcpAndUtp": "{{instance}} fa servir el valor predeterminat de qBittorrent «TCP i μTP». A les proves de qui, «Només TCP» era unes tres vegades més ràpid. Canvia-ho a la configuració de BitTorrent de {{instance}}."
@@ -62,7 +64,6 @@
     "remove": "Elimina",
     "retried": "La transferència torna a començar.",
     "cancelled": "qui cancel·la la transferència i desfà el que ha fet.",
-    "removed": "S'ha eliminat la fila.",
     "failed": "Error: {{message}}"
   },
   "cancelDialog": {
@@ -73,11 +74,18 @@
   },
   "list": {
     "description": "Els torrents que qui mou a una altra instància, i les execucions de les regles «Exporta a una instància».",
-    "empty": "Encara no hi ha cap transferència.",
     "pages": "Pàgines de la llista",
     "range": "{{from}}–{{to}} de {{total}}",
     "previous": "Anterior",
-    "next": "Següent"
+    "next": "Següent",
+    "nothing": {
+      "all": "Encara no hi ha cap transferència",
+      "active": "No es mou res",
+      "waiting": "No hi ha res en espera",
+      "finished": "Encara no ha acabat res",
+      "failed": "No ha fallat res"
+    },
+    "nothingHint": "Inicieu-ne una amb «Transfereix a una instància…» al menú d'un torrent, o amb una regla «Exporta a una instància»."
   },
   "bulk": {
     "label": "Files seleccionades",
@@ -161,40 +169,54 @@
   "form": {
     "target": "Instància de destinació",
     "targetPlaceholder": "Selecciona una instància",
+    "noTarget": "Cap instància",
     "noTargets": "Afegeix una altra instància per transferir-hi torrents.",
     "savePath": "Camí de desada",
     "savePathHelp": "La carpeta a la destinació. qui hi manté a sota les carpetes del torrent i dels seus cross-seeds. Si és buit, fa servir el camí de desada de la categoria a la destinació, o el camí de desada predeterminat de la destinació si no hi ha cap categoria. Amb el camí buit, el torrent també rep la Gestió automàtica dels torrents, si és el mode predeterminat de la destinació.",
     "savePathPlaceholder": "Camí de desada predeterminat de la destinació",
     "savePathPlaceholderCategory": "Camí de desada de la categoria",
+    "savePathFromSource": "Conserva el camí de desada de l'origen",
+    "savePathFromSourceHelp": "Cada torrent conserva la seva carpeta. Si les dues instàncies veuen aquesta carpeta al mateix camí, no es copia cap fitxer. Un cross-seed que va a la instància de cross-seed del destí rep la carpeta de la teva configuració de cross-seed.",
     "category": "Categoria",
     "noCategory": "Cap categoria",
+    "sameAsSource": "Igual que a l'origen",
     "tags": "Etiquetes",
     "tagsPlaceholder": "tag1, tag2",
+    "extraTags": "Etiquetes addicionals",
+    "tagsFromSource": "Conserva les etiquetes de l'origen",
     "after": "Després de la transferència",
     "afterHelp": "Què fa qui amb el torrent a l'origen un cop la destinació el sembra.",
     "afterOptions": {
       "removeWithFiles": "Elimina el torrent i els seus fitxers de l'origen",
       "keepFiles": "Elimina el torrent de l'origen i conserva'n els fitxers",
-      "keepSeeding": "Continua sembrant a l'origen"
+      "keepSeeding": "Continua sembrant a l'origen",
+      "keepStopped": "Atura el torrent a l'origen i conserva'l"
     },
     "leaveStopped": "Deixa el torrent aturat a la destinació",
+    "moveCrossSeeds": "Mou també els seus cross-seeds",
+    "moveCrossSeedsHelp": "Si està desactivat, els seus cross-seeds es queden a l'origen amb els seus fitxers, tret que també els transfereixis.",
     "way": "Mètode",
     "wayHelp": "Auto copia a través de qui quan qui arriba als fitxers d'un costat al seu propi disc, i si no, passa els fitxers per un torrent de transferència entre els dos qBittorrent.",
     "wayOptions": {
       "auto": "Auto",
       "copy": "Copia a través de qui",
       "bittorrent": "Torrent de transferència"
-    }
+    },
+    "moreOptions": "Més opcions",
+    "moreOptionsHint": "Camí de desada, categoria, etiquetes, cross-seeds, mètode, aturat a la destinació",
+    "changedCount_one": "{{count}} canviada",
+    "changedCount_other": "{{count}} canviades"
   },
   "dialog": {
     "title": "Transfereix a una altra instància",
-    "verified": "qui comprova cada peça a la destinació abans de canviar l'origen.",
+    "verified": "qui canvia el torrent i els seus fitxers a l'origen només quan la destinació ja té cada peça.",
     "warningsMore": "Mostra els avisos sencers",
     "warningsLess": "Mostra una línia de cada avís",
     "start": "Inicia la transferència",
     "starting": "S'està iniciant…",
     "started": "La transferència de {{name}} espera el seu torn.",
-    "cancel": "Tanca"
+    "cancel": "Tanca",
+    "showTransfers": "Mostra les transferències"
   },
   "summary": {
     "title": "Resum",
@@ -207,13 +229,71 @@
     "free": "Lliure a la destinació",
     "unknown": "Desconegut",
     "freeUnknown": "Espai lliure desconegut: abans de qBittorrent 5.3, qBittorrent només l'informa al seu camí de desada predeterminat.",
+    "newCategories_one": "Categoria nova a {{instance}}: {{categories}}",
+    "newCategories_other": "Categories noves a {{instance}}: {{categories}}",
+    "pathOnBoth": "A l'origen i al destí:",
+    "pathOnSource": "A l'origen:",
+    "pathOnTarget": "Al destí:",
     "notEnoughSpace": "La destinació té menys espai lliure del que necessita la transferència.",
     "noFileAccess": "qui no veu els fitxers a {{instance}}, de manera que un fitxer amb un altre contingut al mateix camí es pot substituir.",
-    "crossSeedsStay_one": "{{count}} cross-seed es queda a {{source}}. Llegeix aquests fitxers a través de hardlinks, i qui no pot crear hardlinks a {{target}} sense accés als fitxers. Per moure'l també, dona a qui accés als fitxers de {{target}}, al disc propi de qui o per SSH, o torna a fer cross-seed a {{target}}.",
-    "crossSeedsStay_other": "{{count}} cross-seeds es queden a {{source}}. Llegeixen aquests fitxers a través de hardlinks, i qui no pot crear hardlinks a {{target}} sense accés als fitxers. Per moure'ls també, dona a qui accés als fitxers de {{target}}, al disc propi de qui o per SSH, o torna a fer cross-seed a {{target}}.",
-    "crossSeedsStayForced_one": "{{count}} cross-seed es queda a {{source}}. Llegeix aquests fitxers a través de hardlinks, i un torrent de transferència no pot crear hardlinks. Per moure'l també, selecciona el mètode «Auto» o «Copia a través de qui».",
-    "crossSeedsStayForced_other": "{{count}} cross-seeds es queden a {{source}}. Llegeixen aquests fitxers a través de hardlinks, i un torrent de transferència no pot crear hardlinks. Per moure'ls també, selecciona el mètode «Auto» o «Copia a través de qui».",
+    "crossSeedsStay_one": "{{count}} cross-seed es queda a {{source}}. Conserva els seus propis fitxers a través de hardlinks, i qui no pot crear hardlinks a {{target}} sense accés als fitxers. Per moure'l també, dona a qui accés als fitxers de {{target}}, al disc propi de qui o per SSH, o torna a fer cross-seed a {{target}}.",
+    "crossSeedsStay_other": "{{count}} cross-seeds es queden a {{source}}. Conserven els seus propis fitxers a través de hardlinks, i qui no pot crear hardlinks a {{target}} sense accés als fitxers. Per moure'ls també, dona a qui accés als fitxers de {{target}}, al disc propi de qui o per SSH, o torna a fer cross-seed a {{target}}.",
+    "crossSeedsStayForced_one": "{{count}} cross-seed es queda a {{source}}. Conserva els seus propis fitxers a través de hardlinks, i un torrent de transferència no pot crear hardlinks. Per moure'l també, selecciona el mètode «Auto» o «Copia a través de qui».",
+    "crossSeedsStayForced_other": "{{count}} cross-seeds es queden a {{source}}. Conserven els seus propis fitxers a través de hardlinks, i un torrent de transferència no pot crear hardlinks. Per moure'ls també, selecciona el mètode «Auto» o «Copia a través de qui».",
+    "crossSeedsLeft_one": "{{count}} cross-seed es queda a {{source}}, perquè «Mou també els seus cross-seeds» està desactivat.",
+    "crossSeedsLeft_other": "{{count}} cross-seeds es queden a {{source}}, perquè «Mou també els seus cross-seeds» està desactivat.",
+    "crossSeedsLeftLinked_one": "{{count}} cross-seed es queda a {{source}}, perquè «Mou també els seus cross-seeds» està desactivat. Conserva els seus propis fitxers a través de hardlinks.",
+    "crossSeedsLeftLinked_other": "{{count}} cross-seeds es queden a {{source}}, perquè «Mou també els seus cross-seeds» està desactivat. Conserven els seus propis fitxers a través de hardlinks.",
+    "crossSeedsLeftAtPath_one": "{{count}} cross-seed es queda a {{source}}, perquè «Mou també els seus cross-seeds» està desactivat. Comparteix fitxers al mateix camí, així que es queden a {{source}}, i qui no els elimina quan se'n va. Un cross-seed amb hardlinks o reflinks ho evita.",
+    "crossSeedsLeftAtPath_other": "{{count}} cross-seeds es queden a {{source}}, perquè «Mou també els seus cross-seeds» està desactivat. Comparteixen fitxers al mateix camí, així que els fitxers es queden a {{source}}, i qui no els elimina quan els cross-seeds se'n van. Els cross-seeds amb hardlinks o reflinks ho eviten.",
+    "linkedFiles_one": "{{count}} fitxer ja és a {{target}} d’una transferència anterior. qui l’hi enllaça, o el copia si l’enllaç falla.",
+    "linkedFiles_other": "{{count}} fitxers ja són a {{target}} d’una transferència anterior. qui els hi enllaça, o copia el fitxer l’enllaç del qual falla.",
     "crossSeed": "Cross-seed",
     "crossSeedInstance": "A {{instance}}"
+  },
+  "currentSteps": {
+    "prepare": "S'estan preparant tots dos costats",
+    "copyHardlink": "S'està copiant un hardlink",
+    "check": "S'està comprovant a la destinació",
+    "checkFiles": "S'estan comprovant els fitxers a la destinació",
+    "checkPartials": "S'estan comprovant els fitxers parcials a la destinació",
+    "place": "S'estan col·locant els fitxers",
+    "after": "S'està gestionant l'origen",
+    "removePlaced": "S'estan eliminant els fitxers col·locats",
+    "fallBackToSftp": "S'està copiant per SFTP en lloc seu"
+  },
+  "batch": {
+    "from": "Des de {{instance}}",
+    "plan": "qui inicia una Transferència per a cada torrent, o per a cada grup de torrents que comparteixen fitxers. Un missatge mostra el progrés.",
+    "newCategories": "{{instance}} crea cada categoria que no té.",
+    "planning": "{{planned, number}} de {{total, number}} planificats",
+    "route": "De {{source}} a {{target}}",
+    "stop": "Atura",
+    "done_one": "{{count, number}} torrent iniciat",
+    "done_other": "{{count, number}} torrents iniciats",
+    "transfers_one": "En {{count, number}} transferència",
+    "transfers_other": "En {{count, number}} transferències",
+    "skipped_one": "{{count, number}} omès: {{reason}}",
+    "skipped_other": "{{count, number}} omesos: {{reason}}",
+    "stopped_one": "Aturat abans de {{count, number}} torrent",
+    "stopped_other": "Aturat abans de {{count, number}} torrents",
+    "lost": "qui s'ha reiniciat mentre planificava les Transferències",
+    "lostHint": "Torna a marcar els torrents per iniciar les seves Transferències.",
+    "reasons": {
+      "held": "Una altra Transferència reté el torrent.",
+      "moving": "qBittorrent està movent el torrent.",
+      "incomplete": "El torrent no està complet.",
+      "other": "Altres motius. El registre de qui indica cada torrent."
+    },
+    "uniqueSize": "Mida única",
+    "freeAt": "Espai lliure a {{folder}}. Alguns torrents poden anar a altres carpetes. Quan li toca, cada Transferència comprova l'espai lliure a la carpeta superior que comparteixen els seus torrents, si qui el pot llegir. Un disc muntat dins d'aquesta carpeta no es comprova.",
+    "linkedTorrents_one": "Una transferència anterior va posar els fitxers de {{count}} torrent a {{target}}, així que qui enllaça els fitxers que encara hi són quan pot, i copia la resta.",
+    "linkedTorrents_other": "Una transferència anterior va posar els fitxers de {{count}} torrents a {{target}}, així que qui enllaça els fitxers que encara hi són quan pot, i copia la resta."
+  },
+  "settings": {
+    "title": "Transferències",
+    "description": "Una Transferència nova i una acció nova «Transfereix a una instància» comencen amb aquests valors. Un flux de treball desat manté els seus valors.",
+    "save": "Desa",
+    "saved": "Valors per defecte de les Transferències desats"
   }
 }

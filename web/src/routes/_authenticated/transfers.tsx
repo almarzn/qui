@@ -3,25 +3,21 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { transfersSearchSchema, type TransfersTab } from "@/components/transfers/tabs"
-import { TransfersPage } from "@/pages/Transfers"
+import { TransfersPending } from "@/components/layout/PendingPages"
+import { transfersSearchSchema } from "@/components/transfers/tabs"
+import { lazyPage } from "@/lib/lazy-route"
+import { warmWhenSignedIn } from "@/lib/query-client"
 import { createFileRoute } from "@tanstack/react-router"
 
 export const Route = createFileRoute("/_authenticated/transfers")({
+  staticData: {
+    title: { titleKey: "nav.transfers", titleNs: "common" },
+  },
   validateSearch: transfersSearchSchema,
-  component: TransfersRoute,
+  loaderDeps: ({ search }) => ({ tab: search.tab }),
+  loader: ({ context, deps }) => warmWhenSignedIn(context.queryClient, (client) => {
+    void import("@/components/layout/page-warm").then(m => m.warmTransfers(client, deps.tab))
+  }),
+  component: lazyPage(() => import("@/pages/Transfers"), "TransfersRoute", ["transfers", "shares"]),
+  pendingComponent: TransfersPending,
 })
-
-function TransfersRoute() {
-  const search = Route.useSearch()
-  const navigate = Route.useNavigate()
-
-  const handleTabChange = (tab: TransfersTab | undefined, { replace }: { replace: boolean }) => {
-    navigate({
-      search: { tab },
-      replace,
-    })
-  }
-
-  return <TransfersPage activeTab={search.tab} onTabChange={handleTabChange} />
-}

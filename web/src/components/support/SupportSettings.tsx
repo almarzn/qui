@@ -11,10 +11,9 @@ import { useTranslation } from "react-i18next"
 import { openSupport } from "./open"
 import { setReminderOff, setShortcutHidden, useSupportReminder } from "./reminder"
 
-/** The Support qui section of the Application tab. It brings back the heart and the reminder, and opens the dialog without the heart. */
 export function SupportSettings() {
   const { t } = useTranslation("settings")
-  const { settled, isSupporter, shortcutHidden, reminderOff } = useSupportReminder()
+  const { due, days, settled, isSupporter, shortcutHidden, reminderOff } = useSupportReminder()
 
   return (
     <Section
@@ -22,7 +21,7 @@ export function SupportSettings() {
       title={t("common:support.title")}
       description={t("application.support.description")}
       actions={
-        <Button variant="outline" size="sm" onClick={openSupport}>
+        <Button variant="outline" size="sm" onClick={() => openSupport(due ? days : null)}>
           <Heart className="fill-current text-red-500" />
           {isSupporter ? t("application.support.openSupporter") : t("application.support.open")}
         </Button>

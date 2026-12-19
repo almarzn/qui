@@ -3,99 +3,123 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import type { QueryClient, QueryKey } from "@tanstack/react-query"
-import type { ActivityEvent } from "@/types"
+import type { InfiniteData, Query, QueryClient, QueryKey } from "@tanstack/react-query"
+import type { ActivityEvent, ActivityEventKind, CrossSeedRunResultsPage } from "@/types"
 
-/**
- * activityQueryKeys returns the react-query key prefixes to invalidate for a
- * qui-owned server activity event.
- *
- * invalidateQueries matches by prefix, so a returned key like
- * ["dir-scan", "directory", 5] also invalidates
- * ["dir-scan", "directory", 5, "runs", 10] etc. Events that carry an instanceId
- * scope invalidation to that instance; without one we fall back to the whole
- * feature prefix.
- */
-export function activityQueryKeys(event: ActivityEvent): QueryKey[] {
-  const id = event.instanceId
+const RSS_RUN_LIST: QueryKey = ["cross-seed", "runs", "list"]
+const RSS_RUN_LIVE: QueryKey = ["cross-seed", "runs", "live"]
+const RSS_RUN_RESULTS: QueryKey = ["cross-seed", "runs", "results"]
+const LIBRARY_RUN_LIST: QueryKey = ["cross-seed", "search-runs", "list"]
+const LIBRARY_RUN_LIVE: QueryKey = ["cross-seed", "search-runs", "live"]
+const LIBRARY_RUN_RESULTS: QueryKey = ["cross-seed", "search-runs", "results"]
 
-  switch (event.kind) {
-    case "backup.run":
-      return id ? [["instance-backups", id]] : [["instance-backups"]]
-    case "dirscan.run":
-      return event.resourceId ? [["dir-scan", "directory", Number(event.resourceId)]] : [["dir-scan"]]
-    case "orphanscan.run":
-      return id ? [["orphan-scan", id]] : [["orphan-scan"]]
-    case "discscan.run":
-      return id ? [["disc-scans", id]] : [["disc-scans"]]
-    case "crossseed.status":
-      return [["cross-seed", "status"]]
-    case "crossseed.search":
-      return [["cross-seed", "search-status"], ["cross-seed", "search-runs"]]
-    case "reannounce.activity":
-      return id ? [["instance-reannounce-activity", id]] : [["instance-reannounce-activity"]]
-    case "automation.activity":
-      return id ? [["automation-activity", id]] : [["automation-activity"]]
-    case "indexer.activity":
-      return [["indexer-activity"]]
-    case "search.history":
-      return [["searchHistory"]]
-    case "tracker.icons":
-      return [["tracker-icons"]]
-    case "theme.settings":
-      return [["theme-settings"]]
-    case "theme.custom":
-      return [["custom-themes"]]
-    case "client.settings":
-      return [["client-settings"]]
-    default:
-      return []
-  }
+const RUN_HISTORY: Record<string, { list: QueryKey; live: QueryKey; results: QueryKey }> = {
+  rss: { list: RSS_RUN_LIST, live: RSS_RUN_LIVE, results: RSS_RUN_RESULTS },
+  library: { list: LIBRARY_RUN_LIST, live: LIBRARY_RUN_LIVE, results: LIBRARY_RUN_RESULTS },
 }
 
-/** invalidateForActivity invalidates every query key matching the event. */
+function runHistoryKeys(resourceId: string | undefined): QueryKey[] {
+  const [kind, id, change] = resourceId?.split(":") ?? []
+  const runId = Number(id)
+  const keys = kind && Object.hasOwn(RUN_HISTORY, kind) ? RUN_HISTORY[kind] : undefined
+  if (keys && id && Number.isSafeInteger(runId)) {
+    if (change === "recheck") return [keys.list, [...keys.results, runId]]
+    return [[...keys.live, runId]]
+  }
+  return [RSS_RUN_LIST, RSS_RUN_LIVE, LIBRARY_RUN_LIST, LIBRARY_RUN_LIVE]
+}
+
+const ACTIVITY_REFRESH: Record<ActivityEventKind, (event: ActivityEvent) => QueryKey[]> = {
+  "backup.run": ({ instanceId: id }) => [id ? ["instance-backups", id] : ["instance-backups"], ["nav-status"]],
+  "dirscan.run": ({ resourceId }) => resourceId ? [["dir-scan", "directory", Number(resourceId)]] : [["dir-scan"]],
+  "orphanscan.run": ({ instanceId: id }) => id ? [["orphan-scan", id]] : [["orphan-scan"]],
+  "discscan.run": ({ instanceId: id }) => id ? [["disc-scans", id]] : [["disc-scans"]],
+  "crossseed.status": () => [["cross-seed", "status"], RSS_RUN_LIST, RSS_RUN_LIVE],
+  "crossseed.search": ({ instanceId: id }) => [["cross-seed", "search-status"], id ? [...LIBRARY_RUN_LIST, id] : LIBRARY_RUN_LIST, LIBRARY_RUN_LIVE],
+  "runhistory.results": ({ resourceId }) => runHistoryKeys(resourceId),
+  "reannounce.activity": ({ instanceId: id }) => id ? [["instance-reannounce-activity", id]] : [["instance-reannounce-activity"]],
+  "automation.activity": ({ instanceId: id }) => [
+    id ? ["automation-activity", id] : ["automation-activity"],
+    id ? ["workflow-suggestions", id] : ["workflow-suggestions"],
+    ["nav-status"],
+  ],
+  "indexer.activity": () => [["indexer-activity"]],
+  "search.history": () => [["searchHistory"]],
+  "tracker.icons": () => [["tracker-icons"]],
+  "theme.settings": () => [["theme-settings"]],
+  "theme.custom": () => [["custom-themes"]],
+  "client.settings": () => [["client-settings"]],
+}
+
+export function activityQueryKeys(event: ActivityEvent): QueryKey[] {
+  return Object.hasOwn(ACTIVITY_REFRESH, event.kind) ? ACTIVITY_REFRESH[event.kind](event) : []
+}
+
+type RunPages = InfiniteData<CrossSeedRunResultsPage, { upTo?: number }>
+const pendingRechecks = new WeakSet<Promise<unknown>>()
+
+function invalidateActivityKey(client: QueryClient, queryKey: QueryKey) {
+  if (queryKey[2] !== "results") {
+    void client.invalidateQueries({ queryKey })
+    return
+  }
+  for (const query of client.getQueryCache().findAll({ queryKey, type: "active" })) {
+    const request = query.promise
+    if (query.state.fetchStatus === "idle" || !request || pendingRechecks.has(request)) continue
+    pendingRechecks.add(request)
+    void request.then(() => refreshRecheckingRows(client, query.queryKey), () => {})
+  }
+  refreshRecheckingRows(client, queryKey)
+}
+
+function refreshRecheckingRows(client: QueryClient, queryKey: QueryKey) {
+  const filter = {
+    queryKey,
+    fetchStatus: "idle" as const,
+    predicate: (query: Query) => client.getQueryData<RunPages>(query.queryKey)
+      ?.pages.some(page => page.results.some(row => row.recheck === "checking")) ?? false,
+  }
+  client.setQueriesData<RunPages>({ ...filter, type: "active" }, data => {
+    const upTo = data?.pages[0]?.upTo
+    if (!data || !upTo || data.pageParams[0]?.upTo === upTo) return undefined
+    return { ...data, pageParams: [{ ...data.pageParams[0], upTo }, ...data.pageParams.slice(1)] }
+  })
+  void client.invalidateQueries(filter)
+}
+
 export function invalidateForActivity(queryClient: QueryClient, event: ActivityEvent): void {
   for (const queryKey of activityQueryKeys(event)) {
-    queryClient.invalidateQueries({ queryKey })
+    invalidateActivityKey(queryClient, queryKey)
   }
 }
 
-/**
- * ACTIVITY_FEATURE_PREFIXES is the union of every activity-backed query family,
- * at feature-prefix granularity (no instance/resource scoping). It must cover the
- * root of every key activityQueryKeys can emit; the drift-guard test enforces that.
- *
- * It is used on stream reconnect to reconcile feeds that dropped their idle
- * refetch interval: activity events emitted while the EventSource was down are not
- * replayed to the fresh per-session topic, so without this a missed event would
- * leave a feed stale until the next event.
- */
 export const ACTIVITY_FEATURE_PREFIXES: QueryKey[] = [
   ["instance-backups"],
   ["dir-scan"],
   ["orphan-scan"],
   ["disc-scans"],
   ["cross-seed", "status"],
+  RSS_RUN_LIST,
+  RSS_RUN_LIVE,
+  RSS_RUN_RESULTS,
   ["cross-seed", "search-status"],
-  ["cross-seed", "search-runs"],
+  LIBRARY_RUN_LIST,
+  LIBRARY_RUN_LIVE,
+  LIBRARY_RUN_RESULTS,
   ["instance-reannounce-activity"],
   ["automation-activity"],
+  ["workflow-suggestions"],
   ["indexer-activity"],
   ["searchHistory"],
   ["tracker-icons"],
   ["theme-settings"],
   ["custom-themes"],
   ["client-settings"],
+  ["nav-status"],
 ]
 
-/**
- * invalidateAllActivity invalidates every activity-backed query family. Prefix
- * matching means only mounted (active) queries refetch; inactive ones are just
- * marked stale. Call this when the activity stream reconnects so idle feeds
- * reconcile after a gap, without reintroducing timer-based polling.
- */
 export function invalidateAllActivity(queryClient: QueryClient): void {
   for (const queryKey of ACTIVITY_FEATURE_PREFIXES) {
-    queryClient.invalidateQueries({ queryKey })
+    invalidateActivityKey(queryClient, queryKey)
   }
 }

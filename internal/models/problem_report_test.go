@@ -60,9 +60,6 @@ func checkProblemReportStore(t *testing.T, db dbinterface.Querier) {
 	require.NoError(t, err)
 	assert.Nil(t, signIn)
 
-	// A new session secret cannot decrypt the key or the token: qui makes a
-	// new key and the Sender is anonymous. Sends at the same time all get
-	// the one new key.
 	require.NoError(t, store.SaveSignIn(ctx, models.ProblemReportSignIn{Token: "token-123", Provider: "github", Name: "someone"}))
 	rekeyed, err := models.NewProblemReportStore(db, otherProblemReportKey)
 	require.NoError(t, err)
@@ -131,4 +128,30 @@ func checkProblemReportStore(t *testing.T, db dbinterface.Querier) {
 	require.NoError(t, err)
 	require.Len(t, reports, 1)
 	assert.Equal(t, "r2", reports[0].BrrbinID)
+}
+
+func TestProblemReportSwitchSQLite(t *testing.T) {
+	checkProblemReportSwitch(t, testdb.NewMigratedSQLite(t, "problem-report-switch"))
+}
+
+func TestProblemReportSwitchPostgresIntegration(t *testing.T) {
+	checkProblemReportSwitch(t, testdb.NewMigratedPostgres(t, "problem-report-switch"))
+}
+
+func checkProblemReportSwitch(t *testing.T, db dbinterface.Querier) {
+	t.Helper()
+	ctx := t.Context()
+	store, err := models.NewProblemReportStore(db, problemReportKey)
+	require.NoError(t, err)
+
+	enabled, err := store.Enabled(ctx)
+	require.NoError(t, err)
+	assert.True(t, enabled, "a new install has Problem reports on")
+
+	for _, want := range []bool{false, false, true, false} {
+		require.NoError(t, store.SetEnabled(ctx, want))
+		enabled, err = store.Enabled(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, want, enabled)
+	}
 }

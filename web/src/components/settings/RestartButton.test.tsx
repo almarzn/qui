@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { RestartButton } from "@/components/settings/RestartButton"
 import { api } from "@/lib/api"
 import { server } from "@/test/msw/server"
+import { stubPhone } from "@/test/stubPhone"
 
 const i18n = vi.hoisted(() => ({ t: (key: string) => key }))
 vi.mock("react-i18next", () => ({ useTranslation: () => i18n }))
@@ -97,6 +98,31 @@ describe("RestartButton", () => {
     expect(screen.queryByText("application.restart.overlay.restartingTitle")).toBeNull()
   })
 
+  it("still polls and reloads when a retry succeeds after an error without closing the dialog", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let attempts = 0
+    server.use(http.post("*/api/system/restart", () => {
+      attempts += 1
+      if (attempts === 1) {
+        return HttpResponse.json({ error: "An update or restart is already running" }, { status: 409 })
+      }
+      return new HttpResponse(null, { status: 202, headers: { "Content-Length": "0" } })
+    }))
+    renderButton()
+
+    await confirmRestart()
+    expect(await screen.findByText("An update or restart is already running")).toBeTruthy()
+
+    fireEvent.click(screen.getByText("application.restart.confirm"))
+    await screen.findByText("application.restart.overlay.restartingTitle")
+
+    qui = "new"
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000)
+    })
+    expect(location.reload).toHaveBeenCalledTimes(1)
+  })
+
   it("keeps the dialog open on Escape while the restart request runs", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     let accept = () => {}
@@ -114,7 +140,6 @@ describe("RestartButton", () => {
     fireEvent.keyDown(document.body, { key: "Escape" })
     expect(screen.getByText("application.restart.confirmTitle")).toBeTruthy()
 
-    // qui can close its listener before the 202 arrives.
     qui = "down"
     await expect(api.getApplicationInfo()).rejects.toThrow(TypeError)
     expect(location.assign).not.toHaveBeenCalled()
@@ -122,7 +147,6 @@ describe("RestartButton", () => {
 
     accept()
     await screen.findByText("application.restart.overlay.restartingTitle")
-    // The old process still answers, so the overlay must not reload yet.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_000)
     })
@@ -136,7 +160,6 @@ describe("RestartButton", () => {
     await confirmRestart()
     await screen.findByText("application.restart.overlay.restartingTitle")
 
-    // fireEvent reaches the button under the overlay; a real click does not.
     fireEvent.click(screen.getByText("application.restart.button"))
     fireEvent.keyDown(document.body, { key: "Escape" })
 
@@ -153,11 +176,9 @@ describe("RestartButton", () => {
     await confirmRestart()
     await screen.findByText("application.restart.overlay.restartingTitle")
 
-    // The closed confirm dialog returns focus to the Restart button on a timer.
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50))
     })
-    // A Settings tab switch under the overlay would unmount the poll.
     expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true)
     expect(screen.queryByRole("button", { name: "application.restart.button" })).toBeNull()
   })
@@ -169,15 +190,12 @@ describe("RestartButton", () => {
     await confirmRestart()
     await screen.findByText("application.restart.overlay.restartingTitle")
 
-    // The old process still answers while its graceful shutdown waits.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_000)
     })
     expect(location.reload).not.toHaveBeenCalled()
 
     qui = "down"
-    // Any API request fails with "Failed to fetch" while qui is down. Without
-    // the pause, the SSO recovery sends the tab to "/" and the overlay is gone.
     await expect(api.getApplicationInfo()).rejects.toThrow(TypeError)
     expect(location.assign).not.toHaveBeenCalled()
 
@@ -199,7 +217,6 @@ describe("RestartButton", () => {
     expect(infoCalls).toBeGreaterThan(callsAtSlow)
     expect(location.reload).not.toHaveBeenCalled()
 
-    // After a base URL change, the old path answers 404 and the slow text stays.
     qui = "moved"
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_000)
@@ -212,8 +229,20 @@ describe("RestartButton", () => {
     })
     expect(location.reload).toHaveBeenCalledTimes(1)
     expect(location.assign).not.toHaveBeenCalled()
-    // Only a Self-update changes the frontend.
     expect(serviceWorker.getRegistrations).not.toHaveBeenCalled()
     expect(cacheStorage.keys).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["upright", true],
+    ["tablet", false],
+  ] as const)("on a %s screen, renders the restart confirmation as a drawer (%s) with Cancel focused", async (screenKind, asDrawer) => {
+    stubPhone(screenKind)
+    renderButton()
+    fireEvent.click(await screen.findByText("application.restart.button"))
+
+    const dialog = screen.getByRole("alertdialog")
+    expect(dialog.hasAttribute("data-vaul-drawer")).toBe(asDrawer)
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "common:actions.cancel" }))
   })
 })

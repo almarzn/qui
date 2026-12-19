@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -14,35 +15,23 @@ import (
 	"time"
 
 	qbt "github.com/autobrr/go-qbittorrent"
+	"github.com/autobrr/rls"
 	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/services/crossseed/runresult"
 	"github.com/autobrr/qui/internal/services/jackett"
 	"github.com/autobrr/qui/pkg/releases"
 )
 
-// Ensemble season search synthesizes virtual "season pack" queue entries from
-// groups of seeded loose episodes, so a normal library run can search trackers
-// for the pack and hand admitted candidates to the season-pack assembly
-// pipeline via the regular cross-seed apply path. Virtual entries ride the
-// ordinary search queue under a synthetic pseudo-hash, which reuses the
-// per-hash search-history cooldown unchanged: new episodes in a season do not
-// change the pseudo-hash, so they do not bypass the cooldown.
 const (
 	ensembleSeasonHashPrefix = "season:"
 
-	// ensembleMinEpisodes is the seeded-episode floor before a season is worth
-	// a pack search. Deliberately not a setting.
 	ensembleMinEpisodes = 3
 
-	// ponytail: hard cap on apply attempts (each downloads a .torrent) per
-	// group per run; raise only if field data shows viable packs ranked below
-	// the cap.
 	ensembleMaxApplyAttempts = 3
 )
 
-// ensembleGroupKey identifies a show season assembled from loose episodes.
-// Season 0 groups absolute-numbered (seasonless anime) episodes.
 type ensembleGroupKey struct {
 	normalizedTitle string
 	season          int
@@ -52,9 +41,6 @@ func isEnsembleSeasonCandidate(hash string) bool {
 	return strings.HasPrefix(hash, ensembleSeasonHashPrefix)
 }
 
-// seasonRangeRe matches multi-season range markers: S01-S05, S01-05,
-// Season 1-5. rls only surfaces the range for the S01-S05 form (as a second
-// series tag), so detection works on the raw name instead.
 var seasonRangeRe = regexp.MustCompile(`(?i)\bS(?:eason[ ._-]?)?(\d{1,2})[ ._-]?-[ ._-]?S?(\d{1,2})\b`)
 
 func isSeasonRangePack(name string) bool {
@@ -71,9 +57,6 @@ func ensembleSeasonPseudoHash(key ensembleGroupKey) string {
 	return fmt.Sprintf("%s%s:s%02d", ensembleSeasonHashPrefix, key.normalizedTitle, key.season)
 }
 
-// parseEnsembleSeasonPseudoHash recovers the group identity from the synthetic
-// hash. Identity deliberately never round-trips through rls re-parsing of the
-// virtual display name, which is lossy for unusual titles.
 func parseEnsembleSeasonPseudoHash(hash string) (ensembleGroupKey, bool) {
 	rest, ok := strings.CutPrefix(hash, ensembleSeasonHashPrefix)
 	if !ok {
@@ -90,81 +73,15 @@ func parseEnsembleSeasonPseudoHash(hash string) (ensembleGroupKey, bool) {
 	return ensembleGroupKey{normalizedTitle: rest[:idx], season: season}, true
 }
 
-// buildEnsembleSeasonCandidates groups completed loose episodes by normalized
-// show title + season and returns one virtual queue entry per group with at
-// least ensembleMinEpisodes distinct episodes and no seeded pack for the same
-// key. Input torrents have already passed the run's category/tag filters and
-// content dedup, so groups inherit the run scoping. packSource is the
-// instance's full torrent list: a seeded pack outside the run scope must still
-// suppress its group, or the search re-downloads a pack the user already has.
-// copyAddedOn gives the added time of the newest copy of a deduplicated
-// episode, which dates the group for a scheduled run.
-func (s *Service) buildEnsembleSeasonCandidates(torrents, packSource []*qbt.Torrent, copyAddedOn map[string]int64) []*qbt.Torrent {
-	type groupInfo struct {
-		displayTitle string
-		episodes     map[int]struct{}
-		addedOn      int64
-	}
-	groups := make(map[ensembleGroupKey]*groupInfo)
-	packs := make(map[ensembleGroupKey]struct{})
+type ensembleGroup struct {
+	displayTitle string
+	episodes     map[int]struct{}
+	addedOn      int64
+}
 
-	// Any seeded or downloading pack suppresses its group; progress does not
-	// matter because the pack's presence already makes a search pointless.
-	for _, pack := range packSource {
-		release := s.releaseCache.Parse(pack.Name)
-		if !isTVSeasonPack(release) {
-			continue
-		}
-		// A multi-episode range ("S01E01E02") parses as a pack but is not the
-		// season: owning a two-parter must not cancel the season search.
-		if releases.IsEpisodeRange(release) {
-			continue
-		}
-		key := ensembleGroupKey{
-			normalizedTitle: s.stringNormalizer.Normalize(release.Title),
-			season:          release.Series,
-		}
-		if key.normalizedTitle != "" {
-			packs[key] = struct{}{}
-		}
-	}
-
-	for _, torrent := range torrents {
-		if s.sourceGate().check(torrent, sourceFilter{}) != sourcePass {
-			continue
-		}
-		release := s.releaseCache.Parse(torrent.Name)
-		isRange := releases.IsEpisodeRange(release)
-		if !isTVEpisode(release) && !isRange {
-			continue
-		}
-		key := ensembleGroupKey{
-			normalizedTitle: s.stringNormalizer.Normalize(release.Title),
-			season:          release.Series,
-		}
-		if key.normalizedTitle == "" {
-			continue
-		}
-		group := groups[key]
-		if group == nil {
-			group = &groupInfo{episodes: make(map[int]struct{})}
-			groups[key] = group
-		}
-		if group.displayTitle == "" {
-			group.displayTitle = release.Title
-		}
-		group.addedOn = max(group.addedOn, torrent.AddedOn, copyAddedOn[torrent.Hash])
-		if isRange {
-			// A range counts each episode it names toward the group.
-			for _, se := range release.SeriesEpisodes() {
-				if se[0] == release.Series {
-					group.episodes[se[1]] = struct{}{}
-				}
-			}
-		} else {
-			group.episodes[release.Episode] = struct{}{}
-		}
-	}
+func (s *Service) buildEnsembleSeasonCandidates(ctx context.Context, instanceID int, torrents, packSource []*qbt.Torrent, copyAddedOn map[string]int64) []*qbt.Torrent {
+	groups := s.ensembleEpisodeGroups(instanceID, torrents, copyAddedOn)
+	packs := s.seededSeasonPacks(ctx, instanceID, packSource, groups)
 
 	virtual := make([]*qbt.Torrent, 0, len(groups))
 	for key, group := range groups {
@@ -182,8 +99,7 @@ func (s *Service) buildEnsembleSeasonCandidates(torrents, packSource []*qbt.Torr
 			Hash:     ensembleSeasonPseudoHash(key),
 			Name:     name,
 			Progress: 1.0,
-			// The newest episode dates the group for a scheduled run.
-			AddedOn: group.addedOn,
+			AddedOn:  group.addedOn,
 		})
 	}
 
@@ -193,22 +109,109 @@ func (s *Service) buildEnsembleSeasonCandidates(torrents, packSource []*qbt.Torr
 	return virtual
 }
 
-// processEnsembleSeasonCandidate searches trackers for a season pack matching
-// a virtual episode-group entry and feeds admitted candidates through the
-// regular apply path, where the season-pack diversion assembles them from
-// local episodes. Admission is name-level only (show + season + is-pack): the
-// virtual entry has no meaningful size, and the assembly pipeline's per-file
-// coverage check is the real gate.
+func (s *Service) seededSeasonPacks(ctx context.Context, instanceID int, packSource []*qbt.Torrent, groups map[ensembleGroupKey]*ensembleGroup) map[ensembleGroupKey]struct{} {
+	var ambiguous []*qbt.Torrent
+	packs := make(map[ensembleGroupKey]struct{})
+	for _, pack := range packSource {
+		release := s.releaseCache.Parse(pack.Name)
+		if !isTVSeasonPack(release) {
+			continue
+		}
+		if releases.IsEpisodeRange(release) {
+			continue
+		}
+		key := ensembleGroupKey{
+			normalizedTitle: s.stringNormalizer.Normalize(release.Title),
+			season:          release.Series,
+		}
+		if group := groups[key]; group == nil || len(group.episodes) < ensembleMinEpisodes {
+			continue
+		}
+		if releases.SeasonNeedsFiles(release) {
+			ambiguous = append(ambiguous, pack)
+			continue
+		}
+		packs[key] = struct{}{}
+	}
+	if len(ambiguous) == 0 {
+		return packs
+	}
+	reads := s.readLocalTorrents(ctx, instanceID, slices.Values(ambiguous))
+	for _, pack := range ambiguous {
+		read := reads.read(s.matcher(), instanceID, pack)
+		if read.season == nil || !read.season.ConfirmedPack() {
+			continue
+		}
+		key := ensembleGroupKey{normalizedTitle: s.stringNormalizer.Normalize(read.release.Title), season: read.release.Series}
+		if group := groups[key]; group != nil && group.coveredBy(read.season) {
+			packs[key] = struct{}{}
+		}
+	}
+	return packs
+}
+
+func (g *ensembleGroup) coveredBy(episodes *releases.SeasonRead) bool {
+	for ep := range g.episodes {
+		if !episodes.Contains(ep) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) ensembleEpisodeGroups(instanceID int, torrents []*qbt.Torrent, copyAddedOn map[string]int64) map[ensembleGroupKey]*ensembleGroup {
+	groups := make(map[ensembleGroupKey]*ensembleGroup)
+	for _, torrent := range torrents {
+		if s.sourceGate().check(instanceID, torrent, sourceFilter{}) != sourcePass {
+			continue
+		}
+		release := s.releaseCache.Parse(torrent.Name)
+		isRange := releases.IsEpisodeRange(release)
+		if !isTVEpisode(release) && !isRange {
+			continue
+		}
+		key := ensembleGroupKey{
+			normalizedTitle: s.stringNormalizer.Normalize(release.Title),
+			season:          release.Series,
+		}
+		if key.normalizedTitle == "" {
+			continue
+		}
+		group := groups[key]
+		if group == nil {
+			group = &ensembleGroup{episodes: make(map[int]struct{})}
+			groups[key] = group
+		}
+		if group.displayTitle == "" {
+			group.displayTitle = release.Title
+		}
+		group.addedOn = max(group.addedOn, torrent.AddedOn, copyAddedOn[torrent.Hash])
+		group.addEpisodes(release, isRange)
+	}
+	return groups
+}
+
+func (g *ensembleGroup) addEpisodes(release *rls.Release, isRange bool) {
+	if !isRange {
+		g.episodes[release.Episode] = struct{}{}
+		return
+	}
+	for _, se := range release.SeriesEpisodes() {
+		if se[0] == release.Series {
+			g.episodes[se[1]] = struct{}{}
+		}
+	}
+}
+
 func (s *Service) processEnsembleSeasonCandidate(ctx context.Context, state *searchRunState, torrent *qbt.Torrent, processedAt time.Time) (bool, error) {
 	key, ok := parseEnsembleSeasonPseudoHash(torrent.Hash)
 	if !ok {
-		// Unreachable: every queued pseudo-hash is minted by ensembleSeasonPseudoHash.
 		log.Debug().Str("hash", torrent.Hash).Msg("[CROSSSEED-ENSEMBLE] Unparseable ensemble candidate")
 		return false, nil
 	}
 
-	if state.opts.DisableTorznab || len(state.resolvedTorznabIndexerIDs) == 0 {
-		s.recordEnsembleOutcome(state, torrent, processedAt, models.CrossSeedSearchResultStatusSkipped, noEligibleIndexersSkipReason)
+	if state.gazelleOnly() {
+		s.recordEnsembleOutcome(ctx, state, torrent, processedAt, runresult.NoSite, "season pack searches require a Torznab indexer")
 		return false, nil
 	}
 
@@ -236,12 +239,10 @@ func (s *Service) processEnsembleSeasonCandidate(ctx context.Context, state *sea
 			return false, ctx.Err()
 		}
 		if errors.Is(err, errSearchTimedOut) {
-			s.recordEnsembleOutcome(state, torrent, processedAt, models.CrossSeedSearchResultStatusSkipped, "search timed out")
+			s.recordEnsembleOutcome(ctx, state, torrent, processedAt, runresult.SearchTimedOut, err.Error())
 			return true, nil
 		}
-		s.recordEnsembleOutcome(state, torrent, processedAt, models.CrossSeedSearchResultStatusFailed, fmt.Sprintf("search failed: %v", err))
-		// As for a torrent, a sent search counts also when it failed: the run
-		// waits the interval, and a scheduled run counts it toward its cap.
+		s.recordEnsembleOutcome(ctx, state, torrent, processedAt, runresult.SearchFailed, err.Error())
 		return true, err
 	}
 	if answered {
@@ -258,9 +259,6 @@ func (s *Service) processEnsembleSeasonCandidate(ctx context.Context, state *sea
 	return true, nil
 }
 
-// applyEnsembleSearchResults admits season-pack results for an ensemble group
-// and attempts each admitted candidate through the regular apply path until
-// one is added or the attempt cap is reached.
 func (s *Service) applyEnsembleSearchResults(ctx context.Context, state *searchRunState, torrent *qbt.Torrent, key ensembleGroupKey, query string, resp *jackett.SearchResponse, processedAt time.Time) {
 	admitted := 0
 	successCount := 0
@@ -268,26 +266,15 @@ func (s *Service) applyEnsembleSearchResults(ctx context.Context, state *searchR
 	indexerAdds := make(map[int]int)
 	indexerFails := make(map[int]int)
 	attemptedNames := make(map[string]struct{})
+	skips := make(map[string]struct{})
 
 	for _, res := range resp.Results {
 		if !s.ensemblePackAdmissible(res.Title, key) {
 			continue
 		}
-		// The same pack circulates under one name with a distinct GUID per
-		// indexer; retrying an identical name from another indexer fails the
-		// same way and must not consume another cap slot.
 		normName := canonicalReleaseNameKey(res.Title)
-		if _, dup := attemptedNames[normName]; dup {
-			continue
-		}
-		attemptedNames[normName] = struct{}{}
-		hashes := torrentSearchResultInfoHashes(res.InfoHashV1, res.InfoHashV2)
-		if len(hashes) > 0 && s.syncManager != nil {
-			if _, exists, hashErr := s.syncManager.HasTorrentByAnyHash(ctx, state.opts.InstanceID, hashes); hashErr == nil && exists {
-				continue
-			}
-		}
-		if s.seasonPackFailCooldownActive(ctx, res.Title, time.Duration(state.opts.CooldownMinutes)*time.Minute) {
+		if reason := s.ensembleListingSkip(ctx, state.opts.InstanceID, res, attemptedNames, normName); reason != "" {
+			skips[reason] = struct{}{}
 			continue
 		}
 
@@ -298,23 +285,25 @@ func (s *Service) applyEnsembleSearchResults(ctx context.Context, state *searchR
 
 		match := torrentSearchResultFromJackett(res, "season pack from seeded episodes", 0, searchDecisionProvenance{Class: searchCandidateClassStrict})
 		attemptResult, attemptErr := s.executeCrossSeedSearchAttempt(ctx, state.opts.InstanceID, state.opts.triggerDefaults, torrent, match, processedAt)
-		if attemptResult != nil {
-			switch attemptResult.Status {
-			case models.CrossSeedSearchResultStatusAdded:
-				s.searchMu.Lock()
-				state.run.CrossSeedsAdded++
-				s.searchMu.Unlock()
-				successCount++
-				indexerAdds[match.IndexerID]++
-			case models.CrossSeedSearchResultStatusFailed:
-				failedAttempt = true
-				indexerFails[match.IndexerID]++
-			case models.CrossSeedSearchResultStatusSkipped:
-				// harmless no-add (e.g. already exists); falls through to the
-				// skipped outcome below
-			}
-			s.appendSearchResult(state, *attemptResult)
+		if attemptResult.seasonPackHold != "" {
+			skips[attemptResult.seasonPackHold] = struct{}{}
+			delete(attemptedNames, normName)
+			admitted--
+			continue
 		}
+		switch attemptResult.Status {
+		case models.CrossSeedSearchResultStatusAdded:
+			s.searchMu.Lock()
+			state.run.CrossSeedsAdded++
+			s.searchMu.Unlock()
+			successCount++
+			indexerAdds[match.IndexerID]++
+		case models.CrossSeedSearchResultStatusFailed:
+			failedAttempt = true
+			indexerFails[match.IndexerID]++
+		case models.CrossSeedSearchResultStatusSkipped:
+		}
+		s.appendSearchAttempt(ctx, state, attemptResult.CrossSeedSearchResult, attemptResult.recheck)
 		if attemptErr != nil {
 			failedAttempt = true
 			indexerFails[match.IndexerID]++
@@ -335,31 +324,67 @@ func (s *Service) applyEnsembleSearchResults(ctx context.Context, state *searchR
 		Msg("[CROSSSEED-ENSEMBLE] Season pack search completed")
 
 	if admitted == 0 {
-		s.recordEnsembleOutcome(state, torrent, processedAt, models.CrossSeedSearchResultStatusSkipped, "no season pack candidates")
+		s.recordEnsembleOutcome(ctx, state, torrent, processedAt, runresult.NoMatch, ensembleMissDetail(resp, skips))
 		return
 	}
-	s.finishSearchCandidate(state, successCount, failedAttempt)
+	s.finishSearchCandidate(ctx, state, successCount, failedAttempt)
+}
+
+func ensembleMissDetail(resp *jackett.SearchResponse, skips map[string]struct{}) string {
+	if len(resp.Results) == 0 {
+		return (&SearchDecisionTrace{}).noMatchDetail(resp.Partial)
+	}
+	if len(skips) == 0 {
+		return "no pack for this series and season"
+	}
+	return strings.Join(slices.Sorted(maps.Keys(skips)), " · ")
+}
+
+var releaseNameKeyRe = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+
+func canonicalReleaseNameKey(name string) string {
+	return releaseNameKeyRe.ReplaceAllString(strings.ToLower(name), "")
+}
+
+func (s *Service) ensembleListingSkip(ctx context.Context, instanceID int, res jackett.SearchResult, attemptedNames map[string]struct{}, normName string) string {
+	if _, dup := attemptedNames[normName]; dup {
+		return "duplicate listing"
+	}
+	if hashes := torrentSearchResultInfoHashes(res.InfoHashV1, res.InfoHashV2); len(hashes) > 0 {
+		if _, exists, hashErr := s.syncManager.HasTorrentByAnyHash(ctx, instanceID, hashes); hashErr == nil && exists {
+			attemptedNames[normName] = struct{}{}
+			return "season pack already in qBittorrent"
+		}
+	}
+	if hold, waits := s.cooldowns.wait(ctx, s.listingSeasonPack(ctx, res.Title, res.InfoHashV1, res.InfoHashV2, []int{instanceID})); waits {
+		if hold.scope != models.SeasonPackCooldownTorrent {
+			attemptedNames[normName] = struct{}{}
+		}
+		return ensembleHoldReason(hold.forGood, false)
+	}
+	attemptedNames[normName] = struct{}{}
+	return ""
+}
+
+func ensembleHoldReason(forGood, blocked bool) string {
+	if blocked {
+		return "season pack on the blocklist"
+	}
+	if forGood {
+		return "season pack skipped after a failed add"
+	}
+	return "season pack in cooldown"
 }
 
 func (s *Service) ensemblePackAdmissible(title string, key ensembleGroupKey) bool {
-	candidate := s.releaseCache.Parse(title)
-	// A multi-season range pack can never assemble from one season's
-	// episodes; admitting one is a guaranteed wasted download.
-	return isTVSeasonPack(candidate) &&
+	candidate := s.matcher().readName(title)
+	return isTVSeasonPack(candidate.release) && !candidate.unresolvedSeason() &&
 		!isSeasonRangePack(title) &&
-		s.stringNormalizer.Normalize(candidate.Title) == key.normalizedTitle &&
-		(key.season == 0 || candidate.Series == key.season)
+		s.stringNormalizer.Normalize(candidate.release.Title) == key.normalizedTitle &&
+		(key.season == 0 || candidate.release.Series == key.season)
 }
 
-// recordEnsembleOutcome appends a summary result row for an ensemble candidate
-// that produced no per-attempt rows, bumping the matching run counter.
-func (s *Service) recordEnsembleOutcome(state *searchRunState, torrent *qbt.Torrent, processedAt time.Time, status models.CrossSeedSearchResultStatus, message string) {
-	s.appendSearchResult(state, models.CrossSeedSearchResult{
-		TorrentHash: torrent.Hash,
-		TorrentName: torrent.Name,
-		Status:      status,
-		Message:     message,
-		ProcessedAt: processedAt,
-	})
-	s.finishSearchCandidate(state, 0, status == models.CrossSeedSearchResultStatusFailed)
+func (s *Service) recordEnsembleOutcome(ctx context.Context, state *searchRunState, torrent *qbt.Torrent, processedAt time.Time, reason runresult.Reason, detail string) {
+	s.appendSearchResult(ctx, state, candidateResult(torrent, reason, detail, processedAt))
+	s.finishSearchCandidate(ctx, state, 0, reason.Class() == ClassFailed)
 }

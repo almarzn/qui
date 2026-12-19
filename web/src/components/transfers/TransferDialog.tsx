@@ -3,177 +3,183 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { Badge } from "@/components/ui/badge"
+import { DialogActions } from "@/components/kit/DialogActions"
+import { FormPlaceholder } from "@/components/kit/Placeholder"
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
+import { SectionError } from "@/components/kit/Section"
 import { Button } from "@/components/ui/button"
 import { BetaBadge } from "@/components/transfers/BetaBadge"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { LoadingNote } from "@/components/ui/loading-note"
+import { Skeleton } from "@/components/ui/skeleton"
 import { TruncatedText } from "@/components/ui/truncated-text"
 import { useDebounce } from "@/hooks/useDebounce"
 import { useInstances } from "@/hooks/useInstances"
-import { useMediaQuery } from "@/hooks/useMediaQuery"
+import { BELOW_LG_QUERY, NARROW_PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery"
+import { useIncognito } from "@/lib/incognito"
 import { transfersApi, type TransferRequest, type TransferSummary } from "@/lib/transfers-api"
+import type { TransferAfter } from "@/types"
 import { cn, formatBytes } from "@/lib/utils"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useNavigate } from "@tanstack/react-router"
 import { AlertTriangle, ChevronDown, Info, Loader2, ShieldCheck } from "lucide-react"
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { TransferForm } from "./TransferForm"
-import { emptyTransferForm, transferRequestOf, type TransferFormValue } from "./transfer-form-value"
+import { transferRequestOf } from "./transfer-form-value"
 import { TransferHints } from "./TransferHints"
-import { useIncognitoDisplay } from "./use-incognito-display"
+import { MemberList } from "./TransferMemberList"
 import { useInstanceName } from "./use-instance-name"
+import { useTransferDefaultsForm } from "./use-transfer-defaults"
 
 interface TransferDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** The Transfer of this dialog started. The list clears its selection, as it does after a delete. */
   onStarted: () => void
   sourceInstanceId: number
   hash: string
   name: string
 }
 
-/** Below Tailwind's lg width, the summary sits below the form, out of view, so its figures sit next to Start. */
-const STACKED_QUERY = "(max-width: 1023px)"
-
-/** Below Tailwind's sm width, the footer is a column, and each line of it takes a line from the form. */
-const PHONE_QUERY = "(max-width: 639px)"
-
-/** The fade at the lower edge of a scroll area that has more below. */
 const fadeBelow = "[mask-image:linear-gradient(to_bottom,black_calc(100%-2.5rem),transparent)]"
 
-/** The Transfer dialog: the fields of the Transfer, and the summary of what Start does. */
 export function TransferDialog({ open, onOpenChange, onStarted, sourceInstanceId, hash, name }: TransferDialogProps) {
   const { t } = useTranslation("transfers")
-  const display = useIncognitoDisplay()
+  const incognito = useIncognito()
   const instanceName = useInstanceName()
-  const shownName = display.name({ hash, name })
+  const shownName = incognito.torrentName({ hash, name })
   const queryClient = useQueryClient()
-  const stacked = useMediaQuery(STACKED_QUERY)
+  const navigate = useNavigate()
+  const stacked = useMediaQuery(BELOW_LG_QUERY)
   const { instances } = useInstances()
   const targets = useMemo(() => instances?.filter(instance => instance.id !== sourceInstanceId), [instances, sourceInstanceId])
-  const [value, setValue] = useState<TransferFormValue>(emptyTransferForm)
+  const { value, base, setValue, ready, failed } = useTransferDefaultsForm(targets)
   const request = useMemo(() => transferRequestOf(value, sourceInstanceId, hash), [value, sourceInstanceId, hash])
   const debounced = useDebounce(request, 400)
 
+  const startingRef = useRef(false)
+
+  const start = useMutation({
+    mutationFn: (req: TransferRequest) => transfersApi.start(req),
+    onSuccess: () => {
+      toast.success(t("dialog.started", { name: shownName }), {
+        action: { label: t("dialog.showTransfers"), onClick: () => void navigate({ to: "/transfers" }) },
+      })
+      void queryClient.invalidateQueries({ queryKey: ["transfers", "list"] })
+    },
+    onError: (error: Error) => toast.error(t("actions.failed", { message: incognito.reason(error.message) })),
+    onSettled: () => {
+      startingRef.current = false
+    },
+  })
+
   const summary = useQuery({
     queryKey: ["transfers", "summary", debounced],
-    // The request stays with its summary: the summary of the last form shows while the next one loads.
     queryFn: async () => ({ request: debounced!, summary: await transfersApi.summary(debounced!) }),
     enabled: open && debounced !== null,
     retry: false,
     placeholderData: keepPreviousData,
   })
 
-  const start = useMutation({
-    mutationFn: (req: TransferRequest) => transfersApi.start(req),
-    onSuccess: () => {
-      toast.success(t("dialog.started", { name: shownName }))
-      void queryClient.invalidateQueries({ queryKey: ["transfers", "list"] })
-    },
-    onError: (error: Error) => toast.error(t("actions.failed", { message: display.text(error.message) })),
-  })
-
-  // The answer of a start closes only the dialog that sent it. A dialog that the user closed before the answer is
-  // gone, and the close would hit the dialog that the user opened next.
   const closeAfterStart = () => {
     onStarted()
     onOpenChange(false)
-    setValue(emptyTransferForm)
+    setValue(null)
   }
 
-  // Start sends the request that the summary shows, once that summary is in, also while the browser is offline and
-  // the next summary waits.
+  const handleStart = () => {
+    if (!request || startingRef.current) return
+    startingRef.current = true
+    start.mutate(request, { onSuccess: closeAfterStart })
+  }
+
   const settled = request !== null && JSON.stringify(request) === JSON.stringify(debounced)
   const current = settled && summary.isSuccess && !summary.isFetching && !summary.isPlaceholderData
-  const canStart = current && !start.isPending
 
   let state: SummaryState
   if (request === null) state = { kind: "pickTarget" }
-  else if (summary.isError) state = { kind: "refused", message: display.text(summary.error.message) }
-  else if (summary.data) state = { kind: "summary", summary: summary.data.summary, current, targetInstanceId: summary.data.request.targetInstanceId }
+  else if (summary.isError) state = { kind: "refused", message: incognito.reason(summary.error.message) }
+  else if (summary.data) state = { kind: "summary", summary: summary.data.summary, current, sourceInstanceId, targetInstanceId: summary.data.request.targetInstanceId, after: summary.data.request.after }
   else state = { kind: "loading" }
 
   const warnings: string[] = []
   if (state.kind === "summary") {
     const { free, freeKnown, bytes, noFileAccess, stayOnSource } = state.summary
     const names = { source: instanceName(sourceInstanceId), target: instanceName(state.targetInstanceId) }
-    // At a target with file access, cross-seeds stay only when the user chose the way "Transfer torrent".
     if (stayOnSource > 0) warnings.push(t(noFileAccess ? "summary.crossSeedsStay" : "summary.crossSeedsStayForced", { count: stayOnSource, ...names }))
     if (freeKnown && free < bytes) warnings.push(t("summary.notEnoughSpace"))
     if (noFileAccess) warnings.push(t("summary.noFileAccess", { instance: names.target }))
   }
 
+  const note = (
+    <div className="space-y-1.5">
+      {stacked && <SummaryLine state={state} />}
+      <div className={cn("space-y-1 transition-opacity", state.kind === "summary" && !state.current && "opacity-50")}>
+        {warnings.length > 0 ? <Warnings warnings={warnings} /> : (
+          <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
+            <ShieldCheck className="mt-px size-3.5 shrink-0" aria-hidden />
+            <span>{t("dialog.verified")}</span>
+          </p>
+        )}
+      </div>
+    </div>
+  )
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      {/* The frame of the Add torrent dialog: the top stays in place, so a phone keyboard does not push the title off. */}
-      <DialogContent className="flex max-h-[90dvh] w-full max-w-[95vw] flex-col gap-0 p-0 !top-[5dvh] !translate-y-0 sm:!top-[7.5dvh] sm:max-h-[85dvh] sm:max-w-2xl lg:max-w-5xl">
-        <DialogHeader className="flex-shrink-0 border-b px-5 pt-5 pb-3 pr-12 text-left sm:px-6">
-          <DialogTitle className="flex items-center gap-2">{t("dialog.title")}<BetaBadge /></DialogTitle>
-          <DialogDescription className="[overflow-wrap:anywhere]"><TruncatedText wrap className="line-clamp-2">{shownName}</TruncatedText></DialogDescription>
-        </DialogHeader>
-
-        <ScrollBody>
-          <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
-            <TransferForm value={value} onChange={setValue} targets={targets} />
-            {stacked ? (
-              <SummaryTorrents state={state} hash={hash} />
-            ) : (
-              <div className="relative min-h-[28rem]">
-                <SummaryPanel state={state} hash={hash} className="absolute inset-0" />
-              </div>
-            )}
+    <ResponsiveDialog
+      kind="form"
+      size="xl"
+      open={open}
+      onOpenChange={onOpenChange}
+      dismissible={!start.isPending}
+      onOpenAutoFocus={focusDialog}
+      title={<span className="flex items-center gap-2">{t("dialog.title")}<BetaBadge /></span>}
+      description={<TruncatedText wrap className="line-clamp-2">{shownName}</TruncatedText>}
+      footer={(
+        <DialogActions note={note}>
+          <Button variant="outline" disabled={start.isPending} onClick={() => onOpenChange(false)}>{t("dialog.cancel")}</Button>
+          <Button
+            className="sm:min-w-36"
+            disabled={!current}
+            pending={start.isPending}
+            onClick={handleStart}
+          >
+            {start.isPending ? t("dialog.starting") : t("dialog.start")}
+          </Button>
+        </DialogActions>
+      )}
+    >
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
+        {ready ? <TransferForm value={value} onChange={setValue} defaults={base} targets={targets} /> : failed.length > 0 ? <SectionError queries={failed} /> : <FormPlaceholder fields={3} />}
+        {stacked ? (
+          <SummaryTorrents state={state} hash={hash} />
+        ) : (
+          <div className="relative min-h-[28rem]">
+            <SummaryPanel state={state} hash={hash} className="absolute inset-0" />
           </div>
-        </ScrollBody>
-
-        <div className="flex flex-shrink-0 flex-col gap-3 border-t bg-background px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:flex-row sm:items-center sm:px-6">
-          <div className="min-w-0 flex-1 space-y-1.5">
-            {stacked && <SummaryLine state={state} />}
-            <div className={cn("space-y-1 transition-opacity", state.kind === "summary" && !state.current && "opacity-50")}>
-              {warnings.length > 0 ? <Warnings warnings={warnings} /> : (
-                <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-                  <ShieldCheck className="mt-px size-3.5 shrink-0" aria-hidden />
-                  <span>{t("dialog.verified")}</span>
-                </p>
-              )}
-            </div>
-          </div>
-          <div className="flex gap-2 sm:justify-end">
-            <Button variant="outline" className="h-11 px-5 sm:h-10" onClick={() => onOpenChange(false)}>{t("dialog.cancel")}</Button>
-            <Button className="h-11 flex-1 sm:h-10 sm:min-w-36 sm:flex-none" disabled={!canStart} onClick={() => request && start.mutate(request, { onSuccess: closeAfterStart })}>
-              {start.isPending && <Loader2 className="animate-spin" aria-hidden />}
-              {start.isPending ? t("dialog.starting") : t("dialog.start")}
-            </Button>
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
+        )}
+      </div>
+    </ResponsiveDialog>
   )
 }
 
-/** The scroll area of the dialog. On a phone the form is longer than the dialog, so a fade shows that a field sits below. */
-function ScrollBody({ children }: { children: ReactNode }) {
-  const body = useRef<HTMLDivElement>(null)
-  const more = useMoreBelow(body, null)
-  return <div ref={body} className={cn("min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6", more && fadeBelow)}>{children}</div>
+function focusDialog(event: Event) {
+  event.preventDefault()
+  if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus()
 }
 
 type SummaryState =
   | { kind: "pickTarget" }
   | { kind: "loading" }
   | { kind: "refused"; message: string }
-  /** `current` is false while the summary of an older form shows and the next one loads. */
-  | { kind: "summary"; summary: TransferSummary; current: boolean; targetInstanceId: number }
+  | { kind: "summary"; summary: TransferSummary; current: boolean; sourceInstanceId: number; targetInstanceId: number; after: TransferAfter }
 
 interface FigureItem {
   label: string
-  /** Undefined before a summary exists. */
   text?: string
   tone?: "warning"
 }
 
-/** The figures of the summary. Every state has the same four labels, so the figures keep their place. */
 function useFigures(state: SummaryState): FigureItem[] {
   const { t } = useTranslation("transfers")
   const shown = state.kind === "summary" ? state.summary : null
@@ -192,9 +198,8 @@ function useFigures(state: SummaryState): FigureItem[] {
 
 const loadingOf = (state: SummaryState) => state.kind === "loading" || (state.kind === "summary" && !state.current)
 const dimOf = (state: SummaryState) => state.kind === "summary" && !state.current && "opacity-50"
-const warningTone = "text-amber-600 dark:text-amber-400"
+const warningTone = "text-warning"
 
-/** What Start would start, beside the form. A fade shows when more torrents sit below. */
 function SummaryPanel({ state, hash, className }: { state: SummaryState; hash: string; className?: string }) {
   const { t } = useTranslation("transfers")
   const figures = useFigures(state)
@@ -215,11 +220,11 @@ function SummaryPanel({ state, hash, className }: { state: SummaryState; hash: s
         {loading && <Planning />}
       </div>
 
-      <dl className={cn("grid grid-cols-2 gap-x-4 gap-y-3 px-4 pt-3 pb-4 transition-opacity", dim)}>
+      <dl className={cn("grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-3 px-4 pt-3 pb-4 transition-opacity", dim)}>
         {figures.map(({ label, text, tone }) => (
           <div key={label} className="min-w-0">
             <dt className="text-xs text-muted-foreground">{label}</dt>
-            <dd className={cn("mt-0.5 truncate text-sm font-medium leading-5 tabular-nums", tone === "warning" && warningTone)}>
+            <dd className={cn("mt-0.5 text-sm font-medium leading-5 tabular-nums text-pretty", tone === "warning" && warningTone)}>
               <FigureValue state={state} text={text} skeleton="block h-5 w-16" />
             </dd>
           </div>
@@ -238,9 +243,9 @@ function SummaryPanel({ state, hash, className }: { state: SummaryState; hash: s
       >
         {state.kind === "pickTarget" && <p className="text-muted-foreground">{t("summary.pickTarget")}</p>}
         {state.kind === "loading" && (
-          <div className="space-y-2" aria-hidden>
-            <span className="block h-4 w-4/5 animate-pulse rounded bg-muted" />
-            <span className="block h-4 w-3/5 animate-pulse rounded bg-muted" />
+          <div className="space-y-2">
+            <Skeleton className="h-4 w-4/5 rounded bg-muted" />
+            <Skeleton className="h-4 w-3/5 rounded bg-muted" />
           </div>
         )}
         {state.kind === "refused" && <p role="alert" className="text-destructive">{t("summary.refused", { message: state.message })}</p>}
@@ -250,21 +255,17 @@ function SummaryPanel({ state, hash, className }: { state: SummaryState; hash: s
   )
 }
 
-/** The figures next to Start, in two rows at every width, so the footer keeps its height while they load. */
 function SummaryLine({ state }: { state: SummaryState }) {
   const { t } = useTranslation("transfers")
-  // The toggle below the form counts the torrents, so the line leaves them out.
   const [, way, size, free] = useFigures(state)
   const loading = loadingOf(state)
 
   if (state.kind === "pickTarget") return <p className="min-h-[2.125rem] text-xs text-muted-foreground">{t("summary.pickTarget")}</p>
   if (state.kind === "refused") {
-    // The reason shows in full: it says why Start does not work.
     return <p role="alert" className="min-h-[2.125rem] text-xs text-destructive [overflow-wrap:anywhere]">{t("summary.refused", { message: state.message })}</p>
   }
   return (
     <section aria-label={t("summary.title")} aria-busy={loading} className="flex min-h-[2.125rem] items-start gap-2">
-      {/* Size and free space take fixed halves, and the spinner has its own place, so no value moves when the summary loads. */}
       <dl className={cn("grid min-w-0 flex-1 grid-cols-2 gap-x-4 gap-y-0.5 text-xs leading-4 transition-opacity", dimOf(state))}>
         {[size, free].map(({ label, text, tone }) => (
           <div key={label} className="flex min-w-0 items-baseline gap-1">
@@ -286,10 +287,6 @@ function SummaryLine({ state }: { state: SummaryState }) {
   )
 }
 
-/**
- * The notes and the torrents of the summary below the form, on a narrow screen. The torrents open on a tap, so the
- * dialog keeps its height while the summary loads.
- */
 function SummaryTorrents({ state, hash }: { state: SummaryState; hash: string }) {
   const { t } = useTranslation("transfers")
   const [open, setOpen] = useState(false)
@@ -310,7 +307,7 @@ function SummaryTorrents({ state, hash }: { state: SummaryState; hash: string })
       >
         <span className="font-medium">{t("summary.torrents")}</span>
         <span className="flex items-center gap-2 tabular-nums text-muted-foreground">
-          {state.kind === "loading" ? <span className="block h-4 w-6 animate-pulse rounded bg-muted" /> : count ?? "—"}
+          {state.kind === "loading" ? <LoadingNote pulse aria-hidden="true" className="block h-4 w-6 rounded bg-muted" /> : count ?? "—"}
           <ChevronDown aria-hidden className={cn("size-4 transition-transform", open && shown && "rotate-180")} />
         </span>
       </button>
@@ -325,49 +322,54 @@ function SummaryTorrents({ state, hash }: { state: SummaryState; hash: string })
 
 function SummaryNotes({ state, className }: { state: SummaryState; className?: string }) {
   const { t } = useTranslation("transfers")
+  const instanceName = useInstanceName()
+  const incognito = useIncognito()
   const shown = state.kind === "summary" ? state.summary : null
-  if (!shown || (shown.freeKnown && shown.hints.length === 0)) return null
+  if (!shown || (shown.freeKnown && shown.hints.length === 0 && shown.newCategories.length === 0 && shown.crossSeedsLeft === 0 && shown.linkedFiles === 0)) return null
   return (
     <div className={cn("space-y-1.5", className)}>
+      {state.kind === "summary" && crossSeedsLeftNotes(state.summary, state.after).map(note => (
+        <Note key={note.key}>{t(note.key, { count: note.count, source: instanceName(state.sourceInstanceId) })}</Note>
+      ))}
+      {shown.linkedFiles > 0 && state.kind === "summary" && (
+        <Note>{t("summary.linkedFiles", { count: shown.linkedFiles, target: instanceName(state.targetInstanceId) })}</Note>
+      )}
+      {shown.newCategories.length > 0 && state.kind === "summary" && (
+        <Note>{t("summary.newCategories", {
+          count: shown.newCategories.length,
+          instance: instanceName(state.targetInstanceId),
+          categories: shown.newCategories.map(incognito.category).join(", "),
+        })}</Note>
+      )}
       {!shown.freeKnown && <Note>{t("summary.freeUnknown")}</Note>}
       <TransferHints hints={shown.hints} />
     </div>
   )
 }
 
-/** The torrents of the summary. A cross-seed of another target goes to its Cross-seed instance. */
-function MemberList({ summary, hash, targetInstanceId }: { summary: TransferSummary; hash: string; targetInstanceId: number }) {
-  const { t } = useTranslation("transfers")
-  const instanceName = useInstanceName()
-  const display = useIncognitoDisplay()
-  return (
-    <ul className="space-y-1.5 text-sm">
-      {summary.members.map(member => (
-        <li key={member.hash} className="flex items-start gap-2">
-          <span className="min-w-0 flex-1 text-xs leading-5 [overflow-wrap:anywhere]">{display.name(member)}</span>
-          {member.targetInstanceId !== targetInstanceId ? (
-            <Badge variant="outline" className="shrink-0 font-normal">{t("summary.crossSeedInstance", { instance: instanceName(member.targetInstanceId) })}</Badge>
-          ) : member.hash !== hash && (
-            <Badge variant="secondary" className="shrink-0 font-normal">{t("summary.crossSeed")}</Badge>
-          )}
-        </li>
-      ))}
-    </ul>
-  )
+function crossSeedsLeftNotes(summary: TransferSummary, after: TransferAfter) {
+  const { crossSeedsLeft: left, crossSeedsLeftAtPath: atPath } = summary
+  if (left === 0) return []
+  if (after !== "removeWithFiles") return [{ key: "summary.crossSeedsLeft", count: left } as const]
+  const notes = []
+  const linked = left - atPath
+  if (linked > 0) notes.push({ key: "summary.crossSeedsLeftLinked", count: linked } as const)
+  if (atPath > 0) notes.push({ key: "summary.crossSeedsLeftAtPath", count: atPath } as const)
+  return notes
 }
 
 function FigureValue({ state, text, skeleton }: { state: SummaryState; text?: string; skeleton: string }) {
-  if (state.kind === "loading") return <span className={cn("animate-pulse rounded bg-muted", skeleton)} />
+  if (state.kind === "loading") return <span aria-hidden="true" className={skeleton}><LoadingNote pulse className="block size-full rounded bg-muted" /></span>
   return text ?? <span className="text-muted-foreground">—</span>
 }
 
-function Planning() {
+export function Planning() {
   const { t } = useTranslation("transfers")
   return (
-    <span role="status" className="flex shrink-0 items-center text-muted-foreground">
+    <LoadingNote role="status" className="flex shrink-0 items-center text-muted-foreground">
       <Loader2 className="size-3.5 animate-spin" aria-hidden />
       <span className="sr-only">{t("summary.loading")}</span>
-    </span>
+    </LoadingNote>
   )
 }
 
@@ -380,7 +382,6 @@ function useMoreBelow(ref: RefObject<HTMLElement | null>, content: unknown): boo
     measure()
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure)
     observer?.observe(element)
-    // The content can grow while the element keeps its size.
     if (element.firstElementChild) observer?.observe(element.firstElementChild)
     element.addEventListener("scroll", measure, { passive: true })
     return () => {
@@ -391,13 +392,9 @@ function useMoreBelow(ref: RefObject<HTMLElement | null>, content: unknown): boo
   return more
 }
 
-/**
- * The warnings next to Start. On a phone each warning takes one line until a tap opens them, so the footer leaves
- * the form its room.
- */
-function Warnings({ warnings }: { warnings: string[] }) {
+export function Warnings({ warnings }: { warnings: string[] }) {
   const { t } = useTranslation("transfers")
-  const phone = useMediaQuery(PHONE_QUERY)
+  const phone = useMediaQuery(NARROW_PHONE_QUERY)
   const [open, setOpen] = useState(false)
   const listId = useId()
   const notes = warnings.map(warning => <Note key={warning} tone="warning" oneLine={phone && !open}>{warning}</Note>)
@@ -405,7 +402,6 @@ function Warnings({ warnings }: { warnings: string[] }) {
   return (
     <div className="relative flex items-start gap-2">
       <div id={listId} className="min-w-0 flex-1 space-y-1">{notes}</div>
-      {/* The button covers the warnings, so a tap on a warning opens them too. */}
       <button
         type="button"
         aria-expanded={open}
@@ -420,7 +416,7 @@ function Warnings({ warnings }: { warnings: string[] }) {
   )
 }
 
-function Note({ tone, oneLine, children }: { tone?: "warning"; oneLine?: boolean; children: string }) {
+export function Note({ tone, oneLine, children }: { tone?: "warning"; oneLine?: boolean; children: string }) {
   if (tone === "warning") {
     return (
       <p role="alert" className={cn("flex gap-1.5 text-xs", warningTone)}>
@@ -432,7 +428,7 @@ function Note({ tone, oneLine, children }: { tone?: "warning"; oneLine?: boolean
   return (
     <p className="flex gap-1.5 text-xs text-muted-foreground">
       <Info className="mt-px size-3.5 shrink-0" aria-hidden />
-      <span>{children}</span>
+      <span className="text-pretty">{children}</span>
     </p>
   )
 }

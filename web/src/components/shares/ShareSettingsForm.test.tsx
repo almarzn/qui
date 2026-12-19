@@ -14,7 +14,6 @@ import "@/i18n"
 import type { ShareSettings } from "@/lib/shares-api"
 import { server } from "@/test/msw/server"
 
-// The settings of a qui that never saved Settings → Shares.
 const defaults: ShareSettings = {
   port: 0,
   publicAddress: "",
@@ -50,12 +49,6 @@ function type(label: string, value: string) {
 }
 
 beforeEach(() => {
-  // The section and its tooltips measure their elements, and jsdom has no ResizeObserver.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
   stored = structuredClone(defaults)
   saved = []
   refuseWith = null
@@ -83,14 +76,18 @@ afterEach(() => {
 })
 
 describe("ShareSettingsForm", () => {
-  it("turns on qui's own tracker with a port, a public address, and trusted proxies", async () => {
+  it("keeps Save off until a value changes, and turns on qui's own tracker with a port, a public address, and trusted proxies", async () => {
     renderForm()
     await screen.findByLabelText("Port")
+    const save = () => screen.getByRole<HTMLButtonElement>("button", { name: "Save" })
+    expect(save().disabled).toBe(true)
+    expect(screen.queryByText("Unsaved changes")).toBeNull()
 
     type("Port", "6969")
     type("Public address", "https://share.example.com")
     type("Trusted proxies", "172.17.0.1\n\n10.0.0.0/8 ")
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    expect(screen.getByText("Unsaved changes")).not.toBeNull()
+    fireEvent.click(save())
 
     await waitFor(() => expect(saved).toHaveLength(1))
     expect(saved[0]).toMatchObject({
@@ -100,6 +97,8 @@ describe("ShareSettingsForm", () => {
       trackerUrl: "",
     })
     expect(await screen.findByText("New Shares use qui's tracker.")).not.toBeNull()
+    await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull())
+    expect(save().disabled).toBe(true)
   })
 
   it("switches to an outside tracker and closes qui's port", async () => {
@@ -140,7 +139,6 @@ describe("ShareSettingsForm", () => {
     })
   })
 
-  // regression: #4242
   it("refuses a port that is not a whole number, and keeps qui's tracker on", async () => {
     stored = { ...defaults, port: 6969, publicAddress: "https://share.example.com", trackerInUse: "own" }
     renderForm()

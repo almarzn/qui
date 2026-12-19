@@ -2,7 +2,6 @@
   "title": "Statistiche",
   "recordingSince": "Registrazione dal {{date}}",
   "notRecording": "qui non ha ancora registrato alcun trasferimento.",
-  "partial": "Periodo parziale",
   "periods": {
     "24h": "24 ore",
     "7d": "7 giorni",
@@ -21,7 +20,6 @@
   "instances": {
     "all": "Tutte le istanze",
     "count_one": "{{count}} istanza",
-    "count_many": "{{count}} istanze",
     "count_other": "{{count}} istanze",
     "removed": "rimossa"
   },
@@ -49,10 +47,8 @@
     "upload": "Upload",
     "download": "Download",
     "other": "Altri",
-    "otherCount": "Altri ({{groups}})",
     "total": "Totale",
     "gap": "Include un’interruzione della registrazione di {{duration}}",
-    "gapLabel": "interruzione {{duration}}",
     "foldedDay": "(giorno intero, UTC)",
     "weekOf": "Settimana dal {{date}}",
     "empty": "Nessun trasferimento in questo periodo."
@@ -72,10 +68,6 @@
     "weekendsDetail": "dell'upload è avvenuto di sabato o di domenica",
     "months": "Upload per mese, per tracker"
   },
-  "groups": {
-    "public": "Pubblico",
-    "noTracker": "Nessun tracker"
-  },
   "errors": {
     "load": "Impossibile caricare le statistiche: {{message}}"
   },
@@ -91,7 +83,7 @@
     "title": "Torrent eliminati",
     "description": "Chi ha eliminato ogni torrent e i valori con cui è terminato. L'eliminazione più recente è la prima.",
     "filters": {
-      "all": "Tutti",
+      "label": "Eliminato da",
       "automation": "Automazioni",
       "user": "Tu",
       "other": "Altro"

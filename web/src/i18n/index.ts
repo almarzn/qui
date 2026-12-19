@@ -4,49 +4,72 @@
  */
 
 import { writeRaw } from "@/lib/client-settings"
-import { spreadsheetPostProcessor } from "@/lib/spreadsheet-disguise"
-import i18n, { type ResourceKey, type ResourceLanguage } from "i18next"
+import { isSpreadsheetDisguiseActive, spreadsheetPostProcessor } from "@/lib/spreadsheet-disguise"
+import i18n, { type BackendModule, type ResourceKey, type ResourceLanguage } from "i18next"
 import { initReactI18next } from "react-i18next"
+import enAuth from "./locales/en/auth.json"
+import enCommon from "./locales/en/common.json"
+import enDashboard from "./locales/en/dashboard.json"
 
-// English is the fallback and is always needed, so bundle it eagerly into the main
-// chunk. Every other language is split into its own lazily-loaded chunk so the main
-// bundle stays small and adding languages does not grow it (keeps the PWA precache
-// happy). See loadLanguageResources / changeLanguage below.
-const enModules = import.meta.glob("./locales/en/*.json", { eager: true, import: "default" }) as Record<string, ResourceKey>
-const lazyLoaders = import.meta.glob("./locales/**/*.json", { import: "default" }) as Record<string, () => Promise<ResourceKey>>
+const lazyLoaders = import.meta.glob<ResourceKey>("./locales/**/*.json", { import: "default" })
 
 function parseLocalePath(path: string): { lng: string, ns: string } | null {
   const match = path.match(/\.\/locales\/([^/]+)\/([^/]+)\.json$/)
   return match ? { lng: match[1], ns: match[2] } : null
 }
 
-const enResources: ResourceLanguage = {}
-for (const [path, module] of Object.entries(enModules)) {
-  const parsed = parseLocalePath(path)
-  if (parsed) enResources[parsed.ns] = module
-}
-
 const namespaceLoaders: Record<string, Record<string, () => Promise<ResourceKey>>> = {}
 for (const [path, loader] of Object.entries(lazyLoaders)) {
   const parsed = parseLocalePath(path)
-  if (parsed && parsed.lng !== "en") {
+  if (parsed) {
     (namespaceLoaders[parsed.lng] ??= {})[parsed.ns] = loader
   }
 }
 
-const loadedLanguages = new Set<string>(["en"])
+const enCoreResources: ResourceLanguage = {
+  common: enCommon,
+  dashboard: enDashboard,
+  auth: enAuth,
+}
 
-async function loadLanguageResources(lng: string): Promise<void> {
-  if (loadedLanguages.has(lng)) return
+const loadedBundles = new Set<string>(["en:common", "en:dashboard", "en:auth"])
+const inflightBundles = new Map<string, Promise<void>>()
+
+async function loadBundle(lng: string, ns: string): Promise<void> {
+  const key = `${lng}:${ns}`
+  if (loadedBundles.has(key)) return
+  const existing = inflightBundles.get(key)
+  if (existing) return existing
+  const loader = namespaceLoaders[lng]?.[ns]
+  if (!loader) {
+    loadedBundles.add(key)
+    return
+  }
+  const task = loader()
+    .then((data) => {
+      i18n.addResourceBundle(lng, ns, data, true, true)
+      loadedBundles.add(key)
+    })
+    .finally(() => {
+      inflightBundles.delete(key)
+    })
+  inflightBundles.set(key, task)
+  return task
+}
+
+export async function ensureNamespaces(nsList: readonly string[], lng = i18n.language): Promise<void> {
+  const targets: Promise<void>[] = []
+  for (const ns of nsList) {
+    targets.push(loadBundle("en", ns))
+    if (lng && lng !== "en") targets.push(loadBundle(lng, ns))
+  }
+  await Promise.allSettled(targets)
+}
+
+export async function loadLanguageResources(lng: string): Promise<void> {
   const loaders = namespaceLoaders[lng]
   if (!loaders) return
-  const bundles = await Promise.all(
-    Object.entries(loaders).map(async ([ns, load]) => [ns, await load()] as const)
-  )
-  for (const [ns, data] of bundles) {
-    i18n.addResourceBundle(lng, ns, data, true, true)
-  }
-  loadedLanguages.add(lng)
+  await Promise.all(Object.keys(loaders).map(ns => loadBundle(lng, ns)))
 }
 
 export const supportedLanguages = ["en", "uk", "zh-CN", "zh-TW", "fr", "de", "cs", "it", "ko", "pt-BR", "ca"] as const
@@ -68,15 +91,13 @@ export const languageNames: Record<AppLanguage, string> = {
 }
 
 function isAppLanguage(value: string | null): value is AppLanguage {
-  return value !== null && supportedLanguages.includes(value as AppLanguage)
+  return value !== null && supportedLanguages.some(lang => lang === value)
 }
 
 function detectBrowserLanguage(): AppLanguage | null {
   const browserLanguages = navigator.languages ?? [navigator.language]
   for (const lang of browserLanguages) {
     if (isAppLanguage(lang)) return lang
-    // Traditional Chinese tags ("zh-Hant", "zh-Hant-TW", "zh-HK", "zh-MO") have no
-    // exact match, and the prefix match below would hand them zh-CN.
     if (/^zh-(hant|hk|mo)\b/i.test(lang)) return "zh-TW"
     const prefix = lang.split("-")[0]
     const match = supportedLanguages.find((s) => s === prefix || s.startsWith(`${prefix}-`))
@@ -96,20 +117,27 @@ function getStoredLanguage(): AppLanguage | null {
 }
 
 function persistLanguage(lng: AppLanguage) {
-  // writeRaw caches locally and queues the server push (issue #2406).
   writeRaw(LANGUAGE_STORAGE_KEY, lng)
 }
 
-// Monotonic token so that rapid language switches can't apply out of order: a slow
-// chunk load for an earlier selection must not overwrite a newer one once it finishes.
 let latestLanguageRequest = 0
+let languageLoading = false
+
+export function isLanguageLoading() {
+  return languageLoading
+}
 
 export async function changeLanguage(lng: AppLanguage) {
   persistLanguage(lng)
   const requestId = ++latestLanguageRequest
-  await loadLanguageResources(lng)
-  if (requestId !== latestLanguageRequest) return
-  return i18n.changeLanguage(lng)
+  languageLoading = true
+  try {
+    await loadLanguageResources(lng)
+    if (requestId !== latestLanguageRequest) return
+    return await i18n.changeLanguage(lng)
+  } finally {
+    if (requestId === latestLanguageRequest) languageLoading = false
+  }
 }
 
 export const namespaces = [
@@ -128,39 +156,101 @@ export const namespaces = [
   "shares",
 ] as const
 
-// Initialize synchronously with English so i18n.t works the moment this module is
-// imported (lib helpers and tests rely on this). The active language, if not English,
-// falls back to English until its chunk is loaded by initI18n().
-i18n.use(initReactI18next).use(spreadsheetPostProcessor).init({
-  resources: { en: enResources },
+const initialEnResources = import.meta.env.MODE === "test"
+  ? Object.fromEntries(
+    await Promise.all(
+      namespaces.map(async (ns) => [ns, await namespaceLoaders.en[ns]()])
+    )
+  )
+  : enCoreResources
+
+let backendReady = false
+
+const dynamicBackend: BackendModule = {
+  type: "backend",
+  init() {},
+  read(language, namespace, callback) {
+    if (!backendReady) {
+      callback(null, false)
+      return
+    }
+    const loader = namespaceLoaders[language]?.[namespace]
+    if (!loader) {
+      callback(null, {})
+      return
+    }
+    loader()
+      .then((data) => {
+        loadedBundles.add(`${language}:${namespace}`)
+        callback(null, data)
+      })
+      .catch((error) => {
+        callback(error instanceof Error ? error : new Error(String(error)), false)
+      })
+  },
+}
+
+i18n.use(dynamicBackend).use(initReactI18next).use(spreadsheetPostProcessor).init({
+  initAsync: false,
+  resources: { en: initialEnResources },
+  partialBundledLanguages: true,
   lng: getStoredLanguage() ?? detectBrowserLanguage() ?? "en",
   fallbackLng: "en",
   defaultNS: "common",
-  ns: [...namespaces],
+  ns: import.meta.env.MODE === "test" ? [...namespaces] : ["common", "dashboard", "auth"],
   postProcess: ["spreadsheetDisguise"],
   interpolation: {
-    escapeValue: false, // React already escapes
+    escapeValue: false,
+  },
+  react: {
+    useSuspense: false,
   },
 })
+backendReady = true
 
-// The Spreadsheet theme swaps a handful of visible strings; a theme switch must
-// re-render translated components for the swap to take effect immediately.
+let lastSpreadsheetDisguise = isSpreadsheetDisguiseActive()
 window.addEventListener("themechange", () => {
+  const next = isSpreadsheetDisguiseActive()
+  if (next === lastSpreadsheetDisguise) return
+  lastSpreadsheetDisguise = next
   i18n.emit("languageChanged", i18n.language)
 })
 
-// Ensure the active language's resources are loaded before the app renders, so users
-// who picked a non-English language don't see an English flash on first paint. Await
-// this in the entry point before mounting React. i18next set i18n.language from the
-// stored/detected language above; English is already bundled.
-export async function initI18n(): Promise<typeof i18n> {
+function routeNamespacesForPath(pathname: string): string[] {
+  const base = ["common", "dashboard", "auth"]
+  if (pathname.includes("/instances") || pathname.includes("/add")) return [...base, "torrents", "instances"]
+  if (pathname.includes("/settings")) return [...base, "settings", "instances", "torrents", "shares"]
+  if (pathname.includes("/automations")) return [...base, "automations", "torrents", "instances"]
+  if (pathname.includes("/cross-seed")) return [...base, "crossseed", "instances"]
+  if (pathname.includes("/rss")) return [...base, "rss", "torrents"]
+  if (pathname.includes("/search")) return [...base, "search", "torrents"]
+  if (pathname.includes("/transfers")) return [...base, "transfers", "shares"]
+  if (pathname.includes("/backups")) return [...base, "instances"]
+  return base
+}
+
+export function initI18n(): typeof i18n | Promise<typeof i18n> {
   const active = i18n.language
-  if (active && active !== "en" && !loadedLanguages.has(active)) {
-    await loadLanguageResources(active)
-    // Re-resolve so react-i18next switches from the English fallback to the now-loaded language.
-    await i18n.changeLanguage(active)
+  if (import.meta.env.MODE === "test") {
+    return (async () => {
+      await loadLanguageResources("en")
+      if (active && active !== "en") {
+        await loadLanguageResources(active)
+        await i18n.changeLanguage(active)
+      }
+      return i18n
+    })()
   }
-  return i18n
+  const initialNs = routeNamespacesForPath(typeof window !== "undefined" ? window.location.pathname : "/")
+  const needsAsync = active !== "en" || initialNs.some(ns => !loadedBundles.has(`en:${ns}`))
+  if (!needsAsync) return i18n
+  return (async () => {
+    await ensureNamespaces(initialNs, active)
+    if (active && active !== "en") {
+      await i18n.changeLanguage(active)
+    }
+    return i18n
+  })()
 }
 
 export default i18n

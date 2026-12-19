@@ -8,8 +8,6 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import type { RuleCondition } from "@/types"
 
-// Return the key, plus the interpolated value when there is one. A stable function
-// keeps renders from looping.
 const mocks = vi.hoisted(() => ({
   t: (key: string, options?: { value?: string }) => (options?.value ? `${key}:${options.value}` : key),
 }))
@@ -56,5 +54,23 @@ describe("LeafCondition content type value", () => {
   it("keeps free text for text operators", () => {
     renderCondition({ field: "CONTENT_TYPE", operator: "CONTAINS", value: "book" })
     expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe("book")
+  })
+})
+
+describe("LeafCondition category value while categories load", () => {
+  afterEach(() => {
+    cleanup()
+  })
+
+  it("shows a disabled category picker instead of a text box until the categories arrive", () => {
+    render(
+      <TooltipProvider>
+        <LeafCondition id="c1" condition={{ field: "CATEGORY", operator: "EQUAL", value: "movies" }} onChange={vi.fn()} onRemove={vi.fn()} categoryOptions={[]} categoriesLoading />
+      </TooltipProvider>
+    )
+
+    const picker = screen.getAllByRole("combobox").find((el) => el.textContent === "queryBuilder.loadingCategories")
+    expect(picker?.hasAttribute("disabled")).toBe(true)
+    expect(screen.queryByRole("textbox")).toBeNull()
   })
 })

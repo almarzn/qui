@@ -4,6 +4,7 @@
  */
 
 import { FALLBACK_THEME } from "@/utils/themeLoader";
+import type { ThemePalettes } from "@/utils/themeLook";
 import { cachedThemeJson } from "@/lib/theme-storage";
 
 export interface Theme {
@@ -11,33 +12,23 @@ export interface Theme {
   name: string;
   isPremium?: boolean;
   description?: string;
-  lightOnly?: boolean;
   variations?: string[];
-  /** True for sideloaded custom themes loaded at runtime from disk. */
   isCustom?: boolean;
-  /** Locked premium stub: preview colors only, never applicable (no license). */
   locked?: boolean;
-  /** Raw CSS for custom themes, injected verbatim as a <style> element. */
   rawCss?: string;
-  cssVars: {
-    light: Record<string, string>;
-    dark: Record<string, string>;
-  };
+  cssVars: ThemePalettes;
 }
 
-// The last applied theme, cached with its full CSS vars by applyTheme
-// (utils/theme.ts) so a refresh paints it before the registry arrives from
-// the API. Exported for tests.
 export function parseCachedTheme(raw: string | null): Theme | null {
   try {
     const theme = raw ? JSON.parse(raw) as Theme : null;
     if (theme?.id && theme.id !== FALLBACK_THEME.id && theme.cssVars?.light && theme.cssVars?.dark) {
       return theme;
     }
+    return null;
   } catch {
-    // Ignore malformed cache
+    return null;
   }
-  return null;
 }
 
 function hydrateCachedTheme(): Theme[] {
@@ -45,9 +36,6 @@ function hydrateCachedTheme(): Theme[] {
   return cached ? [cached] : [];
 }
 
-// Starts as the bundled fallback plus the cached last-applied theme; the full
-// built-in list is fetched from GET /api/themes and swapped in here (see
-// BuiltinThemesLoader). The array is mutated in place so existing imports stay live.
 export const themes: Theme[] = [FALLBACK_THEME, ...hydrateCachedTheme()];
 
 export function registerBuiltinThemes(list: Theme[]): void {
@@ -55,15 +43,22 @@ export function registerBuiltinThemes(list: Theme[]): void {
   themes.splice(0, themes.length, ...list);
 }
 
-// Sideloaded custom themes are fetched at runtime (premium-gated) and registered
-// here so the synchronous theme lookups below can resolve their "custom:" ids.
 let customThemes: Theme[] = [];
+
+const customThemeListeners = new Set<() => void>();
+
+export function subscribeToCustomThemes(listener: () => void): () => void {
+  customThemeListeners.add(listener);
+  return () => {
+    customThemeListeners.delete(listener);
+  };
+}
 
 export function registerCustomThemes(list: Theme[]): void {
   customThemes = list;
+  customThemeListeners.forEach(listener => listener());
 }
 
-// Helper functions
 export function getThemeById(id: string): Theme | undefined {
   return themes.find(theme => theme.id === id) ?? customThemes.find(theme => theme.id === id);
 }

@@ -23,8 +23,6 @@ import (
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
-// The automations API saves a rule with a Transfer to Instance action and
-// keeps each field of the action.
 func TestAutomationRuleWithATransferSaves(t *testing.T) {
 	db := testdb.NewMigratedSQLite(t, "automation-transfer")
 	instances, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
@@ -56,7 +54,7 @@ func TestAutomationRuleWithATransferSaves(t *testing.T) {
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	var created models.Automation
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
-	stored, err := store.Get(t.Context(), source.ID, created.ID)
+	stored, err := store.Get(t.Context(), models.InstanceRuleOwner(source.ID), created.ID)
 	require.NoError(t, err)
 	require.Equal(t, &models.TransferToInstanceAction{
 		Enabled:          true,
@@ -70,15 +68,42 @@ func TestAutomationRuleWithATransferSaves(t *testing.T) {
 		Condition:        &models.RuleCondition{Field: models.FieldSeedingTime, Operator: models.OperatorGreaterThan, Value: "7776000"},
 	}, stored.Conditions.TransferToInstance)
 
+	rec = create(rule(action(target.ID, "keepStopped", "auto")))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	stored, err = store.Get(t.Context(), models.InstanceRuleOwner(source.ID), created.ID)
+	require.NoError(t, err)
+	require.Equal(t, "keepStopped", stored.Conditions.TransferToInstance.After)
+
+	rec = create(rule(fmt.Sprintf(`{"enabled":true,"targetInstanceId":%d,"savePath":"","categoryFromSource":true,"tagsFromSource":true,"tags":["moved"],"leaveCrossSeeds":true}`, target.ID)))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	stored, err = store.Get(t.Context(), models.InstanceRuleOwner(source.ID), created.ID)
+	require.NoError(t, err)
+	require.Equal(t, &models.TransferToInstanceAction{Enabled: true, TargetInstanceID: target.ID, CategoryFromSource: true, TagsFromSource: true,
+		Tags: []string{"moved"}, LeaveCrossSeeds: true}, stored.Conditions.TransferToInstance)
+
+	rec = create(rule(fmt.Sprintf(`{"enabled":true,"targetInstanceId":%d,"savePath":"","savePathFromSource":true}`, target.ID)))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	stored, err = store.Get(t.Context(), models.InstanceRuleOwner(source.ID), created.ID)
+	require.NoError(t, err)
+	require.Equal(t, &models.TransferToInstanceAction{Enabled: true, TargetInstanceID: target.ID, SavePathFromSource: true},
+		stored.Conditions.TransferToInstance)
+
 	for _, tc := range []struct {
 		name   string
 		action string
 		want   string
 	}{
 		{"unknown after and way", action(target.ID, "later", "rsync"),
-			`conditions.transferToInstance.after: after does not allow "later"; it allows removeWithFiles, keepFiles, keepSeeding` + "\n" +
+			`conditions.transferToInstance.after: after does not allow "later"; it allows removeWithFiles, keepFiles, keepSeeding, keepStopped` + "\n" +
 				`conditions.transferToInstance.way: way does not allow "rsync"; it allows auto, copy, bittorrent`},
 		{"missing target", action(target.ID+100, "", ""), "Target instance not found"},
+		{"category from the source and a category", strings.Replace(action(target.ID, "", ""), `"category":"archive"`, `"category":"archive","categoryFromSource":true`, 1),
+			"Transfer to instance: categoryFromSource and category cannot both be set"},
+		{"save path from the source and a save path", strings.Replace(action(target.ID, "", ""), `"savePath":"/data/{{ .Category }}"`,
+			`"savePath":"/data/{{ .Category }}","savePathFromSource":true`, 1), "Transfer to instance: savePathFromSource and savePath cannot both be set"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := create(rule(tc.action))
@@ -90,10 +115,6 @@ func TestAutomationRuleWithATransferSaves(t *testing.T) {
 	}
 }
 
-// regression: #4242
-// A Transfer adds the cross-seeds of a torrent to the Cross-seed instance of
-// its target, so an API key with an Instance limit must reach that instance
-// too, to save or run a Transfer rule (ADR 0040).
 func TestATransferRuleNeedsTheCrossSeedInstanceOfItsTargetInTheKeyLimit(t *testing.T) {
 	db := testdb.NewMigratedSQLite(t, "automation-transfer-route")
 	instances, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
@@ -108,7 +129,7 @@ func TestATransferRuleNeedsTheCrossSeedInstanceOfItsTargetInTheKeyLimit(t *testi
 	require.NoError(t, routes.Upsert(t.Context(), &models.CrossSeedRoute{SourceInstanceID: target, CrossSeedInstanceID: crossSeed}))
 	store := models.NewAutomationStore(db)
 	handler := NewAutomationHandler(store, nil, instances, nil, &automations.Service{})
-	handler.SetCrossSeedRoutes(crossseedroute.NewService(routes, instances, nil, nil))
+	handler.SetCrossSeedRoutes(crossseedroute.NewService(routes, instances, nil, nil, nil))
 	serve := func(serve http.HandlerFunc, ruleID string, key *models.APIKey, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
 		rctx := chi.NewRouteContext()
@@ -129,7 +150,7 @@ func TestATransferRuleNeedsTheCrossSeedInstanceOfItsTargetInTheKeyLimit(t *testi
 	require.JSONEq(t, refused, rec.Body.String())
 
 	stored, err := store.Create(t.Context(), &models.Automation{
-		InstanceID: source, Name: "saved Transfer", TrackerPattern: "*", Enabled: true,
+		Owner: models.InstanceRuleOwner(source), Name: "saved Transfer", TrackerPattern: "*", Enabled: true,
 		Conditions: &models.ActionConditions{SchemaVersion: "1", TransferToInstance: &models.TransferToInstanceAction{Enabled: true, TargetInstanceID: target}},
 	})
 	require.NoError(t, err)

@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// Map of font names to their Google Fonts URLs. Exported for fontLoader.test.ts.
 export const FONT_MAP: Record<string, string> = {
   "-apple-system": "",
   "Inter": "Inter:wght@300;400;500;600;700",
@@ -29,6 +28,23 @@ export const FONT_MAP: Record<string, string> = {
 };
 
 const loadedFonts = new Set<string>();
+let preconnected = false;
+
+function ensureGoogleFontsPreconnect(): void {
+  if (preconnected || typeof document === "undefined") return;
+  preconnected = true;
+  for (const [href, crossOrigin] of [
+    ["https://fonts.googleapis.com", false],
+    ["https://fonts.gstatic.com", true],
+  ] as const) {
+    if (document.querySelector(`link[rel="preconnect"][href="${href}"]`)) continue;
+    const link = document.createElement("link");
+    link.rel = "preconnect";
+    link.href = href;
+    if (crossOrigin) link.crossOrigin = "anonymous";
+    document.head.appendChild(link);
+  }
+}
 
 export function extractFontName(fontFamily: string): string {
   const match = fontFamily.match(/^["']?([^,"']+)/);
@@ -42,6 +58,7 @@ async function loadFont(fontName: string): Promise<void> {
     return;
   }
 
+  ensureGoogleFontsPreconnect();
   const link = document.createElement("link");
   link.rel = "stylesheet";
   link.href = `https://fonts.googleapis.com/css2?family=${googleFontId}&display=swap`;

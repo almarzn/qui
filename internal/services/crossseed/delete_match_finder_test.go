@@ -1,0 +1,239 @@
+// Copyright (c) 2025-2026, s0up and the autobrr contributors.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+package crossseed
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	qbt "github.com/autobrr/go-qbittorrent"
+	"github.com/stretchr/testify/require"
+
+	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
+)
+
+type fileReadRecorder struct {
+	*tierSyncManager
+	asked map[string]bool
+}
+
+func (r *fileReadRecorder) GetTorrentFilesBatch(ctx context.Context, instanceID int, hashes []string, read qbittorrent.FileListRead) (map[string]qbt.TorrentFiles, error) {
+	for _, hash := range hashes {
+		r.asked[hash] = true
+	}
+	return r.tierSyncManager.GetTorrentFilesBatch(ctx, instanceID, hashes, read)
+}
+
+type sourceMatchLookup interface {
+	FindSourceMatches(ctx context.Context, instanceID int, hashes []string) (*DeleteMatchesResponse, error)
+}
+
+func TestAKeptSourceMatchIndexAnswersAsANewOneAfterTheTorrentsChange(t *testing.T) {
+	t.Parallel()
+
+	const movie = "Quiet.Coast.2020.1080p.BluRay.x264-GRP"
+	dataDir, otherDir := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, movie+".mkv"), []byte("movie"), 0o600))
+	files := qbt.TorrentFiles{{Name: movie + ".mkv", Size: 5}}
+	at := func(instanceID int, hash, name, dir string) qbittorrent.CrossInstanceTorrentView {
+		return withTotalSize(crossMatchTorrent(instanceID, hash, name, dir, filepath.Join(dir, movie+".mkv"), files)).view
+	}
+	without := func(views []qbittorrent.CrossInstanceTorrentView, hash string) []qbittorrent.CrossInstanceTorrentView {
+		return slices.DeleteFunc(slices.Clone(views), func(v qbittorrent.CrossInstanceTorrentView) bool { return v.Hash == hash })
+	}
+	moved := func(views []qbittorrent.CrossInstanceTorrentView, view qbittorrent.CrossInstanceTorrentView) []qbittorrent.CrossInstanceTorrentView {
+		return append(without(views, view.Hash), view)
+	}
+
+	sm := deleteMatchLibrary()
+	for _, hash := range []string{crossA, crossC, crossD, crossE, crossF, crossH} {
+		sm.files[hash] = files
+	}
+	sm.candidates[1] = []qbittorrent.CrossInstanceTorrentView{
+		at(1, crossA, movie, dataDir),
+		at(1, crossC, movie, dataDir),
+		at(1, crossE, "Quiet Coast (2020)", otherDir),
+	}
+	recorder := &fileReadRecorder{tierSyncManager: sm, asked: make(map[string]bool)}
+	svc := testService(t, localMatchParts(recorder,
+		&models.Instance{ID: 1, Name: "home", IsActive: true, HasLocalFilesystemAccess: true},
+		&models.Instance{ID: 2, Name: "second", IsActive: true, HasLocalFilesystemAccess: true},
+	))
+	finder := svc.KeepSourceMatchIndex()
+	find := func(f sourceMatchLookup) map[string]string {
+		t.Helper()
+		res, err := f.FindSourceMatches(t.Context(), 1, []string{crossA})
+		require.NoError(t, err)
+		require.Empty(t, res.Unchecked)
+		tiers := make(map[string]string, len(res.Matches))
+		for _, m := range res.Matches {
+			tiers[strconv.Itoa(m.InstanceID)+"/"+m.Hash] = m.MatchType
+		}
+		return tiers
+	}
+	require.Equal(t, map[string]string{"1/" + crossC: matchTypeContentPath}, find(finder))
+
+	for _, step := range []struct {
+		name   string
+		change func()
+		want   map[string]string
+	}{
+		{
+			name:   "the cross-seed leaves",
+			change: func() { sm.candidates[1] = without(sm.candidates[1], crossC) },
+			want:   map[string]string{},
+		},
+		{
+			name:   "a cross-seed arrives on the source",
+			change: func() { sm.candidates[1] = append(slices.Clone(sm.candidates[1]), at(1, crossF, movie, dataDir)) },
+			want:   map[string]string{"1/" + crossF: matchTypeContentPath},
+		},
+		{
+			name: "another instance gets two torrents of the same file",
+			change: func() {
+				sm.candidates[2] = []qbittorrent.CrossInstanceTorrentView{at(2, crossD, movie, dataDir), at(2, crossH, movie, dataDir)}
+			},
+			want: map[string]string{"1/" + crossF: matchTypeContentPath},
+		},
+		{
+			name:   "a copy moves into the folder of the file",
+			change: func() { sm.candidates[1] = moved(sm.candidates[1], at(1, crossE, "Quiet Coast (2020)", dataDir)) },
+			want:   map[string]string{"1/" + crossF: matchTypeContentPath, "1/" + crossE: matchTypeContentPath},
+		},
+	} {
+		step.change()
+		clear(recorder.asked)
+		got := find(finder)
+		require.Equal(t, step.want, got, step.name)
+		require.False(t, recorder.asked[crossC], "%s: the finder read the files of a torrent that left", step.name)
+		require.False(t, recorder.asked[crossD] || recorder.asked[crossH], "%s: the finder read the files of another instance", step.name)
+		require.Equal(t, find(svc), got, "%s: the Service answers the same", step.name)
+	}
+}
+
+type laterFiles struct {
+	*tierSyncManager
+	empty map[string]int
+}
+
+func (l *laterFiles) GetTorrentFilesBatch(ctx context.Context, instanceID int, hashes []string, read qbittorrent.FileListRead) (map[string]qbt.TorrentFiles, error) {
+	files, err := l.tierSyncManager.GetTorrentFilesBatch(ctx, instanceID, hashes, read)
+	for hash := range files {
+		if l.empty[hash] > 0 {
+			l.empty[hash]--
+			delete(files, hash)
+		}
+	}
+	return files, err
+}
+
+type seasonFolderRig struct {
+	svc         *Service
+	sm          *tierSyncManager
+	files       *laterFiles
+	finder      *SourceMatchFinder
+	folder      crossMatchFixture
+	packDir     string
+	folderDir   string
+	folderFiles qbt.TorrentFiles
+}
+
+const kaijuEpisode = "Kaiju Squad (2020) - S02E%02d - Episode (1080p AMZN WEB-DL x265 10bit EAC3 5.1 - GRP).mkv"
+
+func newSeasonFolderRig(t *testing.T, addedOn time.Time) *seasonFolderRig {
+	t.Helper()
+	const pack = "Kaiju Squad (2020) S02 (1080p AMZN WEB-DL x265 10bit EAC3 5.1 - GRP)"
+	root := t.TempDir()
+	r := &seasonFolderRig{packDir: filepath.Join(root, "a", pack), folderDir: filepath.Join(root, "b", "Season 2")}
+	require.NoError(t, os.MkdirAll(r.packDir, 0o755))
+	require.NoError(t, os.MkdirAll(r.folderDir, 0o755))
+	var packFiles qbt.TorrentFiles
+	for i := 1; i <= 2; i++ {
+		name := fmt.Sprintf(kaijuEpisode, i)
+		require.NoError(t, os.WriteFile(filepath.Join(r.packDir, name), []byte(fmt.Sprintf("episode %d", i)), 0o600))
+		require.NoError(t, os.Link(filepath.Join(r.packDir, name), filepath.Join(r.folderDir, name)))
+		packFiles = append(packFiles, qbt.TorrentFile{Name: pack + "/" + name, Size: 9})
+		r.folderFiles = append(r.folderFiles, qbt.TorrentFile{Name: "Season 2/" + name, Size: 9})
+	}
+	source := withTotalSize(crossMatchTorrent(1, crossA, pack, filepath.Dir(r.packDir), r.packDir, packFiles))
+	r.folder = withTotalSize(crossMatchTorrent(1, crossB, "Season 2", filepath.Dir(r.folderDir), r.folderDir, r.folderFiles))
+	r.folder.view.AddedOn = addedOn.Unix()
+
+	r.sm = deleteMatchLibrary(source, r.folder)
+	r.files = &laterFiles{tierSyncManager: r.sm, empty: make(map[string]int)}
+	r.svc = testService(t, localMatchParts(r.files,
+		&models.Instance{ID: 1, Name: "home", IsActive: true, HasLocalFilesystemAccess: true},
+		&models.Instance{ID: 2, Name: "second", IsActive: true, HasLocalFilesystemAccess: true},
+	))
+	r.finder = r.svc.KeepSourceMatchIndex()
+	return r
+}
+
+func (r *seasonFolderRig) find(t *testing.T, f sourceMatchLookup) map[string]string {
+	t.Helper()
+	res, err := f.FindSourceMatches(t.Context(), 1, []string{crossA})
+	require.NoError(t, err)
+	return matchedTiers(res.Matches)
+}
+
+func TestAKeptSourceMatchIndexReadsTheFilesOfASeasonFolderAgainAsANewOneDoes(t *testing.T) {
+	t.Parallel()
+
+	r := newSeasonFolderRig(t, time.Now())
+	svc, sm, files, finder := r.svc, r.sm, r.files, r.finder
+	files.empty[crossB] = 1
+
+	linked := map[string]string{crossB: matchTypeHardlink}
+	require.Empty(t, r.find(t, finder), "the first read of the folder found no files")
+	require.Equal(t, linked, r.find(t, finder))
+	require.Equal(t, r.find(t, svc), r.find(t, finder))
+
+	svc.forgetLocalRead(1, crossB)
+	files.empty[crossB] = 100
+	require.Empty(t, r.find(t, finder), "the read of the folder is gone")
+	require.Empty(t, r.find(t, svc))
+	files.empty[crossB] = 0
+	require.Equal(t, linked, r.find(t, finder))
+
+	var renamed qbt.TorrentFiles
+	for i := 1; i <= 2; i++ {
+		name := fmt.Sprintf("Harbor Watch (2019) - S02E%02d - Episode (1080p AMZN WEB-DL x265 10bit EAC3 5.1 - GRP).mkv", i)
+		require.NoError(t, os.Link(filepath.Join(r.packDir, fmt.Sprintf(kaijuEpisode, i)), filepath.Join(r.folderDir, name)))
+		renamed = append(renamed, qbt.TorrentFile{Name: "Season 2/" + name, Size: 9})
+	}
+	sm.files[crossB] = renamed
+	svc.forgetLocalRead(1, crossB)
+	require.Empty(t, r.find(t, finder), "the folder now reads as another show")
+	require.Equal(t, r.find(t, svc), r.find(t, finder))
+}
+
+func TestAKeptSourceMatchIndexReadsAReAddedSeasonFolderAsANewOneDoes(t *testing.T) {
+	t.Parallel()
+
+	r := newSeasonFolderRig(t, time.Now().Add(-time.Hour))
+	r.find(t, r.finder)
+	torrent := *r.folder.view.Torrent
+	torrent.AddedOn = time.Now().Unix()
+	view := *r.folder.view.TorrentView
+	view.Torrent = &torrent
+	readded := r.folder.view
+	readded.TorrentView = &view
+	r.sm.candidates[1] = slices.DeleteFunc(slices.Clone(r.sm.candidates[1]),
+		func(v qbittorrent.CrossInstanceTorrentView) bool { return v.Hash == crossB })
+	r.sm.candidates[1] = append(r.sm.candidates[1], readded)
+	r.svc.forgetLocalRead(1, crossB)
+	r.files.empty[crossB] = 1
+
+	got := r.find(t, r.finder)
+	_, read := r.svc.localReadMemo.filesRead(1, readded.Torrent)
+	require.True(t, read, "the first read of the folder added again found no files, and the next one found them")
+	require.Equal(t, r.find(t, r.svc), got)
+}

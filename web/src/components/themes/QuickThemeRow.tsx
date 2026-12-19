@@ -22,13 +22,15 @@ interface QuickThemeRowProps {
   isCurrent: boolean
 }
 
-/** One theme in a quick theme picker: its thumbnail, its name, and a mark for the theme in use, a lock, or its color variations. */
 export function QuickThemeRow({ theme, palette, variations, isCurrent }: QuickThemeRowProps) {
   const { t } = useTranslation("settings")
   return (
     <span className="flex min-w-0 items-center gap-2.5">
       <ThemeThumbnail palette={palette} detail="compact" className={cn("w-10 shrink-0 rounded-sm", theme.locked && "opacity-60")} />
-      <span className="min-w-0 flex-1 whitespace-normal break-words">{theme.name}</span>
+      <span className="min-w-0 flex-1 whitespace-normal break-words">
+        {theme.name}
+        {theme.locked && <span className="block text-xs text-muted-foreground">{t("themes.selector.needsLicense")}</span>}
+      </span>
       {!isCurrent && !theme.locked && variations.length > 1 && (
         <span className="flex shrink-0 -space-x-1">
           {variations.slice(0, 3).map((v) => (
@@ -37,12 +39,7 @@ export function QuickThemeRow({ theme, palette, variations, isCurrent }: QuickTh
           <span className="sr-only">{t("themes.selector.variationCount", { count: variations.length })}</span>
         </span>
       )}
-      {theme.locked && (
-        <>
-          <Lock aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="sr-only">{t("themes.selector.needsLicense")}</span>
-        </>
-      )}
+      {theme.locked && <Lock aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />}
       {isCurrent && <Check aria-hidden="true" className="size-4 shrink-0" />}
     </span>
   )
@@ -57,7 +54,6 @@ interface QuickThemeVariationsProps {
 
 const keepInParent = (event: MouseEvent | PointerEvent) => event.stopPropagation()
 
-/** The color variations of the theme in use, as buttons. A click picks the variation and does not reach the row around it. */
 export function QuickThemeVariations({ variations, selected, onSelect, className }: QuickThemeVariationsProps) {
   const { t } = useTranslation("settings")
   return (
@@ -74,7 +70,7 @@ export function QuickThemeVariations({ variations, selected, onSelect, className
                 keepInParent(event)
                 onSelect(v.id)
               }}
-              className="grid size-7 place-items-center rounded-full outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+              className="grid size-7 place-items-center rounded-full outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
             >
               <span
                 className={cn(

@@ -300,7 +300,7 @@ func TestPartialPoolOrphanedPropagationClaimResetsOrRetries(t *testing.T) {
 			require.NoError(t, err)
 			target := partialPoolMemberByTorrentKey(pool, "target")
 			targetFile := target.Files[0]
-			targetFile.SourceFileID = nil // Mirrors ON DELETE SET NULL after source removal.
+			targetFile.SourceFileID = nil
 			if failedCAS {
 				targetFile.Status = models.CrossSeedPartialPoolFileStatusVerifying
 			}
@@ -829,6 +829,7 @@ func TestPartialPoolReflinkPropagationHandlesIncompletePlaceholderBeforeRecheck(
 		recheckState         string
 		delayedCheck         bool
 		liveRefreshBlocked   bool
+		sourceMovedOnRefresh bool
 		materializeErr       error
 		failureCategory      string
 		pairIncompatible     bool
@@ -840,6 +841,7 @@ func TestPartialPoolReflinkPropagationHandlesIncompletePlaceholderBeforeRecheck(
 		{name: "invalidates observed recheck after persisted propagation", targetAbsent: true, missingFiles: true, persistedPropagation: true, rechecking: true, recheckState: partialPoolRecheckObserved},
 		{name: "retries persisted propagation while source is checking", targetAbsent: true, missingFiles: true, persistedPropagation: true, sourceChecking: true},
 		{name: "retries persisted propagation after live state refresh failure", targetAbsent: true, missingFiles: true, persistedPropagation: true, liveRefreshBlocked: true},
+		{name: "source moved before linking", targetAbsent: true, missingFiles: true, persistedPropagation: true, sourceMovedOnRefresh: true},
 		{name: "recovers waiting missingFiles propagation claim before downloader selection", targetAbsent: true, missingFiles: true, persistedPropagation: true, waiting: true},
 		{name: "recovers orphaned staging clone before replacement", orphanedStaging: true},
 		{name: "preserves placeholder when cloning fails", materializeErr: privateMaterializeErr, failureCategory: "materialization_failed"},
@@ -986,6 +988,9 @@ func TestPartialPoolReflinkPropagationHandlesIncompletePlaceholderBeforeRecheck(
 						switch member.ID {
 						case source.ID:
 							snapshots[member.ID].torrent.State = sourceLiveState
+							if testCase.sourceMovedOnRefresh {
+								snapshots[member.ID].torrent.SavePath = filepath.Join(baseDir, "moved")
+							}
 						case target.ID:
 							snapshots[member.ID].torrent.State = targetLiveState
 						}
@@ -1021,6 +1026,12 @@ func TestPartialPoolReflinkPropagationHandlesIncompletePlaceholderBeforeRecheck(
 				target.ID: targetSnapshot,
 			}, int64(len(payload)))
 
+			if testCase.sourceMovedOnRefresh {
+				require.NoDirExists(t, filepath.Dir(targetPath))
+				require.Empty(t, sync.bulkActions)
+				require.Equal(t, models.CrossSeedPartialPoolStatusActive, pool.Status)
+				return
+			}
 			if testCase.liveRefreshBlocked {
 				pool, err = store.GetPartialPool(t.Context(), pool.ID)
 				require.NoError(t, err)
@@ -1112,7 +1123,7 @@ func TestPartialPoolReflinkPropagationHandlesIncompletePlaceholderBeforeRecheck(
 				require.Equal(t, models.CrossSeedPartialPoolFileStatusMissing, target.Files[0].Status)
 				require.Nil(t, target.Files[0].SourceFileID)
 				require.Empty(t, target.Files[0].LastError)
-				require.Equal(t, []string{"recheck:target"}, sync.bulkActions)
+				require.Equal(t, []string{"recheck:" + fakeHash("target")}, sync.bulkActions)
 				require.True(t, service.partialPoolPropagationPairRejected(source, source.Files[0], target, target.Files[0]))
 				return
 			}
@@ -1136,7 +1147,7 @@ func TestPartialPoolReflinkPropagationHandlesIncompletePlaceholderBeforeRecheck(
 			require.Equal(t, expectedStatus, target.Status)
 			require.Equal(t, partialPoolRecheckRequested, target.LastError)
 			require.Equal(t, models.CrossSeedPartialPoolFileStatusVerifying, target.Files[0].Status)
-			require.Equal(t, []string{"recheck:target"}, sync.bulkActions)
+			require.Equal(t, []string{"recheck:" + fakeHash("target")}, sync.bulkActions)
 			if testCase.recheckState != "" {
 				expectedResetState := testCase.recheckState
 				if testCase.delayedCheck {
@@ -1303,7 +1314,7 @@ func TestPartialPoolMixedPersistedPropagationWaitsBeforeRecheck(t *testing.T) {
 	require.Equal(t, partialPoolRecheckRequested, target.LastError)
 	require.Equal(t, models.CrossSeedPartialPoolFileStatusVerifying, target.Files[0].Status)
 	require.Equal(t, models.CrossSeedPartialPoolFileStatusVerifying, target.Files[1].Status)
-	require.Equal(t, []string{"recheck:target"}, sync.bulkActions)
+	require.Equal(t, []string{"recheck:" + fakeHash("target")}, sync.bulkActions)
 	require.FileExists(t, targetSamplePath)
 }
 
@@ -1464,7 +1475,7 @@ func TestPartialPoolInitialPropagationWaitsForEveryCheckingSourceBeforeRecheck(t
 	require.Equal(t, partialPoolRecheckRequested, target.LastError)
 	require.Equal(t, models.CrossSeedPartialPoolFileStatusVerifying, target.Files[0].Status)
 	require.Equal(t, models.CrossSeedPartialPoolFileStatusVerifying, target.Files[1].Status)
-	require.Equal(t, []string{"recheck:target"}, sync.bulkActions)
+	require.Equal(t, []string{"recheck:" + fakeHash("target")}, sync.bulkActions)
 	require.FileExists(t, filepath.Join(targetRoot, filepath.FromSlash(files[1].path)))
 }
 
@@ -1554,7 +1565,6 @@ func TestPartialPoolReflinkCrashStagingCleanupFailureDelaysMemberRemovalAndReadd
 	require.Equal(t, stagingPath, readdedStagingPath)
 }
 
-// windowsNamePaths keeps host joins but applies the Windows name rules, so Linux CI reaches them.
 type windowsNamePaths struct{ fsops.PathDialect }
 
 func (windowsNamePaths) Separator() string { return `\` }
@@ -1696,7 +1706,7 @@ func TestPartialPoolPropagationPauseFailureRetriesUntilStopped(t *testing.T) {
 		},
 	}
 	service.propagatePartialPoolFiles(ctx, time.Now(), pool, snapshots, true, make(map[int64]bool))
-	require.Equal(t, []string{"pause:target"}, sync.recordedActions())
+	require.Equal(t, []string{"pause:" + fakeHash("target")}, sync.recordedActions())
 
 	pool, err = store.GetPartialPool(ctx, pool.ID)
 	require.NoError(t, err)
@@ -1706,15 +1716,15 @@ func TestPartialPoolPropagationPauseFailureRetriesUntilStopped(t *testing.T) {
 	require.True(t, target.ReviewPausePending)
 
 	sync.bulkActionErr = nil
-	service.reconcilePartialPoolReviewPauses(ctx, pool, snapshots)
-	require.Equal(t, []string{"pause:target", "pause:target"}, sync.recordedActions())
+	service.refreshPartialPoolFiles(ctx, pool, snapshots, false)
+	require.Equal(t, []string{"pause:" + fakeHash("target"), "pause:" + fakeHash("target")}, sync.recordedActions())
 	pool, err = store.GetPartialPool(ctx, pool.ID)
 	require.NoError(t, err)
 	target = partialPoolMemberByTorrentKey(pool, "target")
 	require.True(t, target.ReviewPausePending)
 
 	snapshots[target.ID].torrent.State = qbt.TorrentStateStoppedDl
-	service.reconcilePartialPoolReviewPauses(ctx, pool, snapshots)
+	service.refreshPartialPoolFiles(ctx, pool, snapshots, false)
 	pool, err = store.GetPartialPool(ctx, pool.ID)
 	require.NoError(t, err)
 	target = partialPoolMemberByTorrentKey(pool, "target")
@@ -1723,8 +1733,6 @@ func TestPartialPoolPropagationPauseFailureRetriesUntilStopped(t *testing.T) {
 }
 
 func TestPartialPoolCompletedFilesPropagateAndSettleEveryDeferredMember(t *testing.T) {
-	// Older qBittorrent reports a skip_checking add as complete before its first
-	// piece check; 5.2 reports missingFiles when an extra file is absent.
 	for _, targetState := range []qbt.TorrentState{qbt.TorrentStateStoppedUp, qbt.TorrentStateMissingFiles} {
 		t.Run(string(targetState), func(t *testing.T) {
 			testPartialPoolCompletedFilesPropagateAndSettleEveryDeferredMember(t, targetState)
@@ -1862,15 +1870,17 @@ func testPartialPoolCompletedFilesPropagateAndSettleEveryDeferredMember(t *testi
 		}
 	}
 	require.NotNil(t, sourceMember)
-	snapshots[sourceMember.ID].torrent.State = qbt.TorrentStateCheckingUp
-	requirePartialPoolReconciled(t, service, reconcileAt, pool, snapshots, 1<<20)
-	require.Empty(t, sync.bulkActions, "a checking source must settle before propagation or lazy initial verification")
-	for _, member := range pool.Members {
-		if member.ID == sourceMember.ID {
-			continue
-		}
-		for _, file := range member.Files {
-			require.NoFileExists(t, filepath.Join(member.RootPath, filepath.FromSlash(file.RelativePath)))
+	for _, state := range []qbt.TorrentState{qbt.TorrentStateCheckingUp, qbt.TorrentStateMoving} {
+		snapshots[sourceMember.ID].torrent.State = state
+		requirePartialPoolReconciled(t, service, reconcileAt, pool, snapshots, 1<<20)
+		require.Empty(t, sync.bulkActions, "a %s source must settle before propagation or lazy initial verification", state)
+		for _, member := range pool.Members {
+			if member.ID == sourceMember.ID {
+				continue
+			}
+			for _, file := range member.Files {
+				require.NoFileExists(t, filepath.Join(member.RootPath, filepath.FromSlash(file.RelativePath)))
+			}
 		}
 	}
 
@@ -1911,9 +1921,9 @@ func testPartialPoolCompletedFilesPropagateAndSettleEveryDeferredMember(t *testi
 		}
 	}
 	require.ElementsMatch(t, []string{
-		"recheck:target-alpha",
-		"recheck:target-beta",
-		"recheck:target-gamma",
+		"recheck:" + fakeHash("target-alpha"),
+		"recheck:" + fakeHash("target-beta"),
+		"recheck:" + fakeHash("target-gamma"),
 	}, sync.bulkActions)
 
 	for _, key := range targetKeys {
@@ -1953,8 +1963,8 @@ func testPartialPoolCompletedFilesPropagateAndSettleEveryDeferredMember(t *testi
 		actionCounts[action]++
 	}
 	for _, key := range targetKeys {
-		require.Equal(t, 1, actionCounts["recheck:"+key], "settling an observed member must not request another recheck")
-		require.Equal(t, 1, actionCounts["resume:"+key])
+		require.Equal(t, 1, actionCounts["recheck:"+fakeHash(key)], "settling an observed member must not request another recheck")
+		require.Equal(t, 1, actionCounts["resume:"+fakeHash(key)])
 	}
 }
 
@@ -1995,11 +2005,11 @@ func partialPoolFilesystemRegistration(
 ) models.CrossSeedPartialPoolRegistration {
 	registration := models.CrossSeedPartialPoolRegistration{
 		MatchedInstanceID: instanceID,
-		MatchedTorrentKey: "source-anchor",
-		MatchedAliases:    []string{"source-anchor"},
+		MatchedTorrentKey: fakeHash("source-anchor"),
+		MatchedAliases:    []string{fakeHash("source-anchor")},
 		Member: models.CrossSeedPartialPoolMember{
 			InstanceID: instanceID,
-			TorrentKey: torrentKey,
+			TorrentKey: fakeHash(torrentKey),
 			Mode:       mode,
 			RootPath:   rootPath,
 			Status:     memberStatus,
@@ -2015,8 +2025,8 @@ func partialPoolFilesystemRegistration(
 	}
 	if torrentKey != "source" {
 		registration.SourceInstanceID = instanceID
-		registration.SourceTorrentKey = "source"
-		registration.SourceAliases = []string{"source"}
+		registration.SourceTorrentKey = fakeHash("source")
+		registration.SourceAliases = []string{fakeHash("source")}
 	}
 	return registration
 }
@@ -2026,7 +2036,7 @@ func partialPoolMemberByTorrentKey(pool *models.CrossSeedPartialPool, torrentKey
 		return nil
 	}
 	for _, member := range pool.Members {
-		if member.TorrentKey == torrentKey {
+		if member.TorrentKey == torrentKey || member.TorrentKey == fakeHash(torrentKey) {
 			return member
 		}
 	}

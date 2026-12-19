@@ -3,23 +3,20 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from "@/components/ui/alert-dialog"
+import { confirmProtectedRoute, type RouteRetryCheck } from "@/components/cross-seed/routeProtection"
+import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
 import { crossSeedRouteKey, useCrossSeedRoutes } from "@/hooks/useCrossSeedRoutes"
 import { api } from "@/lib/api"
+import { useIncognito } from "@/lib/incognito"
 import type { CrossSeedRouteStatus } from "@/types"
-import { useQueries, useQuery } from "@tanstack/react-query"
+import { QueryClientContext, useQueries, useQuery } from "@tanstack/react-query"
+import { useContext, useState } from "react"
 import { useTranslation } from "react-i18next"
 
-/** The routed torrents under the rows, or null when one count is unknown (the Cross-seed instance is unavailable). */
+export function RouteFailure({ error }: { error: unknown }) {
+  return useIncognito().reason(error instanceof Error ? error.message : String(error))
+}
+
 export function countRoutedTorrents(rows: CrossSeedRouteStatus["rows"]): number | null {
   let total = 0
   for (const row of rows) {
@@ -32,13 +29,10 @@ export function countRoutedTorrents(rows: CrossSeedRouteStatus["rows"]): number 
 interface RouteProtectionNoticeProps {
   sourceName: string
   crossSeedName: string
-  /** Undefined while the count loads, null when it is unknown. */
   routedTorrents: number | null | undefined
-  /** A route clear: the Cross-seed instance keeps the routed torrents. */
   clear?: boolean
 }
 
-/** Says how many routed torrents lose the Source instance's orphan scan protection (#3269). */
 export function RouteProtectionNotice({ sourceName, crossSeedName, routedTorrents, clear }: RouteProtectionNoticeProps) {
   const { t } = useTranslation("crossseed")
   const names = { source: sourceName, crossSeed: crossSeedName }
@@ -53,42 +47,63 @@ export function RouteProtectionNotice({ sourceName, crossSeedName, routedTorrent
   )
 }
 
-/** Confirm before a change that stops the Source instance's orphan scan from protecting routed files. */
 export function RouteProtectionConfirmDialog({
   open,
   onOpenChange,
   onConfirm,
+  confirmLabel,
+  retryCheck,
   ...notice
-}: RouteProtectionNoticeProps & { open: boolean; onOpenChange: (open: boolean) => void; onConfirm: () => void }) {
+}: RouteProtectionNoticeProps & {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onConfirm: () => void | Promise<unknown>
+  confirmLabel: string
+  retryCheck?: RouteRetryCheck
+}) {
   const { t } = useTranslation("crossseed")
+  const queryClient = useContext(QueryClientContext)
+  const [retry, setRetry] = useState(false)
+  const [prevOpen, setPrevOpen] = useState(open)
+  if (open !== prevOpen) {
+    setPrevOpen(open)
+    if (!open) setRetry(false)
+  }
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) setRetry(false)
+    onOpenChange(nextOpen)
+  }
+
+  const handleConfirm = retryCheck
+    ? () => confirmProtectedRoute({
+      source: { id: retryCheck.sourceId, name: notice.sourceName },
+      t,
+      retry,
+      describeError: error => <RouteFailure error={error} />,
+      check: retryCheck,
+      queryClient,
+      onFailed: () => setRetry(true),
+      run: () => Promise.resolve(onConfirm()),
+    })
+    : onConfirm
+
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{t("routeConfirm.title")}</AlertDialogTitle>
-        </AlertDialogHeader>
-        <AlertDialogDescription asChild>
-          <div><RouteProtectionNotice {...notice} /></div>
-        </AlertDialogDescription>
-        <AlertDialogFooter>
-          <AlertDialogCancel>{t("routeConfirm.cancel")}</AlertDialogCancel>
-          {/* The user sees the count before they confirm. A failed read makes it unknown, not stuck. */}
-          <AlertDialogAction onClick={onConfirm} disabled={notice.routedTorrents === undefined}>{t("routeConfirm.confirm")}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <ConfirmDialog
+      open={open}
+      onOpenChange={handleOpenChange}
+      reversible={!notice.clear}
+      title={t("routeConfirm.title")}
+      description={<RouteProtectionNotice {...notice} />}
+      cancelLabel={t("routeConfirm.cancel")}
+      confirmLabel={confirmLabel}
+      confirmDisabled={notice.routedTorrents === undefined}
+      onConfirm={handleConfirm}
+    />
   )
 }
 
-/**
- * For an instance delete dialog: each Source instance that routes to the
- * instance and will add cross-seeds to itself again, with its route read.
- * pending holds until every read ends, so Delete waits for the notice.
- */
 export function useCrossSeedDeleteCheck(instanceId: number, enabled: boolean) {
-  // Each dialog reads both lists again: another tab can have saved a route to the
-  // instance, also from a Source instance that this tab does not know yet.
-  // Each read here sets staleTime 0, because App.tsx keeps a read fresh for 5 seconds.
   const instanceList = useQuery({ queryKey: ["instances"], queryFn: () => api.getInstances(), enabled, staleTime: 0 })
   const instances = instanceList.data
   const list = useCrossSeedRoutes(enabled, 0)
@@ -105,20 +120,17 @@ export function useCrossSeedDeleteCheck(instanceId: number, enabled: boolean) {
       staleTime: 0,
     })),
   })
-  // A refetch keeps the old cached data, so a failed one also leaves the routes unknown.
   const routesUnknown = list.isError || instanceList.isError
   const pending = enabled && !routesUnknown && (list.data === undefined || list.isFetching || instanceList.isFetching || reads.some(read => read.isPending || read.isFetching))
   return { crossSeedName, sources, reads, routesUnknown, pending }
 }
 
-/** The notice of a delete dialog. Renders nothing when the instance is not a Cross-seed instance. */
 export function CrossSeedDeleteNotice({ check }: { check: ReturnType<typeof useCrossSeedDeleteCheck> }) {
   const { t } = useTranslation("crossseed")
   const { crossSeedName, sources, reads, routesUnknown } = check
   if (routesUnknown) return <p className="text-sm text-muted-foreground">{t("routeConfirm.routesUnknown")}</p>
   if (!sources.length) return null
   return (
-    // Many Source instances scroll here, so the Delete button stays on screen.
     <div className="max-h-[40vh] space-y-3 overflow-y-auto">
       {sources.map((source, i) => {
         const read = reads[i]

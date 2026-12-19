@@ -3,19 +3,17 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { Fragment, useState, useEffect, useCallback } from "react";
+import { Fragment, useState, useCallback } from "react";
 import {
-  getCurrentThemeMode,
-  getCurrentTheme,
-  isDarkMode,
   setTheme,
   setThemeMode,
   setThemeVariation,
   getThemeVariation,
   type ThemeMode
 } from "@/utils/theme";
-import { themes, getThemeById, type Theme } from "@/config/themes";
-import { Sun, Moon, Monitor, Palette, ListChecks } from "lucide-react";
+import { getThemeById } from "@/config/themes";
+import { useThemeState } from "@/components/themes/useThemeState";
+import { Sun, Moon, Monitor, Palette, ListChecks, KeyRound } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 import { Button } from "@/components/ui/button";
@@ -31,47 +29,11 @@ import {
   DropdownMenuLabel
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import { useBuiltinThemes } from "@/hooks/useBuiltinThemes";
+import { useThemeCatalog } from "@/hooks/useThemeCatalog";
 import { useCustomThemes } from "@/hooks/useCustomThemes";
-import { buildThemeCatalog } from "@/lib/theme-catalog";
 import { useThemeVisibility } from "@/hooks/useThemeVisibility";
 import { themeThumbnailPalette, themeVariationColors } from "@/lib/theme-thumbnail";
 import { QuickThemeRow } from "@/components/themes/QuickThemeRow";
-
-// Constants
-const THEME_CHANGE_EVENT = "themechange";
-
-// Custom hook for theme change detection
-const useThemeChange = (customThemes: readonly Theme[]) => {
-  const [currentMode, setCurrentMode] = useState<ThemeMode>(getCurrentThemeMode());
-  const [currentTheme, setCurrentTheme] = useState(getCurrentTheme());
-  // A system switch in auto mode keeps the mode and the theme, so the resolved
-  // light or dark is state of its own, to render again on that switch.
-  const [dark, setDark] = useState(() => isDarkMode(getCurrentThemeMode()));
-
-  const checkTheme = useCallback(() => {
-    setCurrentMode(getCurrentThemeMode());
-    setCurrentTheme(getCurrentTheme());
-    setDark(isDarkMode(getCurrentThemeMode()));
-  }, []);
-
-  useEffect(() => {
-    const handleThemeChange = () => {
-      checkTheme();
-    };
-
-    window.addEventListener(THEME_CHANGE_EVENT, handleThemeChange);
-    return () => {
-      window.removeEventListener(THEME_CHANGE_EVENT, handleThemeChange);
-    };
-  }, [checkTheme]);
-
-  // Custom theme registration sends no themechange. Call this hook after
-  // useCustomThemes, so that a stored custom theme resolves here.
-  useEffect(checkTheme, [checkTheme, customThemes]);
-
-  return { currentMode, currentTheme, dark };
-};
 
 const MODES = [
   { mode: "light", icon: Sun, labelKey: "themeToggle.light" },
@@ -82,14 +44,11 @@ const MODES = [
 export const ThemeToggle: React.FC = () => {
   const { t } = useTranslation("common");
   const { customThemes } = useCustomThemes();
-  const { currentMode, currentTheme, dark } = useThemeChange(customThemes);
+  const { currentMode, currentTheme, dark } = useThemeState();
   const [open, setOpen] = useState(false);
   const [visibility] = useThemeVisibility();
 
-  // Subscribe so the list re-renders when the async theme registry lands;
-  // the registry array mutates in place, so it must not be a memo dep.
-  useBuiltinThemes();
-  const sortedThemes = buildThemeCatalog(themes, customThemes, { visibility, currentThemeId: currentTheme.id });
+  const sortedThemes = useThemeCatalog(customThemes, { visibility, currentThemeId: currentTheme.id });
 
   const handleModeSelect = useCallback(async (mode: ThemeMode) => {
     await setThemeMode(mode);
@@ -99,8 +58,6 @@ export const ThemeToggle: React.FC = () => {
   }, [t]);
 
   const handleThemeSelect = useCallback(async (themeId: string) => {
-    // The server is the authority: a premium theme without a license arrives
-    // as a locked stub with no CSS, so the locked flag is the gate.
     if (getThemeById(themeId)?.locked) {
       toast.error(t("themeToggle.premiumThemeError"));
       return;
@@ -128,16 +85,21 @@ export const ThemeToggle: React.FC = () => {
 
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
-      <DropdownMenuTrigger asChild>
-        <Button
-          variant="ghost"
-          size="icon"
-          className={cn("transition-transform duration-300")}
-        >
-          <Palette className={cn("h-5 w-5 transition-transform duration-200")} />
-          <span className="sr-only">{t("themeToggle.changeTheme")}</span>
-        </Button>
-      </DropdownMenuTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              className={cn("transition-transform duration-300")}
+              aria-label={t("themeToggle.changeTheme")}
+            >
+              <Palette className={cn("h-5 w-5 transition-transform duration-200")} />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{t("themeToggle.changeTheme")}</TooltipContent>
+      </Tooltip>
       <DropdownMenuContent
         align="end"
         className="w-72 max-w-[calc(100vw-1rem)]"
@@ -190,7 +152,6 @@ export const ThemeToggle: React.FC = () => {
                   />
                 </DropdownMenuItem>
                 {isCurrentTheme && variations.length > 0 && (
-                  // Menu items of their own, beside the theme row, so the arrow keys reach each color.
                   <DropdownMenuPrimitive.RadioGroup
                     aria-label={t("settings:themes.current.colors")}
                     value={variation ?? undefined}
@@ -229,6 +190,14 @@ export const ThemeToggle: React.FC = () => {
             {t("settings:themes.menu.button")}
           </Link>
         </DropdownMenuItem>
+        {sortedThemes.some((theme) => theme.locked) && (
+          <DropdownMenuItem asChild>
+            <Link to="/settings" search={{ tab: "themes" }} hash="license-manager">
+              <KeyRound className="size-4" />
+              {t("themeToggle.unlockThemes")}
+            </Link>
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

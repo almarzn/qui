@@ -13,7 +13,6 @@ import (
 
 	"github.com/autobrr/qui/internal/database"
 	"github.com/autobrr/qui/internal/models"
-	"github.com/autobrr/qui/internal/services/externalprograms"
 )
 
 const (
@@ -23,8 +22,6 @@ const (
 	missingTargetInstanceID = 999
 )
 
-// writeActionKeys maps each write request path to its actionRunOrder key. Where go-qbittorrent
-// picks the endpoint by Web API version, every spelling is listed.
 var writeActionKeys = map[string]string{
 	"torrents/setUploadLimit":    "speedLimits",
 	"torrents/setDownloadLimit":  "speedLimits",
@@ -47,29 +44,27 @@ var writeActionKeys = map[string]string{
 	"torrents/delete":            "delete",
 }
 
-var activityActionKeys = map[string]string{
-	models.ActivityActionSpeedLimitsChanged:        "speedLimits",
-	models.ActivityActionShareLimitsChanged:        "shareLimits",
-	models.ActivityActionPaused:                    "pause",
-	models.ActivityActionResumed:                   "resume",
-	models.ActivityActionRechecked:                 "recheck",
-	models.ActivityActionReannounced:               "reannounce",
-	models.ActivityActionAutoManaged:               "autoManagement",
-	models.ActivityActionTagsChanged:               "tag",
-	models.ActivityActionCategoryChanged:           "category",
-	models.ActivityActionMoved:                     "move",
-	externalprograms.ActivityActionExternalProgram: "externalProgram",
-	models.ActivityActionExportedToInstance:        "exportToInstance",
-	models.ActivityActionDeletedCondition:          "delete",
-	models.ActivityActionTransferredToInstance:     "transferToInstance",
+var activityActionKeys = map[models.ActivityAction]string{
+	models.ActivityActionSpeedLimitsChanged:    "speedLimits",
+	models.ActivityActionShareLimitsChanged:    "shareLimits",
+	models.ActivityActionPaused:                "pause",
+	models.ActivityActionResumed:               "resume",
+	models.ActivityActionRechecked:             "recheck",
+	models.ActivityActionReannounced:           "reannounce",
+	models.ActivityActionAutoManaged:           "autoManagement",
+	models.ActivityActionTagsChanged:           "tag",
+	models.ActivityActionCategoryChanged:       "category",
+	models.ActivityActionMoved:                 "move",
+	models.ActivityActionExternalProgram:       "externalProgram",
+	models.ActivityActionExportedToInstance:    "exportToInstance",
+	models.ActivityActionDeletedCondition:      "delete",
+	models.ActivityActionTransferredToInstance: "transferToInstance",
 }
 
-// collapse drops consecutive repeats, so several requests or rows from one step count once.
 func collapse(keys []string) []string {
 	return slices.Compact(slices.Clone(keys))
 }
 
-// everyActionTorrents holds a running torrent (it pauses), a stopped one (it resumes) and one to delete.
 func everyActionTorrents() string {
 	torrent := func(name, state string) string {
 		return `{"name":"` + name + `","state":"` + state + `","progress":1,"size":10,"ratio":1,"up_limit":0,"dl_limit":0,"ratio_limit":-2,"seeding_time_limit":-2,"auto_tmm":false,"tags":"","category":"","save_path":"/data","content_path":"/data/` + name + `"}`
@@ -83,10 +78,6 @@ func nameIs(name string) *models.RuleCondition {
 	return &models.RuleCondition{Field: models.FieldName, Operator: models.OperatorEqual, Value: name}
 }
 
-// everyActionRules gives one run every action. Delete sits in its own rule because validation keeps it
-// standalone. A Transfer waits for a torrent that the run moves, so only the running torrent moves. The export
-// targets a missing instance and no external program service is set, so both record their rows
-// synchronously when dispatched.
 func everyActionRules() []*models.Automation {
 	upload := int64(100)
 	download := int64(200)
@@ -125,7 +116,6 @@ func everyActionRules() []*models.Automation {
 	}
 }
 
-// activityKeysByID returns the run's activity rows in insertion order, as actionRunOrder keys.
 func activityKeysByID(t *testing.T, db *database.DB, instanceID int) []string {
 	t.Helper()
 	rows, err := db.QueryContext(t.Context(), `SELECT action FROM automation_activity WHERE instance_id = ? ORDER BY id`, instanceID)
@@ -134,7 +124,7 @@ func activityKeysByID(t *testing.T, db *database.DB, instanceID int) []string {
 
 	var keys []string
 	for rows.Next() {
-		var action string
+		var action models.ActivityAction
 		require.NoError(t, rows.Scan(&action))
 		key, ok := activityActionKeys[action]
 		require.True(t, ok, "activity action %q has no run order key", action)
@@ -144,8 +134,6 @@ func activityKeysByID(t *testing.T, db *database.DB, instanceID int) []string {
 	return keys
 }
 
-// A live run sends its actions in actionRunOrder: the synchronous steps by request arrival,
-// and the steps it dispatches to the background by the rows they record at dispatch.
 func TestApplyRules_SendsActionsInRunOrder(t *testing.T) {
 	stub := newStubQbt(t, everyActionTorrents())
 	svc, db, instanceIDs := newStubService(t, nil, stub)
@@ -163,15 +151,14 @@ func TestApplyRules_SendsActionsInRunOrder(t *testing.T) {
 		require.True(t, ok, "write %q has no run order key", write.path)
 		requestKeys = append(requestKeys, key)
 	}
-	synchronous := slices.DeleteFunc(slices.Clone(actionRunOrder), func(key string) bool {
+	synchronous := slices.DeleteFunc(slices.Clone(ActionRunOrder), func(key string) bool {
 		return key == "externalProgram" || key == "exportToInstance" || key == "transferToInstance"
 	})
 	require.Equal(t, synchronous, collapse(requestKeys), "write requests out of run order")
 
-	require.Equal(t, actionRunOrder, collapse(activityKeysByID(t, db, instanceIDs[0])), "activity rows out of run order")
+	require.Equal(t, ActionRunOrder, collapse(activityKeysByID(t, db, instanceIDs[0])), "activity rows out of run order")
 }
 
-// A dry run reports its actions in actionRunOrder.
 func TestApplyRulesDryRun_ReportsActionsInRunOrder(t *testing.T) {
 	stub := newStubQbt(t, everyActionTorrents())
 	svc, _, instanceIDs := newStubService(t, nil, stub)
@@ -190,10 +177,9 @@ func TestApplyRulesDryRun_ReportsActionsInRunOrder(t *testing.T) {
 		require.True(t, ok, "activity action %q has no run order key", activity.Action)
 		keys = append(keys, key)
 	}
-	require.Equal(t, actionRunOrder, collapse(keys))
+	require.Equal(t, ActionRunOrder, collapse(keys))
 }
 
-// A torrent a rule chooses for delete loses the actions earlier rules chose for it.
 func TestApplyRules_DeleteDropsTheTorrentsOwnActions(t *testing.T) {
 	stub := newStubQbt(t, everyActionTorrents())
 	svc, _, instanceIDs := newStubService(t, nil, stub)
@@ -228,11 +214,8 @@ func TestApplyRules_DeleteDropsTheTorrentsOwnActions(t *testing.T) {
 	require.False(t, tagged[doomedHash], "the deleted torrent must not be tagged")
 }
 
-// snapshotTorrent sits in category "old" before the run.
 const snapshotTorrent = `{"` + runningHash + `":{"name":"running","state":"stalledUP","progress":1,"size":10,"category":"old","tags":"","save_path":"/data","content_path":"/data/running"}}`
 
-// Every rule in a run sees the torrent as it was when the run started, even after an earlier
-// rule changed it.
 func TestApplyRulesDryRun_RulesSeeStartOfRunTorrent(t *testing.T) {
 	stub := newStubQbt(t, snapshotTorrent)
 	svc, _, instanceIDs := newStubService(t, nil, stub)
@@ -260,7 +243,7 @@ func TestApplyRulesDryRun_RulesSeeStartOfRunTorrent(t *testing.T) {
 	activities, err := svc.applyRulesForInstance(t.Context(), instanceIDs[0], true, rules, true)
 	require.NoError(t, err)
 
-	details := map[string]map[string]json.RawMessage{}
+	details := map[models.ActivityAction]map[string]json.RawMessage{}
 	for _, activity := range activities {
 		var d map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(activity.Details, &d))
@@ -271,7 +254,6 @@ func TestApplyRulesDryRun_RulesSeeStartOfRunTorrent(t *testing.T) {
 	require.JSONEq(t, `{"/data/old":1}`, string(details[models.ActivityActionMoved]["paths"]), "the move path uses the old category")
 }
 
-// An export in the same run as a category change resolves its save path with the old category.
 func TestApplyRules_ExportSeesStartOfRunTorrent(t *testing.T) {
 	source := newStubQbt(t, snapshotTorrent)
 	target := newStubQbt(t, `{}`)
@@ -299,4 +281,87 @@ func TestApplyRules_ExportSeesStartOfRunTorrent(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{"/target/old"}, savePaths)
+}
+
+func TestApplyRule_IsGroupedSelectsOnlyTheUnpairedTorrent(t *testing.T) {
+	const torrents = `{
+		"` + stepHashA + `":{"name":"first","state":"stalledUP","progress":1,"size":10,"save_path":"/data","content_path":"/data/pair"},
+		"` + stepHashB + `":{"name":"second","state":"stalledUP","progress":1,"size":10,"save_path":"/data","content_path":"/data/pair"},
+		"` + stepHashC + `":{"name":"solo","state":"stalledUP","progress":1,"size":10,"save_path":"/data","content_path":"/data/solo"}
+	}`
+	cond := &models.RuleCondition{Field: models.FieldIsGrouped, GroupID: GroupCrossSeedContentSavePath, Operator: models.OperatorEqual, Value: "false"}
+	for _, tc := range []struct {
+		action     models.ActivityAction
+		conditions models.ActionConditions
+	}{
+		{models.ActivityActionAutoManaged, models.ActionConditions{
+			AutoManagement: &models.AutoManagementAction{Enabled: true, Condition: cond},
+		}},
+		{models.ActivityActionExportedToInstance, models.ActionConditions{
+			ExportToInstance: &models.ExportToInstanceAction{Enabled: true, SavePath: "/target/{{ .Name }}", Condition: cond},
+		}},
+		{models.ActivityActionTransferredToInstance, models.ActionConditions{
+			TransferToInstance: &models.TransferToInstanceAction{Enabled: true, SavePath: "/target", Condition: cond},
+		}},
+	} {
+		t.Run(string(tc.action), func(t *testing.T) {
+			source, target := newStubQbt(t, torrents), newStubQbt(t, `{}`)
+			target.torrentsAfterAdd = `{"` + stepHashC + `":{"name":"solo","state":"stalledUP","progress":1,"size":10,"save_path":"/target/solo"}}`
+			svc, db, ids := newStubService(t, nil, source, target)
+			runner := &transfers{}
+			if export := tc.conditions.ExportToInstance; export != nil {
+				exportOnTransfers(t, svc, db)
+				export.TargetInstanceID = ids[1]
+			}
+			if transfer := tc.conditions.TransferToInstance; transfer != nil {
+				svc.SetTransferRunner(runner)
+				transfer.TargetInstanceID = ids[1]
+			}
+			rule := stepRule(1, &tc.conditions)
+			checkItems := func(t *testing.T, activity *models.AutomationActivity) {
+				t.Helper()
+				page, err := svc.GetActivityRun(t.Context(), ids[0], activity.ID, 10, 0)
+				require.NoError(t, err)
+				require.Len(t, page.Items, 1)
+				require.Equal(t, stepHashC, page.Items[0].Hash)
+			}
+			t.Run("dry run", func(t *testing.T) {
+				dry, err := svc.ApplyRuleDryRun(t.Context(), ids[0], rule)
+				require.NoError(t, err)
+				require.Empty(t, source.recordedWrites())
+				require.Empty(t, target.recordedWrites())
+				require.Empty(t, runner.hashes())
+				require.Len(t, dry, 1)
+				require.Equal(t, tc.action, dry[0].Action)
+				require.Equal(t, models.ActivityOutcomeDryRun, dry[0].Outcome)
+				checkItems(t, dry[0])
+			})
+			t.Run("live", func(t *testing.T) {
+				live, err := svc.ApplyRuleNow(t.Context(), ids[0], rule)
+				require.NoError(t, err)
+				switch {
+				case tc.conditions.AutoManagement != nil:
+					writes := source.recordedWrites()
+					require.Len(t, writes, 1)
+					require.Equal(t, "torrents/setAutoManagement", writes[0].path)
+					require.Equal(t, stepHashC, writes[0].form.Get("hashes"))
+				case tc.conditions.ExportToInstance != nil:
+					writes := target.recordedWrites()
+					require.Len(t, writes, 1)
+					require.Equal(t, "torrents/add", writes[0].path)
+					require.Equal(t, "/target/solo", writes[0].form.Get("savepath"))
+				case tc.conditions.TransferToInstance != nil:
+					require.Equal(t, []string{stepHashC}, runner.hashes())
+				}
+				require.Len(t, live, 1)
+				require.Equal(t, tc.action, live[0].Action)
+				require.Equal(t, models.ActivityOutcomeSuccess, live[0].Outcome, live[0].Reason)
+				if tc.conditions.AutoManagement != nil {
+					checkItems(t, live[0])
+				} else {
+					require.Equal(t, stepHashC, live[0].Hash)
+				}
+			})
+		})
+	}
 }

@@ -11,17 +11,15 @@ import { Switch } from "@/components/ui/switch"
 
 interface SwitchRowProps {
   label: ReactNode
-  /** Field help, in a tooltip after the label. */
   help?: ReactNode
-  /** Text that stays under the label, for a state or a warning. */
   description?: ReactNode
   checked: boolean
   onCheckedChange: (checked: boolean) => void
   disabled?: boolean
+  pending?: boolean
 }
 
-/** One on/off setting: the label and its help at the left, the switch at the right. */
-export function SwitchRow({ label, help, description, checked, onCheckedChange, disabled = false }: SwitchRowProps) {
+export function SwitchRow({ label, help, description, checked, onCheckedChange, disabled = false, pending = false }: SwitchRowProps) {
   const id = useId()
   const descriptionId = useId()
 
@@ -36,14 +34,14 @@ export function SwitchRow({ label, help, description, checked, onCheckedChange, 
           <p id={descriptionId} className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</p>
         )}
       </div>
-      {/* On a touch screen, the pseudo-element gives the switch a 44 px tap area. */}
       <Switch
         id={id}
         aria-describedby={description ? descriptionId : undefined}
         checked={checked}
         disabled={disabled}
-        onCheckedChange={onCheckedChange}
-        className="relative mt-0.5 pointer-coarse:after:absolute pointer-coarse:after:-inset-3"
+        aria-busy={pending || undefined}
+        onCheckedChange={(next) => !pending && onCheckedChange(next)}
+        className="relative mt-0.5 pointer-coarse:after:absolute pointer-coarse:after:-inset-y-3 pointer-coarse:after:-left-3 pointer-coarse:after:right-0"
       />
     </div>
   )

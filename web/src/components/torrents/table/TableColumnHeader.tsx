@@ -9,7 +9,7 @@ import type { ColumnFilter } from "@/lib/column-filter-utils"
 import { closestCenter, DndContext } from "@dnd-kit/core"
 import { restrictToHorizontalAxis } from "@dnd-kit/modifiers"
 import { horizontalListSortingStrategy, SortableContext } from "@dnd-kit/sortable"
-import type { Dispatch, SetStateAction } from "react"
+import { memo, useCallback, type Dispatch, type SetStateAction } from "react"
 import { DraggableTableHeader } from "../DraggableTableHeader"
 import type { TorrentTable } from "../tanstackTableFeatures"
 
@@ -21,19 +21,43 @@ export interface TableColumnHeaderProps {
   setColumnFilters: Dispatch<SetStateAction<ColumnFilter[]>>
   minTableWidth: number
   viewMode: ViewMode
-  // Spreadsheet theme only: reserve the blank corner above the row-number gutter.
   showRowGutter?: boolean
-  // Column whose width is derived from the container (stretch mode); its resize handle is inert.
   stretchedColumnId?: string
+  isResizingColumn?: string | false
 }
 
-/**
- * The draggable, filterable table header row. Rendered only in the normal/dense
- * table views (returns null for compact). The DnD wiring — sensors and the drop
- * handler — is owned by useColumnDnd and threaded in; this component renders the
- * header sub-tree verbatim.
- */
-export function TableColumnHeader({
+function areTableColumnHeaderPropsEqual(prev: TableColumnHeaderProps, next: TableColumnHeaderProps): boolean {
+  if (
+    prev.sensors !== next.sensors ||
+    prev.onDragEnd !== next.onDragEnd ||
+    prev.columnFilters !== next.columnFilters ||
+    prev.setColumnFilters !== next.setColumnFilters ||
+    prev.minTableWidth !== next.minTableWidth ||
+    prev.viewMode !== next.viewMode ||
+    prev.showRowGutter !== next.showRowGutter ||
+    prev.stretchedColumnId !== next.stretchedColumnId ||
+    prev.isResizingColumn !== next.isResizingColumn
+  ) {
+    return false
+  }
+  if (prev.table === next.table) {
+    return true
+  }
+  const prevState = prev.table.options?.state
+  const nextState = next.table.options?.state
+  if (!prev.table.options || !next.table.options || !prevState || !nextState) {
+    return false
+  }
+  return (
+    prev.table.options.columns === next.table.options.columns &&
+    prevState.sorting === nextState.sorting &&
+    prevState.columnVisibility === nextState.columnVisibility &&
+    prevState.columnOrder === nextState.columnOrder &&
+    prevState.columnSizing === nextState.columnSizing
+  )
+}
+
+export const TableColumnHeader = memo(function TableColumnHeader({
   table,
   sensors,
   onDragEnd,
@@ -44,6 +68,21 @@ export function TableColumnHeader({
   showRowGutter,
   stretchedColumnId,
 }: TableColumnHeaderProps) {
+  const handleFilterChange = useCallback((columnId: string, filter: ColumnFilter | null) => {
+    if (filter === null) {
+      setColumnFilters(columnFilters.filter(f => f.columnId !== columnId))
+    } else {
+      const existing = columnFilters.findIndex(f => f.columnId === columnId)
+      if (existing >= 0) {
+        const newFilters = [...columnFilters]
+        newFilters[existing] = filter
+        setColumnFilters(newFilters)
+      } else {
+        setColumnFilters([...columnFilters, filter])
+      }
+    }
+  }, [columnFilters, setColumnFilters])
+
   if (viewMode === "compact") {
     return null
   }
@@ -75,20 +114,7 @@ export function TableColumnHeader({
                     columnFilters={columnFilters}
                     viewMode={viewMode}
                     stretched={header.column.id === stretchedColumnId}
-                    onFilterChange={(columnId, filter) => {
-                      if (filter === null) {
-                        setColumnFilters(columnFilters.filter(f => f.columnId !== columnId))
-                      } else {
-                        const existing = columnFilters.findIndex(f => f.columnId === columnId)
-                        if (existing >= 0) {
-                          const newFilters = [...columnFilters]
-                          newFilters[existing] = filter
-                          setColumnFilters(newFilters)
-                        } else {
-                          setColumnFilters([...columnFilters, filter])
-                        }
-                      }
-                    }}
+                    onFilterChange={handleFilterChange}
                   />
                 ))}
               </div>
@@ -98,4 +124,4 @@ export function TableColumnHeader({
       </DndContext>
     </div>
   )
-}
+}, areTableColumnHeaderPropsEqual)

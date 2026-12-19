@@ -24,11 +24,12 @@ import {
   isInsideBase,
   normalizePath,
   parseNonNegativeInt,
+  searchRunEta,
   toCompatibleMatch,
   useLocalCrossSeedMatches
 } from "@/lib/cross-seed-utils"
 import { makeTorrent } from "@/test/mockTorrent"
-import type { LocalCrossSeedMatch } from "@/types"
+import type { CrossSeedSearchRun, LocalCrossSeedMatch } from "@/types"
 
 const mockedApi = vi.mocked(api, true)
 
@@ -110,7 +111,6 @@ describe("isInsideBase", () => {
   })
 
   it("is false for a shared prefix without a slash boundary", () => {
-    // The load-bearing edge: '/data/movies2' must NOT count as inside '/data/movies'.
     expect(isInsideBase("/data/movies2", "/data/movies")).toBe(false)
   })
 })
@@ -265,7 +265,6 @@ describe("useLocalCrossSeedMatches", () => {
     expect(mockedApi.getInstances).toHaveBeenCalled()
     expect(mockedApi.getLocalCrossSeedMatches).toHaveBeenCalledWith(2, "torrenthash")
     expect(result.current.matchingTorrents[0]).toEqual(toCompatibleMatch(makeMatch()))
-    // Verify the hook->mapping wiring independently of the transform implementation.
     expect(result.current.matchingTorrents[0].save_path).toBe("/data/movies")
     expect(result.current.matchingTorrents[0].total_size).toBe(12345)
     expect(result.current.allInstances).toEqual([{ id: 2, name: "seedbox" }])
@@ -349,7 +348,6 @@ describe("useLocalCrossSeedMatches", () => {
       { wrapper: makeWrapper() }
     )
 
-    // Give both queries a chance to fire before asserting they stayed idle.
     await waitFor(() => {
       expect(result.current.isLoadingMatches).toBe(false)
     })
@@ -389,7 +387,6 @@ describe("useLocalCrossSeedMatches", () => {
     })
 
     expect(result.current.allInstances).toEqual([])
-    // The matches query is independent and still resolves.
     await waitFor(() => {
       expect(result.current.matchingTorrents).toHaveLength(1)
     })
@@ -404,5 +401,40 @@ describe("changedSecret", () => {
     { name: "new key", value: "new-key", saved: undefined, want: "new-key" },
   ])("$name", ({ value, saved, want }) => {
     expect(changedSecret(value, saved)).toBe(want)
+  })
+})
+
+describe("searchRunEta", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z")
+  const run: CrossSeedSearchRun = {
+    id: 1,
+    instanceId: 1,
+    kind: "manual",
+    status: "running",
+    startedAt: "2026-01-01T00:00:00Z",
+    totalTorrents: 10,
+    processed: 4,
+    torrentsWithCrossSeeds: 0,
+    crossSeedsAdded: 0,
+    torrentsFailed: 0,
+    torrentsSkipped: 0,
+    filters: { categories: [], tags: [] },
+    indexerIds: [],
+    intervalSeconds: 30,
+    cooldownMinutes: 720,
+    resultsKept: true,
+    createdAt: "2026-01-01T00:00:00Z",
+  }
+
+  it("counts the remaining torrents at the fixed interval", () => {
+    const eta = searchRunEta({ running: true, run, recentResults: [] }, now)
+    expect(eta).toEqual({ eta: new Date(now + 6 * 30 * 1000), remaining: 6, paced: false, seconds: 30 })
+  })
+
+  it("gives no estimate for a limited run, a finished run, or no run", () => {
+    expect(searchRunEta({ running: true, run: { ...run, searchLimit: 5 }, recentResults: [] }, now)).toBeNull()
+    expect(searchRunEta({ running: true, run: { ...run, processed: 10 }, recentResults: [] }, now)).toBeNull()
+    expect(searchRunEta({ running: false, recentResults: [] }, now)).toBeNull()
+    expect(searchRunEta(undefined, now)).toBeNull()
   })
 })

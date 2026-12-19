@@ -5,9 +5,11 @@ package automations
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	qbt "github.com/autobrr/go-qbittorrent"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/autobrr/qui/internal/models"
@@ -19,9 +21,6 @@ const (
 	lookupHashOneTracker  = "aaaa000000000000000000000000000000000002"
 )
 
-// newTrackerStub serves two torrents. The first announces to alpha and beta,
-// and its tracker field names only alpha, so a rule sees beta only through the
-// tracker lookup.
 func newTrackerStub(t *testing.T, webAPI string) *stubQbt {
 	t.Helper()
 
@@ -50,26 +49,30 @@ func tagRuleWhen(pattern string, cond *models.RuleCondition) *models.Automation 
 	}
 }
 
-// The torrents of the Sync snapshot carry no trackers. The rules that test
-// trackers read them from the lookup by hash, and must match the torrents
-// that they matched when qui wrote the trackers into the torrents.
 func TestTrackerRulesMatchTheSameTorrentsFromTheLookup(t *testing.T) {
 	trackersHaveBeta := &models.RuleCondition{Field: FieldTrackers, Operator: models.OperatorContains, Value: "beta.example.invalid"}
 	rules := []struct {
-		name string
-		rule *models.Automation
-		want []string
+		name  string
+		rule  *models.Automation
+		other *models.Automation
+		want  []string
 	}{
+		{name: "pattern alone", rule: tagRuleWhen("beta.example.invalid", nil), want: []string{lookupHashTwoTrackers}},
+		{
+			name:  "pattern alongside a tracker condition",
+			rule:  tagRuleWhen("beta.example.invalid", nil),
+			other: tagRuleWhen("*", &models.RuleCondition{Field: FieldTrackers, Operator: models.OperatorContains, Value: "absent.example.invalid"}),
+			want:  []string{lookupHashTwoTrackers},
+		},
 		{name: "tracker list", rule: tagRuleWhen("*", trackersHaveBeta), want: []string{lookupHashTwoTrackers}},
 		{name: "negated tracker list", rule: tagRuleWhen("*", &models.RuleCondition{Field: FieldTrackers, Operator: models.OperatorNotContains, Value: "beta.example.invalid"}), want: []string{lookupHashOneTracker}},
 		{name: "tracker pattern", rule: tagRuleWhen("beta.example.invalid", &models.RuleCondition{Field: FieldTrackers, Operator: models.OperatorContains, Value: "example.invalid"}), want: []string{lookupHashTwoTrackers}},
-		{name: "tracker status", rule: tagRuleWhen("*", &models.RuleCondition{Field: FieldTrackerStatus, Operator: models.OperatorEqual, Value: "not_working"}), want: []string{lookupHashTwoTrackers}},
+		{name: "tracker status", rule: tagRuleWhen("*", &models.RuleCondition{Field: FieldTrackerStatus, Operator: models.OperatorEqual, Value: "error"}), want: []string{lookupHashTwoTrackers}},
 		{name: "tracker message", rule: tagRuleWhen("*", &models.RuleCondition{Field: FieldTrackerMessage, Operator: models.OperatorContains, Value: "timed out"}), want: []string{lookupHashTwoTrackers}},
 	}
 	versions := []struct {
-		name   string
-		webAPI string
-		// noTrackers: below qBittorrent 5.1, qui loads no tracker list.
+		name       string
+		webAPI     string
 		noTrackers bool
 	}{
 		{name: "below qBittorrent 5.1", webAPI: "2.10.0", noTrackers: true},
@@ -87,7 +90,7 @@ func TestTrackerRulesMatchTheSameTorrentsFromTheLookup(t *testing.T) {
 				want := tc.want
 				if version.noTrackers {
 					want = nil
-					if tc.rule.Conditions.Tags[0].Condition.Operator == models.OperatorNotContains {
+					if cond := tc.rule.Conditions.Tags[0].Condition; cond != nil && cond.Operator == models.OperatorNotContains {
 						want = []string{lookupHashTwoTrackers, lookupHashOneTracker}
 					}
 				}
@@ -98,9 +101,15 @@ func TestTrackerRulesMatchTheSameTorrentsFromTheLookup(t *testing.T) {
 				for _, example := range preview.Examples {
 					previewHashes = append(previewHashes, example.Hash)
 				}
-				require.ElementsMatch(t, want, previewHashes, "preview")
+				assert.ElementsMatch(t, want, previewHashes, "preview")
 
-				activities, err := svc.ApplyRuleDryRun(t.Context(), instanceID, tc.rule)
+				var activities []*models.AutomationActivity
+				if tc.other == nil {
+					activities, err = svc.ApplyRuleDryRun(t.Context(), instanceID, tc.rule)
+				} else {
+					tc.other.ID = 2
+					activities, err = svc.applyRulesForInstance(t.Context(), instanceID, true, []*models.Automation{tc.rule, tc.other}, true)
+				}
 				require.NoError(t, err)
 				require.ElementsMatch(t, want, dryRunActivityHashes(t, svc, instanceID, activities)["tag"], "dry run")
 				syncSealed(t, svc, instanceID)
@@ -109,8 +118,63 @@ func TestTrackerRulesMatchTheSameTorrentsFromTheLookup(t *testing.T) {
 	}
 }
 
-// A pass that runs after a pause through qui, and before the next sync shows
-// the pause, sees the torrent as paused.
+func TestMixedPassUsesSyncedTrackersAfterExternalEdit(t *testing.T) {
+	stub := newTrackerStub(t, webAPIQbit52)
+	svc, _, ids := newStubService(t, nil, stub)
+	id := ids[0]
+	message := tagRuleWhen("*", &models.RuleCondition{Field: FieldTrackerMessage, Operator: models.OperatorContains, Value: "timed out"})
+	message.ID = 1
+	preview, err := svc.PreviewTagRule(t.Context(), id, message, 100, 0)
+	require.NoError(t, err)
+	require.Equal(t, 1, preview.TotalMatches)
+
+	stub.mu.Lock()
+	stub.trackers = strings.ReplaceAll(stub.trackers, "beta.example.invalid", "delta.example.invalid")
+	stub.trackerInfo = strings.ReplaceAll(stub.trackerInfo, "beta.example.invalid", "delta.example.invalid")
+	stub.mu.Unlock()
+	syncSealed(t, svc, id)
+
+	removed := parityDeleteRule(DeleteModeKeepFiles, ratioBelow("1"))
+	removed.ID = 2
+	removed.TrackerPattern = "beta.example.invalid"
+	added := &models.Automation{
+		ID: 3, Enabled: true, TrackerPattern: "*",
+		Conditions: &models.ActionConditions{Category: &models.CategoryAction{
+			Enabled: true, Category: "archive",
+			Condition: &models.RuleCondition{Field: FieldTrackers, Operator: models.OperatorContains, Value: "delta.example.invalid"},
+		}},
+	}
+	preview, err = svc.PreviewDeleteRule(t.Context(), id, removed, 100, 0, "")
+	require.NoError(t, err)
+	require.Zero(t, preview.TotalMatches)
+	activities, err := svc.applyRulesForInstance(t.Context(), id, true, []*models.Automation{message, removed, added}, true)
+	require.NoError(t, err)
+	hashes := dryRunActivityHashes(t, svc, id, activities)
+	assert.Empty(t, hashes["delete"])
+	assert.Equal(t, []string{lookupHashTwoTrackers}, hashes["category"])
+	assert.Empty(t, hashes["tag"], "message rules wait for details of the new tracker")
+}
+
+func TestUnscopedGroupSizeUsesTrackersFromTheDefaultGroup(t *testing.T) {
+	stub := newTrackerStub(t, "2.11.4")
+	stub.trackers = fmt.Sprintf(`{"https://alpha.example.invalid/announce":[%q,%q],"https://beta.example.invalid/announce":[%[1]q],"https://gamma.example.invalid/announce":[%[2]q]}`,
+		lookupHashTwoTrackers, lookupHashOneTracker)
+	svc, _, ids := newStubService(t, nil, stub)
+	rule := tagRuleWhen("*", &models.RuleCondition{Field: FieldGroupSize, Operator: OperatorEqual, Value: "2"})
+	rule.Conditions.Grouping = &models.GroupingConfig{
+		Groups: []models.GroupDefinition{{ID: GroupCrossSeedContentSavePath, Keys: []string{groupKeyTrackerDomain}}},
+	}
+	require.NoError(t, ValidateRule(rule, nil))
+	require.NoError(t, ConditionGroupIDsError(rule.Conditions))
+
+	preview, err := svc.PreviewTagRule(t.Context(), ids[0], rule, 100, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 2, preview.TotalMatches)
+	activities, err := svc.ApplyRuleDryRun(t.Context(), ids[0], rule)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{lookupHashTwoTrackers, lookupHashOneTracker}, dryRunActivityHashes(t, svc, ids[0], activities)["tag"])
+}
+
 func TestPassSeesAPauseBeforeTheNextSync(t *testing.T) {
 	svc, instanceID := newDryRunParityService(t, defaultParityFixture())
 	require.NoError(t, svc.syncManager.BulkAction(t.Context(), instanceID, []string{parityHash}, "pause"))
@@ -122,8 +186,6 @@ func TestPassSeesAPauseBeforeTheNextSync(t *testing.T) {
 	syncSealed(t, svc, instanceID)
 }
 
-// syncSealed runs one more sync. The seal of the Sync snapshot panics in it
-// when the pass wrote to a shared torrent.
 func syncSealed(t *testing.T, svc *Service, instanceID int) {
 	t.Helper()
 	client, err := svc.syncManager.GetClient(t.Context(), instanceID)
@@ -131,8 +193,6 @@ func syncSealed(t *testing.T, svc *Service, instanceID int) {
 	require.NoError(t, client.SyncOwner().Sync(t.Context()))
 }
 
-// torrentRefMap gives each torrent of a test fixture as a reference, as the
-// torrents of a Sync snapshot are.
 func torrentRefMap(torrents map[string]qbt.Torrent) map[string]*qbt.Torrent {
 	refs := make(map[string]*qbt.Torrent, len(torrents))
 	for hash, torrent := range torrents {
@@ -141,8 +201,6 @@ func torrentRefMap(torrents map[string]qbt.Torrent) map[string]*qbt.Torrent {
 	return refs
 }
 
-// trackerLookupOf gives the tracker lists of the fixture torrents as a tracker
-// lookup, the form in which a run reads them.
 func trackerLookupOf(torrents ...qbt.Torrent) qbittorrent.TrackerLookup {
 	lookup := qbittorrent.TrackerLookup{}
 	for _, torrent := range torrents {
@@ -153,9 +211,6 @@ func trackerLookupOf(torrents ...qbt.Torrent) qbittorrent.TrackerLookup {
 	return lookup
 }
 
-// withTrackerLookup returns a copy of ctx that holds the tracker list of the
-// fixture torrent in its tracker lookup. It returns ctx when the torrent has
-// no tracker list.
 func withTrackerLookup(ctx *EvalContext, torrent qbt.Torrent) *EvalContext {
 	if len(torrent.Trackers) == 0 {
 		return ctx
@@ -165,5 +220,113 @@ func withTrackerLookup(ctx *EvalContext, torrent qbt.Torrent) *EvalContext {
 		out = *ctx
 	}
 	out.trackers = trackerLookupOf(torrent)
+	out.trackerDetails = out.trackers
 	return &out
+}
+
+func TestStaleTrackerDetailsForSingleTracker(t *testing.T) {
+	torrents := []*qbt.Torrent{{Hash: lookupHashOneTracker}}
+	alpha := qbittorrent.TrackerLookup{lookupHashOneTracker: {{Url: "https://alpha.example.invalid"}}}
+	beta := qbittorrent.TrackerLookup{lookupHashOneTracker: {{Url: "https://beta.example.invalid"}}}
+	for _, tc := range []struct {
+		name            string
+		synced, details qbittorrent.TrackerLookup
+		stale           bool
+	}{
+		{"unchanged", alpha, alpha, false},
+		{"replaced", beta, alpha, true},
+		{"removed", nil, alpha, true},
+		{"added", alpha, nil, true},
+		{"no trackers", nil, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := staleTrackerDetails(torrents, tc.synced, tc.details)
+			require.Equal(t, tc.stale, got[lookupHashOneTracker])
+		})
+	}
+}
+
+func TestDeleteIgnoresDetailsOfRemovedTrackers(t *testing.T) {
+	stub := newTrackerStub(t, webAPIQbit52)
+	stub.trackerInfo = strings.Replace(stub.trackerInfo, `"status":2,"msg":""`, `"status":2,"msg":"retired"`, 1)
+	svc, _, ids := newStubService(t, nil, stub)
+	id := ids[0]
+	message := &models.RuleCondition{Field: FieldTrackerMessage, Operator: models.OperatorContains, Value: "retired"}
+	preview, err := svc.PreviewTagRule(t.Context(), id, tagRuleWhen("*", message), 100, 0)
+	require.NoError(t, err)
+	require.Equal(t, 1, preview.TotalMatches)
+
+	stub.mu.Lock()
+	stub.trackers = strings.ReplaceAll(stub.trackers, "beta.example.invalid", "delta.example.invalid")
+	stub.trackerInfo = strings.ReplaceAll(strings.ReplaceAll(stub.trackerInfo, "beta.example.invalid", "delta.example.invalid"), "retired", "")
+	stub.mu.Unlock()
+	syncSealed(t, svc, id)
+
+	rule := parityDeleteRule(DeleteModeWithFiles, message)
+	rule.ID = 1
+	rule.TrackerPattern = "delta.example.invalid"
+	_, err = svc.applyRulesForInstance(t.Context(), id, true, []*models.Automation{rule}, false)
+	require.NoError(t, err)
+	require.Empty(t, runDeletedHashes(stub))
+
+	message.Negate = true
+	_, err = svc.applyRulesForInstance(t.Context(), id, true, []*models.Automation{rule}, false)
+	require.NoError(t, err)
+	require.Empty(t, runDeletedHashes(stub))
+
+	rule.Conditions.Delete.Condition = &models.RuleCondition{Field: FieldTrackerStatus, Operator: models.OperatorEqual, Value: "working", Negate: true}
+	_, err = svc.applyRulesForInstance(t.Context(), id, true, []*models.Automation{rule}, false)
+	require.NoError(t, err)
+	require.Empty(t, runDeletedHashes(stub))
+
+	rule.Conditions.Delete.Condition = &models.RuleCondition{Field: FieldTrackerStatus, Operator: models.OperatorEqual, Value: "error"}
+	draft := *rule
+	draft.Enabled = false
+	preview, err = svc.PreviewDeleteRule(t.Context(), id, &draft, 100, 0, "")
+	require.NoError(t, err)
+	require.Zero(t, preview.TotalMatches)
+
+	stub.mu.Lock()
+	stub.torrents = strings.Replace(stub.torrents, `"has_other_announce_error":true`, `"has_other_announce_error":false`, 1)
+	stub.mu.Unlock()
+	syncSealed(t, svc, id)
+	preview, err = svc.PreviewDeleteRule(t.Context(), id, &draft, 100, 0, "")
+	require.NoError(t, err)
+	require.Equal(t, 1, preview.TotalMatches)
+	_, err = svc.applyRulesForInstance(t.Context(), id, true, []*models.Automation{rule}, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{lookupHashTwoTrackers}, runDeletedHashes(stub))
+}
+
+type syncDuringClaimCheck func()
+
+func (syncNow syncDuringClaimCheck) ClaimCheck(int) func(string) bool {
+	syncNow()
+	return nil
+}
+
+func TestDeleteDoesNotCombineOldAgeWithReplacementTrackers(t *testing.T) {
+	stub := newTrackerStub(t, webAPIQbit52)
+	stub.torrents = strings.Replace(stub.torrents, `"name":`, `"added_on":1,"name":`, 1)
+	svc, _, ids := newStubService(t, nil, stub)
+	id := ids[0]
+	rule := parityDeleteRule(DeleteModeWithFiles, &models.RuleCondition{Field: FieldAddedOn, Operator: models.OperatorGreaterThan, Value: "86400"})
+	rule.ID = 1
+	rule.TrackerPattern = "delta.example.invalid"
+	svc.SetClaimedTorrents(syncDuringClaimCheck(func() {
+		stub.mu.Lock()
+		stub.torrents = strings.Replace(stub.torrents, `"added_on":1`, fmt.Sprintf(`"added_on":%d`, svc.now().Unix()), 1)
+		stub.trackers = strings.ReplaceAll(stub.trackers, "beta.example.invalid", "delta.example.invalid")
+		stub.mu.Unlock()
+		syncSealed(t, svc, id)
+	}))
+	_, err := svc.applyRulesForInstance(t.Context(), id, true, []*models.Automation{rule}, false)
+	require.NoError(t, err)
+	require.Empty(t, runDeletedHashes(stub))
+
+	svc.SetClaimedTorrents(nil)
+	rule.Conditions.Delete.Condition = ratioBelow("1")
+	_, err = svc.applyRulesForInstance(t.Context(), id, true, []*models.Automation{rule}, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{lookupHashTwoTrackers}, runDeletedHashes(stub))
 }

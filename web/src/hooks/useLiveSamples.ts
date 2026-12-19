@@ -4,17 +4,37 @@
  */
 
 import { api } from "@/lib/api"
+import { getBootCacheGeneration, readCachedLiveSamples, saveCachedLiveSamples } from "@/lib/boot-cache"
 import { LIVE_SLOT_MS } from "@/lib/dashboard-overview"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useCallback } from "react"
 
-/** Reads the Live samples of the server while enabled, again each 2 seconds while the page is visible, and at once when the page shows again. */
+export function liveSamplesQuery() {
+  return {
+    queryKey: ["live-samples"],
+    queryFn: async () => {
+      const generation = getBootCacheGeneration()
+      const data = await api.getLiveSamples()
+      saveCachedLiveSamples(data, generation)
+      return data
+    },
+    staleTime: LIVE_SLOT_MS,
+  }
+}
+
 export function useLiveSamples(enabled: boolean) {
   return useQuery({
-    queryKey: ["live-samples"],
-    queryFn: () => api.getLiveSamples(),
+    ...liveSamplesQuery(),
     enabled,
+    initialData: () => readCachedLiveSamples(),
+    initialDataUpdatedAt: 0,
     staleTime: 0,
     refetchInterval: LIVE_SLOT_MS,
     refetchOnWindowFocus: true,
   })
+}
+
+export function usePrefetchLiveSamples() {
+  const queryClient = useQueryClient()
+  return useCallback(() => void queryClient.prefetchQuery(liveSamplesQuery()), [queryClient])
 }

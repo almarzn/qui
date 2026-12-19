@@ -1,15 +1,17 @@
 {
   "page": {
-    "title": "Přenosy",
-    "description": "Sledujte, co qui přesouvá mezi instancemi a co sdílíte s ostatními."
+    "title": "Přenosy"
   },
   "tabs": {
     "transfers": "Přenosy",
-    "shares": "Sdílení"
+    "shares": "Sdílení",
+    "running_one": "{{count}} běží",
+    "running_few": "{{count}} běží",
+    "running_many": "{{count}} běží",
+    "running_other": "{{count}} běží"
   },
   "chips": {
     "label": "Zobrazit",
-    "all": "Vše",
     "active": "Aktivní",
     "waiting": "Čekající",
     "finished": "Dokončené",
@@ -34,11 +36,12 @@
     "byDeletedRule": "Pravidlem, které už neexistuje",
     "retryAt": "Další pokus {{time}}",
     "timeLeft": "Zbývá {{time}}",
-    "unknownInstance": "Instance {{id}}"
+    "unknownInstance": "Instance {{id}}",
+    "bytes": "{{done}} z {{total}}"
   },
   "ways": {
     "sftp": "Kopie přes SFTP",
-    "local": "Kopie na disku qui",
+    "local": "Propojení nebo kopie na disku qui",
     "none": "Bez kopie",
     "bittorrent": "BitTorrent",
     "fallback": "Neznámý způsob"
@@ -51,7 +54,8 @@
     "done": "Hotovo",
     "failed": "Selhalo",
     "cancelled": "Zrušeno",
-    "fallback": "Neznámý stav"
+    "fallback": "Neznámý stav",
+    "cancelling": "Ruší se…"
   },
   "hints": {
     "tcpAndUtp": "{{instance}} používá výchozí volbu qBittorrentu „TCP a μTP“. V testech qui bylo „jen TCP“ asi třikrát rychlejší. Změňte to v nastavení BitTorrent instance {{instance}}."
@@ -63,7 +67,6 @@
     "remove": "Odstranit",
     "retried": "Přenos běží znovu.",
     "cancelled": "qui ruší přenos a vrací zpět, co udělal.",
-    "removed": "Řádek je odstraněn.",
     "failed": "Selhalo: {{message}}"
   },
   "cancelDialog": {
@@ -74,11 +77,18 @@
   },
   "list": {
     "description": "Torrenty, které qui přesouvá do jiné instance, a běhy pravidel s akcí Exportovat do instance.",
-    "empty": "Zatím tu není žádný přenos.",
     "pages": "Stránky seznamu",
     "range": "{{from}}–{{to}} z {{total}}",
     "previous": "Předchozí",
-    "next": "Další"
+    "next": "Další",
+    "nothing": {
+      "all": "Zatím žádný přenos",
+      "active": "Nic se nepřenáší",
+      "waiting": "Nic nečeká",
+      "finished": "Zatím nic nedokončeno",
+      "failed": "Nic neselhalo"
+    },
+    "nothingHint": "Spusťte ho přes „Přenést do instance…“ v nabídce torrentu, nebo pravidlem „Exportovat do instance“."
   },
   "bulk": {
     "label": "Vybrané řádky",
@@ -173,40 +183,55 @@
   "form": {
     "target": "Cílová instance",
     "targetPlaceholder": "Vyberte instanci",
+    "noTarget": "Žádná instance",
     "noTargets": "Přidejte další instanci, abyste do ní mohli přenášet torrenty.",
     "savePath": "Cesta uložení",
     "savePathHelp": "Složka v cíli. qui pod ní zachová složky torrentu a jeho křížových sdílení. Prázdné pole použije cestu uložení kategorie v cíli, nebo výchozí cestu uložení cíle, když není nastavena žádná kategorie. S prázdnou cestou torrent navíc dostane Automatickou správu torrentů, pokud je to výchozí režim cíle.",
     "savePathPlaceholder": "Výchozí cesta uložení cíle",
     "savePathPlaceholderCategory": "Cesta uložení kategorie",
+    "savePathFromSource": "Ponechat cestu uložení ze zdroje",
+    "savePathFromSourceHelp": "Každý torrent si ponechá svou složku. Pokud obě instance vidí tuto složku na stejné cestě, nic se nekopíruje. Křížové sdílení, které jde do instance pro křížové sdílení cíle, dostane složku z vašeho nastavení křížového sdílení.",
     "category": "Kategorie",
     "noCategory": "Žádná kategorie",
+    "sameAsSource": "Stejná jako ve zdroji",
     "tags": "Tagy",
     "tagsPlaceholder": "tag1, tag2",
+    "extraTags": "Další tagy",
+    "tagsFromSource": "Ponechat tagy ze zdroje",
     "after": "Po přenosu",
     "afterHelp": "Co qui udělá s torrentem ve zdroji, jakmile ho cíl seeduje.",
     "afterOptions": {
       "removeWithFiles": "Odstranit torrent i jeho soubory ze zdroje",
       "keepFiles": "Odstranit torrent ze zdroje a ponechat jeho soubory",
-      "keepSeeding": "Dál seedovat ve zdroji"
+      "keepSeeding": "Dál seedovat ve zdroji",
+      "keepStopped": "Zastavit torrent ve zdroji a ponechat ho"
     },
     "leaveStopped": "Nechat torrent v cíli zastavený",
+    "moveCrossSeeds": "Přenést i jeho křížová sdílení",
+    "moveCrossSeedsHelp": "Když je vypnuto, jeho křížová sdílení zůstanou na zdroji se svými soubory, pokud je nepřenesete také.",
     "way": "Způsob",
     "wayHelp": "Auto kopíruje přes qui, když qui vidí soubory jedné strany na vlastním disku. Jinak předá soubory přenosovým torrentem mezi oběma qBittorrenty.",
     "wayOptions": {
       "auto": "Auto",
       "copy": "Kopírovat přes qui",
       "bittorrent": "Přenosový torrent"
-    }
+    },
+    "moreOptions": "Další možnosti",
+    "moreOptionsHint": "Cesta uložení, kategorie, tagy, křížová sdílení, způsob, zastavený v cíli",
+    "changedCount_one": "{{count}} změněna",
+    "changedCount_few": "{{count}} změněny",
+    "changedCount_other": "{{count}} změněno"
   },
   "dialog": {
     "title": "Přenést do jiné instance",
-    "verified": "qui zkontroluje v cíli každý kus, než změní zdroj.",
+    "verified": "qui změní torrent a jeho soubory ve zdroji, až když cíl má každý kus.",
     "warningsMore": "Zobrazit celá varování",
     "warningsLess": "Zobrazit jeden řádek každého varování",
     "start": "Spustit přenos",
     "starting": "Spouštění…",
     "started": "Přenos {{name}} čeká, až na něj přijde řada.",
-    "cancel": "Zavřít"
+    "cancel": "Zavřít",
+    "showTransfers": "Zobrazit přenosy"
   },
   "summary": {
     "title": "Souhrn",
@@ -219,15 +244,88 @@
     "free": "Volné místo v cíli",
     "unknown": "Neznámé",
     "freeUnknown": "Volné místo není známé: qBittorrent před verzí 5.3 ho hlásí jen pro svou výchozí cestu uložení.",
+    "newCategories_one": "Nová kategorie na {{instance}}: {{categories}}",
+    "newCategories_few": "Nové kategorie na {{instance}}: {{categories}}",
+    "newCategories_many": "Nové kategorie na {{instance}}: {{categories}}",
+    "newCategories_other": "Nové kategorie na {{instance}}: {{categories}}",
+    "pathOnBoth": "Ve zdroji i v cíli:",
+    "pathOnSource": "Ve zdroji:",
+    "pathOnTarget": "V cíli:",
     "notEnoughSpace": "Cíl má méně volného místa, než přenos potřebuje.",
     "noFileAccess": "qui nevidí soubory na instanci {{instance}}, takže soubor s jiným obsahem na stejné cestě může být nahrazen.",
-    "crossSeedsStay_one": "{{count}} křížové sdílení zůstává na instanci {{source}}. Čte tyto soubory přes hardlinky, a qui nemůže na instanci {{target}} vytvářet hardlinky bez přístupu k souborům. Chcete-li ho přenést také, dejte qui přístup k souborům instance {{target}}, na vlastním disku qui nebo přes SSH, nebo na instanci {{target}} spusťte křížové sdílení znovu.",
-    "crossSeedsStay_few": "{{count}} křížová sdílení zůstávají na instanci {{source}}. Čtou tyto soubory přes hardlinky, a qui nemůže na instanci {{target}} vytvářet hardlinky bez přístupu k souborům. Chcete-li je přenést také, dejte qui přístup k souborům instance {{target}}, na vlastním disku qui nebo přes SSH, nebo na instanci {{target}} spusťte křížové sdílení znovu.",
-    "crossSeedsStay_other": "{{count}} křížových sdílení zůstává na instanci {{source}}. Čtou tyto soubory přes hardlinky, a qui nemůže na instanci {{target}} vytvářet hardlinky bez přístupu k souborům. Chcete-li je přenést také, dejte qui přístup k souborům instance {{target}}, na vlastním disku qui nebo přes SSH, nebo na instanci {{target}} spusťte křížové sdílení znovu.",
-    "crossSeedsStayForced_one": "{{count}} křížové sdílení zůstává na instanci {{source}}. Čte tyto soubory přes hardlinky, a přenosový torrent hardlinky vytvářet nemůže. Chcete-li ho přenést také, vyberte způsob „Auto“ nebo „Kopírovat přes qui“.",
-    "crossSeedsStayForced_few": "{{count}} křížová sdílení zůstávají na instanci {{source}}. Čtou tyto soubory přes hardlinky, a přenosový torrent hardlinky vytvářet nemůže. Chcete-li je přenést také, vyberte způsob „Auto“ nebo „Kopírovat přes qui“.",
-    "crossSeedsStayForced_other": "{{count}} křížových sdílení zůstává na instanci {{source}}. Čtou tyto soubory přes hardlinky, a přenosový torrent hardlinky vytvářet nemůže. Chcete-li je přenést také, vyberte způsob „Auto“ nebo „Kopírovat přes qui“.",
+    "crossSeedsStay_one": "{{count}} křížové sdílení zůstává na instanci {{source}}. Má vlastní soubory přes hardlinky, a qui nemůže na instanci {{target}} vytvářet hardlinky bez přístupu k souborům. Chcete-li ho přenést také, dejte qui přístup k souborům instance {{target}}, na vlastním disku qui nebo přes SSH, nebo na instanci {{target}} spusťte křížové sdílení znovu.",
+    "crossSeedsStay_few": "{{count}} křížová sdílení zůstávají na instanci {{source}}. Mají vlastní soubory přes hardlinky, a qui nemůže na instanci {{target}} vytvářet hardlinky bez přístupu k souborům. Chcete-li je přenést také, dejte qui přístup k souborům instance {{target}}, na vlastním disku qui nebo přes SSH, nebo na instanci {{target}} spusťte křížové sdílení znovu.",
+    "crossSeedsStay_other": "{{count}} křížových sdílení zůstává na instanci {{source}}. Mají vlastní soubory přes hardlinky, a qui nemůže na instanci {{target}} vytvářet hardlinky bez přístupu k souborům. Chcete-li je přenést také, dejte qui přístup k souborům instance {{target}}, na vlastním disku qui nebo přes SSH, nebo na instanci {{target}} spusťte křížové sdílení znovu.",
+    "crossSeedsStayForced_one": "{{count}} křížové sdílení zůstává na instanci {{source}}. Má vlastní soubory přes hardlinky, a přenosový torrent hardlinky vytvářet nemůže. Chcete-li ho přenést také, vyberte způsob „Auto“ nebo „Kopírovat přes qui“.",
+    "crossSeedsStayForced_few": "{{count}} křížová sdílení zůstávají na instanci {{source}}. Mají vlastní soubory přes hardlinky, a přenosový torrent hardlinky vytvářet nemůže. Chcete-li je přenést také, vyberte způsob „Auto“ nebo „Kopírovat přes qui“.",
+    "crossSeedsStayForced_other": "{{count}} křížových sdílení zůstává na instanci {{source}}. Mají vlastní soubory přes hardlinky, a přenosový torrent hardlinky vytvářet nemůže. Chcete-li je přenést také, vyberte způsob „Auto“ nebo „Kopírovat přes qui“.",
+    "crossSeedsLeft_one": "{{count}} křížové sdílení zůstane na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá.",
+    "crossSeedsLeft_few": "{{count}} křížová sdílení zůstanou na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá.",
+    "crossSeedsLeft_other": "{{count}} křížových sdílení zůstane na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá.",
+    "crossSeedsLeftLinked_one": "{{count}} křížové sdílení zůstane na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá. Má vlastní soubory přes hardlinky.",
+    "crossSeedsLeftLinked_few": "{{count}} křížová sdílení zůstanou na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá. Mají vlastní soubory přes hardlinky.",
+    "crossSeedsLeftLinked_other": "{{count}} křížových sdílení zůstane na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá. Mají vlastní soubory přes hardlinky.",
+    "crossSeedsLeftAtPath_one": "{{count}} křížové sdílení zůstane na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá. Sdílí soubory na stejné cestě, takže na instanci {{source}} zůstanou a qui je neodstraní, ani když odejde. Křížové sdílení přes hardlinky nebo reflinky tomu zabrání.",
+    "crossSeedsLeftAtPath_few": "{{count}} křížová sdílení zůstanou na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá. Sdílejí soubory na stejné cestě, takže soubory na instanci {{source}} zůstanou a qui je neodstraní, ani když křížová sdílení odejdou. Křížová sdílení přes hardlinky nebo reflinky tomu zabrání.",
+    "crossSeedsLeftAtPath_other": "{{count}} křížových sdílení zůstane na instanci {{source}}, protože volba „Přenést i jeho křížová sdílení“ je vypnutá. Sdílejí soubory na stejné cestě, takže soubory na instanci {{source}} zůstanou a qui je neodstraní, ani když křížová sdílení odejdou. Křížová sdílení přes hardlinky nebo reflinky tomu zabrání.",
+    "linkedFiles_one": "{{count}} soubor už je na instanci {{target}} z dřívějšího přenosu. qui ho tam propojí, nebo ho zkopíruje, když propojení selže.",
+    "linkedFiles_few": "{{count}} soubory už jsou na instanci {{target}} z dřívějšího přenosu. qui je tam propojí, nebo zkopíruje soubor, jehož propojení selže.",
+    "linkedFiles_other": "{{count}} souborů už je na instanci {{target}} z dřívějšího přenosu. qui je tam propojí, nebo zkopíruje soubor, jehož propojení selže.",
     "crossSeed": "Křížové sdílení",
     "crossSeedInstance": "Na instanci {{instance}}"
+  },
+  "currentSteps": {
+    "prepare": "Příprava obou stran",
+    "copyHardlink": "Kopírování hardlinku",
+    "check": "Kontrola v cíli",
+    "checkFiles": "Kontrola souborů na cíli",
+    "checkPartials": "Kontrola částečných souborů na cíli",
+    "place": "Umísťování souborů",
+    "after": "Vyřizování zdroje",
+    "removePlaced": "Odstraňování umístěných souborů",
+    "fallBackToSftp": "Kopírování přes SFTP místo toho"
+  },
+  "batch": {
+    "from": "Z {{instance}}",
+    "plan": "qui spustí jeden přenos pro každý torrent nebo pro každou skupinu torrentů, které sdílejí soubory. Průběh ukazuje zpráva.",
+    "newCategories": "{{instance}} vytvoří každou kategorii, kterou nemá.",
+    "planning": "Naplánováno {{planned, number}} z {{total, number}}",
+    "route": "Z {{source}} do {{target}}",
+    "stop": "Zastavit",
+    "done_one": "Spuštěn {{count, number}} torrent",
+    "done_few": "Spuštěny {{count, number}} torrenty",
+    "done_many": "Spuštěno {{count, number}} torrentu",
+    "done_other": "Spuštěno {{count, number}} torrentů",
+    "transfers_one": "V {{count, number}} přenosu",
+    "transfers_few": "Ve {{count, number}} přenosech",
+    "transfers_many": "V {{count, number}} přenosu",
+    "transfers_other": "V {{count, number}} přenosech",
+    "skipped_one": "{{count, number}} přeskočen: {{reason}}",
+    "skipped_few": "{{count, number}} přeskočeny: {{reason}}",
+    "skipped_many": "{{count, number}} přeskočeno: {{reason}}",
+    "skipped_other": "{{count, number}} přeskočeno: {{reason}}",
+    "stopped_one": "Zastaveno před {{count, number}} torrentem",
+    "stopped_few": "Zastaveno před {{count, number}} torrenty",
+    "stopped_many": "Zastaveno před {{count, number}} torrentu",
+    "stopped_other": "Zastaveno před {{count, number}} torrenty",
+    "lost": "qui se restartoval během plánování přenosů",
+    "lostHint": "Znovu označte torrenty a spusťte jejich přenosy.",
+    "reasons": {
+      "held": "Torrent drží jiný přenos.",
+      "moving": "qBittorrent torrent přesouvá.",
+      "incomplete": "Torrent není kompletní.",
+      "other": "Jiné důvody. Log qui uvádí každý torrent."
+    },
+    "uniqueSize": "Jedinečná velikost",
+    "freeAt": "Volné místo v {{folder}}. Některé torrenty mohou skončit v jiných složkách. Až na něj přijde řada, každý přenos ověří volné místo v nejvyšší společné složce svých torrentů, pokud ho qui dokáže přečíst. Disk připojený pod touto složkou se neověřuje.",
+    "linkedTorrents_one": "Dřívější přenos uložil soubory {{count}} torrentu na instanci {{target}}, takže qui propojí soubory, které tam stále jsou, kde to jde, a zbytek zkopíruje.",
+    "linkedTorrents_few": "Dřívější přenos uložil soubory {{count}} torrentů na instanci {{target}}, takže qui propojí soubory, které tam stále jsou, kde to jde, a zbytek zkopíruje.",
+    "linkedTorrents_other": "Dřívější přenos uložil soubory {{count}} torrentů na instanci {{target}}, takže qui propojí soubory, které tam stále jsou, kde to jde, a zbytek zkopíruje."
+  },
+  "settings": {
+    "title": "Přenosy",
+    "description": "Nový přenos a nová akce „Přenést do instance“ začínají s těmito hodnotami. Uložený pracovní postup si ponechá své hodnoty.",
+    "save": "Uložit",
+    "saved": "Výchozí hodnoty přenosu uloženy"
   }
 }

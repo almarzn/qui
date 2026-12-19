@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { SystemNoticeMenuItems } from "@/components/layout/SystemNoticeMenuItems"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -12,37 +13,32 @@ import { SystemNoticeDialog } from "@/components/ui/SystemNotice"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { useOpenSystemNotice } from "@/hooks/useSystemNotices"
 import "@/i18n"
+import { stubPhone } from "@/test/stubPhone"
 import type { SystemNotice } from "@/types"
 
 const open: SystemNotice[] = [
-  { kind: "recording_stopped", severity: "error", cause: "attempt to write a readonly database", openedAt: new Date(Date.now() - 4 * 60 * 1000).toISOString() },
-  { kind: "brand_new_kind", severity: "error", cause: "something new broke", openedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString() },
+  { kind: "recording_stopped", severity: "error", dismissible: false, cause: "attempt to write a readonly database", openedAt: new Date(Date.now() - 4 * 60 * 1000).toISOString() },
+  { kind: "brand_new_kind", severity: "error", dismissible: false, cause: "something new broke", openedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString() },
 ]
 
-// The header menu and the phone menu wire the rows and the dialog the same way.
+const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+
 function Menu({ notices }: { notices: SystemNotice[] }) {
   const openNotice = useOpenSystemNotice(notices)
   return (
-    <TooltipProvider>
-      <DropdownMenu defaultOpen>
-        <DropdownMenuTrigger>menu</DropdownMenuTrigger>
-        <DropdownMenuContent>
-          <SystemNoticeMenuItems notices={notices} onOpen={openNotice.open} />
-        </DropdownMenuContent>
-      </DropdownMenu>
-      <SystemNoticeDialog notice={openNotice.notice} returnFocusTo={openNotice.menuButton} onClose={openNotice.close} />
-    </TooltipProvider>
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <DropdownMenu defaultOpen>
+          <DropdownMenuTrigger>menu</DropdownMenuTrigger>
+          <DropdownMenuContent>
+            <SystemNoticeMenuItems notices={notices} onOpen={openNotice.open} />
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <SystemNoticeDialog notice={openNotice.notice} returnFocusTo={openNotice.menuButton} onClose={openNotice.close} />
+      </TooltipProvider>
+    </QueryClientProvider>
   )
 }
-
-beforeAll(() => {
-  // jsdom has no ResizeObserver, and the Radix popper measures its anchor with one.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
-})
 
 afterEach(cleanup)
 
@@ -69,13 +65,11 @@ describe("SystemNoticeMenuItems", () => {
     expect(screen.queryByRole("menu")).toBeNull()
   })
 
-  // regression: #4110
   it("keeps the age in an open dialog up to date", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "Date"] })
     try {
       const justOpened: SystemNotice = { ...open[0], openedAt: new Date().toISOString() }
       render(<Menu notices={[justOpened]} />)
-      // The fake setInterval stops the polling of findBy, so the test queries at once.
       fireEvent.click(screen.getByRole("menuitem", { name: /Recording stopped/ }))
       const dialog = screen.getByRole("dialog", { name: "Recording stopped" })
       expect(dialog.textContent).toContain("1 minute ago")
@@ -88,7 +82,6 @@ describe("SystemNoticeMenuItems", () => {
     }
   })
 
-  // regression: #4110
   it("gives focus back to the menu button when the dialog closes", async () => {
     render(<Menu notices={open} />)
     fireEvent.click(await screen.findByRole("menuitem", { name: /Recording stopped/ }))
@@ -97,12 +90,10 @@ describe("SystemNoticeMenuItems", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }))
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
-    // Radix moves the focus of a closed dialog on the next task.
     await act(() => new Promise((resolve) => setTimeout(resolve, 0)))
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "menu" }))
   })
 
-  // regression: #4110
   it("keeps the dialog closed when a notice that closed while open comes back", async () => {
     const { rerender } = render(<Menu notices={open} />)
     fireEvent.click(await screen.findByRole("menuitem", { name: /Recording stopped/ }))
@@ -113,5 +104,20 @@ describe("SystemNoticeMenuItems", () => {
     rerender(<Menu notices={open} />)
 
     expect(screen.queryByRole("dialog")).toBeNull()
+  })
+
+  it.each([
+    ["upright", "drawer"],
+    ["tablet", "dialog"],
+  ] as const)("on a %s screen, opens SystemNoticeDialog as a %s with a close button", async (screenKind, expected) => {
+    stubPhone(screenKind)
+    render(<Menu notices={open} />)
+
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Recording stopped/ }))
+
+    const panel = await screen.findByRole("dialog", { name: "Recording stopped" })
+    expect(panel.hasAttribute("data-vaul-drawer")).toBe(expected === "drawer")
+    if (expected === "dialog") expect(panel.getAttribute("data-slot")).toBe("dialog-content")
+    expect(screen.getByRole("button", { name: "Close" })).not.toBeNull()
   })
 })

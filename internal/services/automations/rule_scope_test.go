@@ -13,12 +13,10 @@ import (
 	"github.com/autobrr/qui/internal/models"
 )
 
-// noSkipWindow opens the Rule scope of the rules as a dry run and a preview do.
 func noSkipWindow(rules ...*models.Automation) *ruleScope {
 	return newRuleScope(rules, nil, nil)
 }
 
-// scopeTestTorrent returns a torrent with one tracker for each domain. The first is the tracker in use.
 func scopeTestTorrent(hash string, hasMetadata bool, domains ...string) qbt.Torrent {
 	torrent := qbt.Torrent{Hash: hash, HasMetadata: new(hasMetadata)}
 	for _, domain := range domains {
@@ -35,18 +33,15 @@ func TestRuleScope(t *testing.T) {
 	byName := &models.RuleCondition{Field: models.FieldName, Operator: models.OperatorContains, Value: "a"}
 	pauseReadsPrivate := &models.ActionConditions{Pause: &models.PauseAction{Enabled: true, Condition: privateIs("false", false)}}
 	tests := []struct {
-		name    string
-		pattern string
-		// domains are the trackers of the torrent.
+		name       string
+		pattern    string
 		domains    []string
 		conditions *models.ActionConditions
 		sorting    *models.SortingConfig
 		noMetadata bool
-		// stampAge is the time since a live run selected the torrent for a delete. Zero means no stamp.
-		stampAge time.Duration
-		// noWindow opens the Rule scope as a dry run and a preview do.
-		noWindow bool
-		want     scopeAnswer
+		stampAge   time.Duration
+		noWindow   bool
+		want       scopeAnswer
 	}{
 		{name: "wildcard matches all", pattern: "*", domains: []string{"tracker.example.com"}, want: scopeIn},
 		{name: "wildcard matches empty domains", pattern: "*", domains: nil, want: scopeIn},
@@ -121,7 +116,6 @@ func TestRuleScope(t *testing.T) {
 	}
 }
 
-// A grouped Action is all or none. Only a member without a value stops it.
 func TestRuleScope_GroupDropsMember(t *testing.T) {
 	const tracker = "tracker.example.com"
 	torrentByHash := map[string]qbt.Torrent{
@@ -158,7 +152,6 @@ func TestRuleScope_GroupDropsMember(t *testing.T) {
 	}
 }
 
-// The stub lists the torrent after the delete, as qBittorrent does while it removes the torrent.
 func TestRun_SkipWindowStopsASecondDelete(t *testing.T) {
 	svc, instanceID, stub := newSkipTestService(t, webAPIQbit52)
 	rule := parityDeleteRule(DeleteModeKeepFiles, &models.RuleCondition{Field: models.FieldName, Operator: models.OperatorEqual, Value: "withmeta"})
@@ -170,22 +163,20 @@ func TestRun_SkipWindowStopsASecondDelete(t *testing.T) {
 	}
 
 	run()
-	require.Equal(t, []string{"withmeta"}, deletedHashes(stub))
+	require.Equal(t, []string{withMetaHash}, deletedHashes(stub))
 
 	run()
-	require.Equal(t, []string{"withmeta"}, deletedHashes(stub), "the run inside the Skip window sent a second delete")
+	require.Equal(t, []string{withMetaHash}, deletedHashes(stub), "the run inside the Skip window sent a second delete")
 
-	svc.startSkipWindow(instanceID, []string{"withmeta"}, time.Now().Add(-svc.cfg.SkipWithin))
+	svc.startSkipWindow(instanceID, []string{withMetaHash}, time.Now().Add(-svc.cfg.SkipWithin))
 	run()
-	require.Equal(t, []string{"withmeta", "withmeta"}, deletedHashes(stub))
+	require.Equal(t, []string{withMetaHash, withMetaHash}, deletedHashes(stub))
 }
 
-// A run adds the managed tag back to a torrent that dropped out of the rule. The tag preview
-// lists only the torrents that the rule tags.
 func TestPreview_TorrentWithoutMetadataThatKeepsAManagedTagIsNoTagMatch(t *testing.T) {
 	const torrents = `{
-		"withmeta": {"name": "withmeta", "progress": 1, "state": "stalledUP", "save_path": "/data", "content_path": "/data/withmeta", "has_metadata": true, "private": false},
-		"magnet":   {"name": "magnet", "progress": 0, "state": "metaDL", "save_path": "/data", "content_path": "/data/magnet", "has_metadata": false, "tags": "managed"}
+		"` + withMetaHash + `": {"name": "withmeta", "progress": 1, "state": "stalledUP", "save_path": "/data", "content_path": "/data/withmeta", "has_metadata": true, "private": false},
+		"` + magnetHash + `": {"name": "magnet", "progress": 0, "state": "metaDL", "save_path": "/data", "content_path": "/data/magnet", "has_metadata": false, "tags": "managed"}
 	}`
 	stub := newStubQbt(t, torrents)
 	stub.webAPIVersion = webAPIQbit52
@@ -198,5 +189,94 @@ func TestPreview_TorrentWithoutMetadataThatKeepsAManagedTagIsNoTagMatch(t *testi
 
 	require.NoError(t, err)
 	require.Equal(t, 1, preview.TotalMatches)
-	require.Equal(t, "withmeta", preview.Examples[0].Hash)
+	require.Equal(t, withMetaHash, preview.Examples[0].Hash)
+}
+
+func TestRuleScope_DomainDeduplicationAndFallback(t *testing.T) {
+	t.Parallel()
+
+	const (
+		hashEmpty    = "eeee000000000000000000000000000000000001"
+		hashSingle   = "eeee000000000000000000000000000000000002"
+		hashPair     = "eeee000000000000000000000000000000000003"
+		hashMulti    = "eeee000000000000000000000000000000000004"
+		hashFallback = "eeee000000000000000000000000000000000005"
+	)
+
+	lookup := trackerLookupOf(
+		qbt.Torrent{
+			Hash: hashSingle,
+			Trackers: []qbt.TorrentTracker{
+				{Url: "https://ALPHA.example.invalid/announce1"},
+				{Url: "https://alpha.example.invalid/announce2"},
+				{Url: "** [DHT] **"},
+			},
+		},
+		qbt.Torrent{
+			Hash: hashPair,
+			Trackers: []qbt.TorrentTracker{
+				{Url: "https://zeta.example.invalid/announce"},
+				{Url: "https://beta.example.invalid/announce"},
+				{Url: "https://beta.example.invalid/other"},
+			},
+		},
+		qbt.Torrent{
+			Hash: hashMulti,
+			Trackers: []qbt.TorrentTracker{
+				{Url: "https://delta.example.invalid/announce"},
+				{Url: "https://beta.example.invalid/announce"},
+				{Url: "https://gamma.example.invalid/announce"},
+				{Url: "https://delta.example.invalid/other"},
+			},
+		},
+	)
+	scope := newRuleScope(nil, nil, lookup)
+
+	cases := []struct {
+		name    string
+		torrent qbt.Torrent
+		want    []string
+	}{
+		{name: "empty", torrent: qbt.Torrent{Hash: hashEmpty}, want: []string{}},
+		{name: "deduped single domain", torrent: qbt.Torrent{Hash: hashSingle, Tracker: "https://alpha.example.invalid/announce1"}, want: []string{"alpha.example.invalid"}},
+		{name: "sorted pair without primary tracker", torrent: qbt.Torrent{Hash: hashPair}, want: []string{"beta.example.invalid", "zeta.example.invalid"}},
+		{name: "sorted three or more domains", torrent: qbt.Torrent{Hash: hashMulti, Tracker: "https://alpha.example.invalid/announce"}, want: []string{"alpha.example.invalid", "beta.example.invalid", "delta.example.invalid", "gamma.example.invalid"}},
+		{name: "fallback to sanitized host", torrent: qbt.Torrent{Hash: hashFallback, Tracker: "** [DHT] **"}, want: []string{"DHT"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := scope.trackerDomains(&tc.torrent)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, len(got), cap(got))
+			require.Equal(t, tc.want, scope.trackerDomains(&tc.torrent))
+		})
+	}
+}
+
+func TestRuleScope_PatternMatchesDomainsSeenInAnotherOrder(t *testing.T) {
+	first := scopeTestTorrent(withMetaHash, true, "alpha.example.invalid")
+	second := scopeTestTorrent(magnetHash, true, "beta.example.invalid")
+	scope := noSkipWindow()
+	alpha := &models.Automation{TrackerPattern: "alpha.example.invalid"}
+	beta := &models.Automation{TrackerPattern: "beta.example.invalid"}
+
+	require.Equal(t, scopeIn, scope.answer(alpha, &first))
+	require.Equal(t, scopeOtherTracker, scope.answer(alpha, &second))
+	require.Equal(t, scopeIn, scope.answer(beta, &second))
+	require.Equal(t, scopeOtherTracker, scope.answer(beta, &first))
+
+	both := &models.Automation{TrackerPattern: "*.example.invalid"}
+	require.Equal(t, scopeIn, scope.answer(both, &second))
+	require.Equal(t, scopeIn, scope.answer(both, &first))
+}
+
+func TestRuleScope_UsesTheSuppliedTrackerForTheSameHash(t *testing.T) {
+	scope := noSkipWindow()
+	before := scopeTestTorrent(withMetaHash, true, "alpha.example.invalid")
+	after := scopeTestTorrent(withMetaHash, true, "beta.example.invalid")
+	rule := &models.Automation{TrackerPattern: "beta.example.invalid"}
+
+	require.Equal(t, scopeOtherTracker, scope.answer(rule, &before))
+	require.Equal(t, scopeIn, scope.answer(rule, &after))
 }

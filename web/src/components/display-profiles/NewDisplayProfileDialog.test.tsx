@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { changeLanguage } from "@/i18n"
 import { _resetClientSettingsForTests, createDisplayProfile, markClientSettingsUnavailable, getDisplayProfiles } from "@/lib/client-settings"
+import { stubPhone } from "@/test/stubPhone"
 
 import { NewDisplayProfileDialog } from "./NewDisplayProfileDialog"
 
@@ -30,11 +31,6 @@ beforeEach(() => {
   localStorage.clear()
   _resetClientSettingsForTests()
   markClientSettingsUnavailable()
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
 })
 
 afterEach(() => {
@@ -67,7 +63,7 @@ describe("NewDisplayProfileDialog", () => {
 
     typeName("x".repeat(33))
     expect(screen.getByText("Use 32 characters or fewer.")).not.toBeNull()
-    fireEvent.click(screen.getByRole("button", { name: "Create" }))
+    fireEvent.click(screen.getByRole("button", { name: "Create profile" }))
 
     expect(getDisplayProfiles().profiles).toHaveLength(1)
     expect(onOpenChange).not.toHaveBeenCalled()
@@ -78,11 +74,11 @@ describe("NewDisplayProfileDialog", () => {
     renderDialog()
     typeName("Laptop")
 
-    fireEvent.submit(screen.getByRole("button", { name: "Create" }).closest("form")!)
+    fireEvent.submit((screen.getByRole("button", { name: "Create profile" }) as HTMLButtonElement).form!)
     expect(getDisplayProfiles().profiles).toHaveLength(1)
 
     act(() => markClientSettingsUnavailable())
-    fireEvent.click(screen.getByRole("button", { name: "Create" }))
+    fireEvent.click(screen.getByRole("button", { name: "Create profile" }))
     expect(getDisplayProfiles().profiles).toHaveLength(2)
   })
 
@@ -116,7 +112,7 @@ describe("NewDisplayProfileDialog", () => {
     const { onOpenChange } = renderDialog()
 
     typeName("iPad")
-    fireEvent.click(screen.getByRole("button", { name: "Create" }))
+    fireEvent.click(screen.getByRole("button", { name: "Create profile" }))
 
     const { active, profiles } = getDisplayProfiles()
     expect(profiles).toHaveLength(2)
@@ -132,8 +128,23 @@ describe("NewDisplayProfileDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rocket" }))
     typeName("Desktop phone")
     expect(iconButton().getAttribute("aria-label")).toContain("Rocket")
-    fireEvent.click(screen.getByRole("button", { name: "Create" }))
+    fireEvent.click(screen.getByRole("button", { name: "Create profile" }))
 
     expect(getDisplayProfiles().active.icon).toBe("rocket")
+  })
+
+  it.each([
+    ["upright", "sheet-content", false],
+    ["tablet", "dialog-content", false],
+    ["desktop", "dialog-content", true],
+  ] as const)("on a %s screen, renders as %s and focuses Name on open: %s", async (screenKind, expectedSlot, focusesName) => {
+    stubPhone(screenKind)
+    renderDialog()
+
+    const panel = screen.getByRole("dialog", { name: "New profile" })
+    expect(panel.getAttribute("data-slot")).toBe(expectedSlot)
+    expect(panel.hasAttribute("data-vaul-drawer")).toBe(false)
+    await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true))
+    expect(document.activeElement === screen.getByLabelText("Name")).toBe(focusesName)
   })
 })

@@ -1,15 +1,15 @@
 {
   "page": {
-    "title": "傳輸",
-    "description": "查看 qui 在實例之間移動的內容，以及您與他人分享的內容。"
+    "title": "傳輸"
   },
   "tabs": {
     "transfers": "傳輸",
-    "shares": "共享"
+    "shares": "共享",
+    "running_one": "{{count}} 個進行中",
+    "running_other": "{{count}} 個進行中"
   },
   "chips": {
     "label": "顯示",
-    "all": "全部",
     "active": "進行中",
     "waiting": "等待中",
     "finished": "已完成",
@@ -32,11 +32,12 @@
     "byDeletedRule": "由已刪除的規則啟動",
     "retryAt": "{{time}}重試",
     "timeLeft": "剩餘 {{time}}",
-    "unknownInstance": "實例 {{id}}"
+    "unknownInstance": "實例 {{id}}",
+    "bytes": "{{done}} / {{total}}"
   },
   "ways": {
     "sftp": "透過 SFTP 複製",
-    "local": "在 qui 的磁碟上複製",
+    "local": "在 qui 的磁碟上連結或複製",
     "none": "不複製",
     "bittorrent": "BitTorrent",
     "fallback": "未知方式"
@@ -49,7 +50,8 @@
     "done": "完成",
     "failed": "失敗",
     "cancelled": "已取消",
-    "fallback": "未知狀態"
+    "fallback": "未知狀態",
+    "cancelling": "正在取消…"
   },
   "hints": {
     "tcpAndUtp": "{{instance}} 使用 qBittorrent 的預設設定「TCP 與 μTP」。在 qui 的測試中，「僅 TCP」快約三倍。請在 {{instance}} 的 BitTorrent 設定中變更。"
@@ -61,7 +63,6 @@
     "remove": "移除",
     "retried": "傳輸將重新執行。",
     "cancelled": "qui 取消此傳輸並復原已完成的操作。",
-    "removed": "該列已移除。",
     "failed": "失敗：{{message}}"
   },
   "cancelDialog": {
@@ -72,11 +73,18 @@
   },
   "list": {
     "description": "qui 移到其他實例的種子，以及「匯出到實例」規則的執行紀錄。",
-    "empty": "尚無傳輸。",
     "pages": "清單分頁",
     "range": "第 {{from}}–{{to}} 項，共 {{total}} 項",
     "previous": "上一頁",
-    "next": "下一頁"
+    "next": "下一頁",
+    "nothing": {
+      "all": "尚無傳輸",
+      "active": "沒有進行中的傳輸",
+      "waiting": "沒有等待中的傳輸",
+      "finished": "尚無已完成的傳輸",
+      "failed": "沒有失敗的傳輸"
+    },
+    "nothingHint": "可在種子選單中選擇「傳輸到實例…」，或透過「匯出到實例」規則開始傳輸。"
   },
   "bulk": {
     "label": "已選列",
@@ -149,40 +157,54 @@
   "form": {
     "target": "目標實例",
     "targetPlaceholder": "選擇實例",
+    "noTarget": "無實例",
     "noTargets": "新增另一個實例後才能將種子傳輸過去。",
     "savePath": "儲存路徑",
     "savePathHelp": "目標上的資料夾。qui 會在其下保留種子及其輔種的資料夾結構。留空則使用目標上該分類的儲存路徑，未設定分類時則使用目標的預設儲存路徑。儲存路徑留空時，如果自動種子管理是目標的預設模式，種子也會啟用自動種子管理。",
     "savePathPlaceholder": "目標的預設儲存路徑",
     "savePathPlaceholderCategory": "分類的儲存路徑",
+    "savePathFromSource": "保留來源的儲存路徑",
+    "savePathFromSourceHelp": "每個種子保留自己的資料夾。如果兩個實例在同一路徑看到該資料夾，就不會複製任何檔案。進入目標輔種實例的輔種使用你的輔種設定中的資料夾。",
     "category": "分類",
     "noCategory": "無分類",
+    "sameAsSource": "與來源相同",
     "tags": "標籤",
     "tagsPlaceholder": "標籤1, 標籤2",
+    "extraTags": "額外標籤",
+    "tagsFromSource": "保留來源的標籤",
     "after": "傳輸完成後",
     "afterHelp": "目標開始做種後，qui 如何處理來源上的種子。",
     "afterOptions": {
       "removeWithFiles": "從來源移除種子及其檔案",
       "keepFiles": "從來源移除種子但保留檔案",
-      "keepSeeding": "在來源上繼續做種"
+      "keepSeeding": "在來源上繼續做種",
+      "keepStopped": "在來源上停止該種子並保留"
     },
     "leaveStopped": "在目標上保持種子停止",
+    "moveCrossSeeds": "同時移動其輔種",
+    "moveCrossSeedsHelp": "關閉時，其輔種會連同檔案留在來源上，除非你也傳輸它們。",
     "way": "方式",
     "wayHelp": "自動：當 qui 能在自己的磁碟上存取某一端的檔案時，透過 qui 複製；否則透過兩個 qBittorrent 之間的傳輸種子傳遞檔案。",
     "wayOptions": {
       "auto": "自動",
       "copy": "透過 qui 複製",
       "bittorrent": "傳輸種子"
-    }
+    },
+    "moreOptions": "更多選項",
+    "moreOptionsHint": "儲存路徑、分類、標籤、輔種、方式、在目標上保持停止",
+    "changedCount_one": "已變更 {{count}} 項",
+    "changedCount_other": "已變更 {{count}} 項"
   },
   "dialog": {
     "title": "傳輸到另一個實例",
-    "verified": "qui 會在變更來源之前檢查目標上的每個區塊。",
+    "verified": "qui 只在目標擁有每個區塊之後，才會變更來源上的種子及其檔案。",
     "warningsMore": "顯示完整警告",
     "warningsLess": "每則警告只顯示一行",
     "start": "開始傳輸",
     "starting": "正在開始…",
     "started": "{{name}} 的傳輸正在排隊等候。",
-    "cancel": "關閉"
+    "cancel": "關閉",
+    "showTransfers": "查看傳輸"
   },
   "summary": {
     "title": "摘要",
@@ -195,11 +217,59 @@
     "free": "目標可用空間",
     "unknown": "未知",
     "freeUnknown": "可用空間未知：在 qBittorrent 5.3 之前，qBittorrent 僅回報其預設儲存路徑的可用空間。",
+    "newCategories_other": "{{instance}} 上的新分類：{{categories}}",
+    "pathOnBoth": "來源和目標：",
+    "pathOnSource": "來源：",
+    "pathOnTarget": "目標：",
     "notEnoughSpace": "目標的可用空間少於此傳輸所需的空間。",
     "noFileAccess": "qui 無法檢視 {{instance}} 上的檔案，因此同一路徑下內容不同的檔案可能會被取代。",
-    "crossSeedsStay_other": "{{count}} 個輔種會留在 {{source}}。它們透過硬連結讀取這些檔案，而 qui 在沒有檔案存取權限時無法在 {{target}} 上建立硬連結。若要一併傳輸，請為 qui 提供 {{target}} 的檔案存取權限（qui 自己的磁碟或 SSH），或在 {{target}} 上重新輔種。",
-    "crossSeedsStayForced_other": "{{count}} 個輔種會留在 {{source}}。它們透過硬連結讀取這些檔案，而傳輸種子無法建立硬連結。若要一併傳輸，請選擇方式「自動」或「透過 qui 複製」。",
+    "crossSeedsStay_other": "{{count}} 個輔種會留在 {{source}}。它們透過硬連結保留自己的檔案，而 qui 在沒有檔案存取權限時無法在 {{target}} 上建立硬連結。若要一併傳輸，請為 qui 提供 {{target}} 的檔案存取權限（qui 自己的磁碟或 SSH），或在 {{target}} 上重新輔種。",
+    "crossSeedsStayForced_other": "{{count}} 個輔種會留在 {{source}}。它們透過硬連結保留自己的檔案，而傳輸種子無法建立硬連結。若要一併傳輸，請選擇方式「自動」或「透過 qui 複製」。",
+    "crossSeedsLeft_other": "由於「同時移動其輔種」已關閉，{{count}} 個輔種會留在 {{source}}。",
+    "crossSeedsLeftLinked_other": "由於「同時移動其輔種」已關閉，{{count}} 個輔種會留在 {{source}}。它們透過硬連結保留自己的檔案。",
+    "crossSeedsLeftAtPath_other": "由於「同時移動其輔種」已關閉，{{count}} 個輔種會留在 {{source}}。它們在相同路徑共用檔案，因此這些檔案會留在 {{source}}，輔種離開後 qui 也不會刪除它們。使用硬連結或 reflink 的輔種可避免這種情況。",
+    "linkedFiles_other": "{{count}} 個檔案已在先前的傳輸中放到 {{target}}。qui 會在那裡連結它們，連結失敗的檔案才複製。",
     "crossSeed": "輔種",
     "crossSeedInstance": "新增到 {{instance}}"
+  },
+  "currentSteps": {
+    "prepare": "正在準備兩端",
+    "copyHardlink": "正在複製硬連結",
+    "check": "正在目標上檢查",
+    "checkFiles": "正在目標上檢查檔案",
+    "checkPartials": "正在目標上檢查不完整的檔案",
+    "place": "正在放置檔案",
+    "after": "正在處理來源",
+    "removePlaced": "正在移除放置的檔案",
+    "fallBackToSftp": "正在改為透過 SFTP 複製"
+  },
+  "batch": {
+    "from": "來自 {{instance}}",
+    "plan": "qui 為每個種子或每組共用檔案的種子啟動一個傳輸。訊息會顯示進度。",
+    "newCategories": "{{instance}} 會建立它缺少的每個分類。",
+    "planning": "已規劃 {{planned, number}} / {{total, number}}",
+    "route": "從 {{source}} 到 {{target}}",
+    "stop": "停止",
+    "done_other": "已啟動 {{count, number}} 個種子",
+    "transfers_other": "共 {{count, number}} 次傳輸",
+    "skipped_other": "已略過 {{count, number}} 個：{{reason}}",
+    "stopped_other": "已停止，剩餘 {{count, number}} 個種子未規劃",
+    "lost": "qui 在規劃傳輸時重新啟動了",
+    "lostHint": "請重新勾選這些種子以開始傳輸。",
+    "reasons": {
+      "held": "另一個傳輸占用了該種子。",
+      "moving": "qBittorrent 正在移動該種子。",
+      "incomplete": "該種子尚未完成。",
+      "other": "其他原因。qui 日誌列出了每個種子。"
+    },
+    "uniqueSize": "唯一大小",
+    "freeAt": "{{folder}} 的可用空間。部分種子可能會放到其他資料夾。每個傳輸輪到時，會在 qui 能讀取時檢查其種子共同的頂層資料夾的可用空間。掛載在該資料夾下的磁碟不會被檢查。",
+    "linkedTorrents_other": "先前的傳輸已把 {{count}} 個種子的檔案放到 {{target}}，因此 qui 會盡可能連結仍在那裡的檔案，並複製其餘檔案。"
+  },
+  "settings": {
+    "title": "傳輸",
+    "description": "新傳輸和新的「傳輸到實例」動作會以這些值開始。已儲存的工作流程保留自己的值。",
+    "save": "儲存",
+    "saved": "傳輸預設值已儲存"
   }
 }

@@ -16,12 +16,12 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/autobrr/go-cache/ttlcache"
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/autobrr/go-torrent/bencode"
 	"github.com/stretchr/testify/require"
@@ -32,6 +32,7 @@ import (
 	"github.com/autobrr/qui/internal/qbittorrent"
 	"github.com/autobrr/qui/internal/services/crossseed/gazellemusic"
 	"github.com/autobrr/qui/pkg/hardlinktree"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
 type catalogReplaySync struct {
@@ -42,7 +43,7 @@ type catalogReplaySync struct {
 }
 
 func (m *catalogReplaySync) GetTorrentRefs(_ context.Context, _ int, filter qbittorrent.TorrentRefFilter) ([]*qbt.Torrent, error) {
-	if len(filter.Hashes) == 0 || slices.Contains(filter.Hashes, m.source.Hash) {
+	if len(filter.Hashes) == 0 || slices.ContainsFunc(filter.Hashes, func(h infohash.Hash) bool { return h.Is(m.source.Hash) }) {
 		return []*qbt.Torrent{m.source}, nil
 	}
 	return nil, nil
@@ -62,12 +63,12 @@ func (m *catalogReplaySync) AddTorrent(ctx context.Context, id int, data []byte,
 	return m.renameOnlySyncManager.AddTorrent(ctx, id, data, options)
 }
 
-func (m *catalogReplaySync) RenameTorrentFile(ctx context.Context, id int, hash, oldPath, newPath string) error {
+func (m *catalogReplaySync) RenameTorrentFile(ctx context.Context, id int, hash, oldPath, newPath string, _ qbittorrent.Actor) error {
 	m.bulkActions = append(m.bulkActions, "rename:"+oldPath+"->"+newPath)
-	return m.renameOnlySyncManager.RenameTorrentFile(ctx, id, hash, oldPath, newPath)
+	return m.renameOnlySyncManager.RenameTorrentFile(ctx, id, hash, oldPath, newPath, qbittorrent.Actor{Kind: qbittorrent.ActorUser})
 }
 
-func (m *catalogReplaySync) RenameTorrentFolder(_ context.Context, _ int, hash, oldPath, newPath string) error {
+func (m *catalogReplaySync) RenameTorrentFolder(_ context.Context, _ int, hash, oldPath, newPath string, _ qbittorrent.Actor) error {
 	m.bulkActions = append(m.bulkActions, "rename:"+oldPath+"->"+newPath)
 	for i := range m.files[hash] {
 		file := &m.files[hash][i]
@@ -116,27 +117,22 @@ func catalogReplay(t *testing.T, sourceBytes, targetBytes []byte, host, mode str
 	require.NoError(t, err)
 	targetMeta, err := ParseTorrentMetadataWithInfo(targetBytes)
 	require.NoError(t, err)
-	wantRecheck := mode == "regular" && !slices.EqualFunc(sourceMeta.Files, targetMeta.Files, func(a, b qbt.TorrentFile) bool { return a.Name == b.Name && a.Size == b.Size })
 	total := sourceFilesTotalSize(sourceMeta.Files)
 	instance := &models.Instance{ID: 1, Name: "catalog", HasLocalFilesystemAccess: true, HardlinkBaseDir: filepath.Join(temp, "links"), UseHardlinks: mode == "hardlink", UseReflinks: mode == "reflink"}
-	svc, base, candidate := newRenameOnlyService(t, instance, sourceMeta.HashV1, sourceMeta.Name, sourceMeta.Files, targetMeta.HashV1, targetMeta.Files)
-	source := candidate.Torrents[0]
+	base, source := renameOnlySource(sourceMeta.HashV1.String(), sourceMeta.Name, sourceMeta.Files, targetMeta.HashV1.String(), targetMeta.Files)
 	source.Size, source.TotalSize = total, total
 	source.Tracker = "https://flacsfor.me/announce"
 	if host == "redacted.sh" {
 		source.Tracker = "https://home.opsfet.ch/announce"
 	}
 	source.ContentPath = filepath.Join(temp, "data", filepath.FromSlash(sourceMeta.Files[0].Name))
-	base.props[sourceMeta.HashV1].SavePath = filepath.Join(temp, "data")
+	base.props[sourceMeta.HashV1.String()].SavePath = filepath.Join(temp, "data")
 	for _, file := range sourceMeta.Files {
 		name := filepath.Join(temp, "data", filepath.FromSlash(file.Name))
 		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0o755))
 		require.NoError(t, os.WriteFile(name, []byte("metadata replay placeholder"), 0o600))
 	}
 	sync := &catalogReplaySync{renameOnlySyncManager: base, source: source, sourceBytes: sourceBytes}
-	svc.syncManager = sync
-	svc.settler = idleSettler(sync)
-	svc.searchResultCache = ttlcache.New[string, cachedTorrentSearchResults]()
 	settings := models.DefaultCrossSeedAutomationSettings()
 	settings.GazelleEnabled = true
 	if host == "redacted.sh" {
@@ -144,10 +140,11 @@ func catalogReplay(t *testing.T, sourceBytes, targetBytes []byte, host, mode str
 	} else {
 		settings.OrpheusAPIKey = "test-key"
 	}
-	svc.automationSettingsLoader = func(context.Context) (*models.CrossSeedAutomationSettings, error) { return settings, nil }
+	parts := renameParts(instance, Parts{Sync: sync, Settings: fixedSettings{settings: settings}})
 	backend := &catalogReplayBackend{Backend: local.NewBackend()}
-	svc.SetBackendPool(fsops.NewPool(svc.instanceStore, backend))
-	withAdder(svc)
+	parts.BackendPool = fsops.NewPool(parts.Instances, backend)
+	svc := testService(t, parts)
+	words := regexp.MustCompile(`[\p{L}\p{Nd}]+`)
 	var query string
 	var downloads int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -164,8 +161,10 @@ func catalogReplay(t *testing.T, sourceBytes, targetBytes []byte, host, mode str
 			query = q.Get("filelist")
 			found := false
 			for _, file := range targetMeta.Files {
-				if strings.Contains(strings.TrimSuffix(path.Base(file.Name), path.Ext(file.Name)), query) {
+				name := strings.TrimSuffix(path.Base(file.Name), path.Ext(file.Name))
+				if query != "" && strings.Contains(strings.Join(words.FindAllString(name, -1), " "), query) {
 					found = true
+					break
 				}
 			}
 			if !found {
@@ -181,19 +180,17 @@ func catalogReplay(t *testing.T, sourceBytes, targetBytes []byte, host, mode str
 		}
 	}))
 	t.Cleanup(server.Close)
-	previousClient, previousFind := newGazelleClient, findGazelleMatch
-	newGazelleClient = func(host, _, key string) (*gazellemusic.Client, error) {
-		return gazellemusic.NewClient(host, server.URL, key)
-	}
+	svc.gazelleRoute = fakeGazelleRoute(server.URL, http.DefaultTransport)
+	previousFind := findGazelleMatch
 	findGazelleMatch = gazellemusic.FindMatch
-	t.Cleanup(func() { newGazelleClient, findGazelleMatch = previousClient, previousFind })
-	resp, err := svc.SearchTorrentMatches(t.Context(), 1, source.Hash, TorrentSearchOptions{})
+	t.Cleanup(func() { findGazelleMatch = previousFind })
+	resp, err := svc.SearchTorrentMatches(t.Context(), 1, mustParseHash(t, source.Hash), TorrentSearchOptions{})
 	require.NoError(t, err)
 	require.Len(t, resp.Results, 1)
 	match := resp.Results[0]
 	require.Equal(t, "gazelle:size", match.MatchReason)
 	require.Equal(t, searchCandidateClassFileEvidence, match.SearchDecision.Class)
-	require.Equal(t, source.Hash, match.SearchDecision.SourceHash)
+	require.Equal(t, mustParseHash(t, source.Hash), match.SearchDecision.SourceHash)
 	require.Empty(t, match.InfoHashV1, "a filename match carries no target hash")
 	require.Equal(t, []int{3000}, resp.SourceTorrent.SearchCategories)
 	if automatic {
@@ -207,33 +204,29 @@ func catalogReplay(t *testing.T, sourceBytes, targetBytes []byte, host, mode str
 		require.Equal(t, models.CrossSeedSearchResultStatusFailed, failed.Status)
 		require.Equal(t, 1, downloads, "bound decisions cannot be spent by another automatic source")
 	} else {
-		result, err := svc.ApplyTorrentSearchResults(t.Context(), 1, source.Hash, &ApplyTorrentSearchRequest{Selections: []TorrentSearchSelection{{IndexerID: match.IndexerID, DownloadURL: match.DownloadURL, Title: "client cannot replace identity"}}})
+		result, err := svc.ApplyTorrentSearchResults(t.Context(), 1, mustParseHash(t, source.Hash), &ApplyTorrentSearchRequest{Selections: []TorrentSearchSelection{{IndexerID: match.IndexerID, DownloadURL: match.DownloadURL, Title: "client cannot replace identity"}}})
 		require.NoError(t, err)
 		require.Len(t, result.Results, 1)
 		require.True(t, result.Results[0].Success, "%+v", result.Results[0])
 	}
 	require.True(t, sync.added)
 	require.Equal(t, 1, downloads)
-	require.Equal(t, "true", base.addTorrentOpts["skip_checking"])
-	if wantRecheck {
-		require.Equal(t, "true", base.addTorrentOpts["paused"])
-		require.Contains(t, base.bulkActions, "recheck:"+targetMeta.HashV1)
-		require.Len(t, svc.settler.queue, 1)
-		queued := <-svc.settler.queue
-		queued.addedAt = time.Now().Add(-time.Minute)
-		full := qbt.Torrent{Hash: targetMeta.HashV1, State: qbt.TorrentStatePausedUp, Progress: 1}
-		svc.settler.processPendingRecheckResume(t.Context(), 1, targetMeta.HashV1, queued, full)
-		svc.settler.processPendingRecheckResume(t.Context(), 1, targetMeta.HashV1, queued, full)
-		require.Contains(t, svc.settler.sync.(*settleScript).actions, "resume:"+targetMeta.HashV1)
-	} else {
-		require.Empty(t, svc.settler.queue)
-		require.NotContains(t, base.bulkActions, "recheck:"+targetMeta.HashV1)
-	}
+	require.NotContains(t, base.addTorrentOpts, "skip_checking")
+	require.Equal(t, "true", base.addTorrentOpts["paused"])
+	require.Contains(t, base.bulkActions, "recheck:"+targetMeta.HashV1.String())
+	require.Len(t, svc.settler.queue, 1)
+	queued := <-svc.settler.queue
+	require.Equal(t, GateComplete, queued.gate)
+	queued.addedAt = time.Now().Add(-time.Minute)
+	full := qbt.Torrent{Hash: targetMeta.HashV1.String(), State: qbt.TorrentStatePausedUp, Progress: 1}
+	svc.settler.processPendingRecheckResume(t.Context(), 1, targetMeta.HashV1, queued, full)
+	svc.settler.processPendingRecheckResume(t.Context(), 1, targetMeta.HashV1, queued, full)
+	require.Contains(t, svc.settler.sync.(*settleScript).actions, "resume:"+targetMeta.HashV1.String())
 	if mode != "regular" {
 		require.NotNil(t, backend.plan)
 		require.Len(t, backend.plan.Files, len(sourceMeta.Files))
 		for _, edge := range backend.plan.Files {
-			from, err := filepath.Rel(base.props[sourceMeta.HashV1].SavePath, edge.SourcePath)
+			from, err := filepath.Rel(base.props[sourceMeta.HashV1.String()].SavePath, edge.SourcePath)
 			require.NoError(t, err)
 			to, err := filepath.Rel(backend.plan.RootDir, edge.TargetPath)
 			require.NoError(t, err)
@@ -253,12 +246,11 @@ func catalogReplay(t *testing.T, sourceBytes, targetBytes []byte, host, mode str
 	require.NoError(t, err)
 	targetView, err := svc.readCatalogRelease(targetMeta.Name, targetMeta.Files, match.SearchDecision.Catalog.Family)
 	require.NoError(t, err)
-	report, err := json.Marshal(map[string]any{"case": t.Name(), "filename_query": query, "total_bytes": total, "file_count": len(pairs), "source_hash": sourceMeta.HashV1, "target_hash": targetMeta.HashV1, "source_binding": match.SearchDecision.SourceHash, "listing_title": match.Title, "local_name": sourceMeta.Name, "downloaded_name": targetMeta.Name, "source_parsed": svc.matcher().readName(sourceMeta.Name).release, "target_parsed": svc.matcher().readName(targetMeta.Name).release, "source_view": sourceView.release, "target_view": targetView.release, "old_rejection": old.RejectReason, "observed_differences": old.relaxedFields(), "pair_tiers": tiers, "mode": mode, "automatic": automatic, "recheck_required": wantRecheck, "content_check": "simulated; no private payload proof", "materialization": "simulated; metadata edges only"})
+	report, err := json.Marshal(map[string]any{"case": t.Name(), "filename_query": query, "total_bytes": total, "file_count": len(pairs), "source_hash": sourceMeta.HashV1, "target_hash": targetMeta.HashV1, "source_binding": match.SearchDecision.SourceHash, "listing_title": match.Title, "local_name": sourceMeta.Name, "downloaded_name": targetMeta.Name, "source_parsed": svc.matcher().readName(sourceMeta.Name).release, "target_parsed": svc.matcher().readName(targetMeta.Name).release, "source_view": sourceView.release, "target_view": targetView.release, "old_rejection": old.RejectReason, "observed_differences": old.relaxedFields(), "pair_tiers": tiers, "mode": mode, "automatic": automatic, "recheck_required": true, "content_check": "simulated; no private payload proof", "materialization": "simulated; metadata edges only"})
 	require.NoError(t, err)
 	t.Logf("catalog_receipt=%s", report)
 }
 
-// regression: #4181
 func TestCatalogSearchApply(t *testing.T) {
 	t.Run("artwork larger than audio", func(t *testing.T) {
 		piece := sha1.Sum([]byte(strings.Repeat("a", 30) + strings.Repeat("b", 70)))
@@ -282,7 +274,6 @@ func TestCatalogSearchApply(t *testing.T) {
 	}
 }
 
-// regression: #4181
 func TestCatalogPrivateFixtures(t *testing.T) {
 	manifest := os.Getenv("QUI_GAZELLE_FIXTURES")
 	if manifest == "" {

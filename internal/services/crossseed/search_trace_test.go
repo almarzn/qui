@@ -10,12 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/autobrr/go-cache/ttlcache"
 	qbt "github.com/autobrr/go-qbittorrent"
 
 	"github.com/autobrr/qui/internal/models"
-	"github.com/autobrr/qui/pkg/stringutils"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,8 +44,14 @@ func TestSearchIndexerErrorsKeepsFirstError(t *testing.T) {
 	capture.record(3, 8, nil)
 	capture.record(4, 0, errors.New("no indexer id"))
 
+	until := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	capture.record(5, 9, fmt.Errorf("search: %w", &jackett.RateLimitError{IndexerName: "Synthetic", Kind: jackett.WaitProwlarrUnavailable, RetryAt: until}))
+
 	snap := capture.snapshot()
-	assert.Equal(t, map[int]string{7: "connection refused"}, snap)
+	assert.Equal(t, "connection refused", snap[7].detail)
+	assert.Nil(t, snap[7].wait)
+	assert.Equal(t, &jackett.IndexerWait{Kind: jackett.WaitProwlarrUnavailable, Until: until}, snap[9].wait)
+	assert.Len(t, snap, 2)
 }
 
 func TestBuildSearchIndexerOutcomes(t *testing.T) {
@@ -53,7 +59,7 @@ func TestBuildSearchIndexerOutcomes(t *testing.T) {
 		name       string
 		requested  []int
 		covered    []int
-		errs       map[int]string
+		errs       map[int]searchIndexerError
 		excluded   map[int]string
 		candidates map[int]int
 		want       []SearchIndexerOutcome
@@ -64,9 +70,9 @@ func TestBuildSearchIndexerOutcomes(t *testing.T) {
 		},
 		{
 			name:       "statuses partition the requested set",
-			requested:  []int{4, 1, 2, 3},
+			requested:  []int{4, 1, 2, 3, 5},
 			covered:    []int{1},
-			errs:       map[int]string{2: "timeout"},
+			errs:       map[int]searchIndexerError{2: {detail: "timeout"}, 5: {detail: "unavailable", wait: &jackett.IndexerWait{Kind: jackett.WaitProwlarrUnavailable}}},
 			excluded:   map[int]string{3: "already seeded from this tracker"},
 			candidates: map[int]int{1: 6},
 			want: []SearchIndexerOutcome{
@@ -74,6 +80,7 @@ func TestBuildSearchIndexerOutcomes(t *testing.T) {
 				{IndexerID: 2, Status: searchIndexerStatusError, Detail: "timeout"},
 				{IndexerID: 3, Status: searchIndexerStatusExcluded, Detail: "already seeded from this tracker"},
 				{IndexerID: 4, Status: searchIndexerStatusNotCovered},
+				{IndexerID: 5, Status: searchIndexerStatusError, Detail: "unavailable", Wait: &jackett.IndexerWait{Kind: jackett.WaitProwlarrUnavailable}},
 			},
 		},
 		{
@@ -96,9 +103,6 @@ func TestBuildSearchIndexerOutcomes(t *testing.T) {
 	}
 }
 
-// Regression (PR #2427 review): the breakdown subtracts the late content
-// filter from the candidate total, so the total and the per-indexer counts
-// must come from the raw results, before that filter removes any.
 func TestSearchTorrentMatches_TraceCountsRawCandidates(t *testing.T) {
 	const (
 		instanceID = 1
@@ -114,8 +118,6 @@ func TestSearchTorrentMatches_TraceCountsRawCandidates(t *testing.T) {
 		FilteredIndexers:      []int{1},
 	}, ttlcache.DefaultTTL)
 
-	// The content filter finishes while the search runs and excludes the only
-	// indexer, so its one result is dropped after it was already returned.
 	lateState := &AsyncIndexerFilteringState{
 		CapabilitiesCompleted: true,
 		ContentCompleted:      true,
@@ -132,18 +134,17 @@ func TestSearchTorrentMatches_TraceCountsRawCandidates(t *testing.T) {
 
 	instance := &models.Instance{ID: instanceID, Name: "main"}
 	source := qbt.Torrent{Hash: sourceHash, Name: sourceName, Size: 123, Progress: 1}
-	service := &Service{
-		instanceStore: &fakeInstanceStore{instances: map[int]*models.Instance{instanceID: instance}},
-		jackettService: newJackettServiceWithIndexers([]*models.TorznabIndexer{
+	service := testService(t, Parts{
+		Instances: &fakeInstanceStore{instances: map[int]*models.Instance{instanceID: instance}},
+		Torznab: newJackettServiceWithIndexers([]*models.TorznabIndexer{
 			{ID: 1, Name: "Tracker One", BaseURL: server.URL, Backend: models.TorznabBackendNative, TimeoutSeconds: 5, Enabled: true},
 		}),
-		syncManager: newFakeSyncManager(instance, []qbt.Torrent{source}, map[string]qbt.TorrentFiles{
+		Sync: newFakeSyncManager(instance, []qbt.Torrent{source}, map[string]qbt.TorrentFiles{
 			sourceHash: {{Name: sourceName + ".mkv", Size: source.Size}},
 		}),
-		asyncFilteringCache: filterCache,
-		releaseCache:        NewReleaseCache(),
-		stringNormalizer:    stringutils.NewDefaultNormalizer(),
-	}
+	})
+	service.asyncFilteringCache.Close()
+	service.asyncFilteringCache = filterCache
 
 	resp, err := service.searchTorrentMatches(context.Background(), instanceID, sourceHash, TorrentSearchOptions{}, searchScope{torznabIndexerIDs: []int{1}}, nil)
 	require.NoError(t, err)
@@ -156,4 +157,31 @@ func TestSearchTorrentMatches_TraceCountsRawCandidates(t *testing.T) {
 	assert.Equal(t, 0, trace.FinalMatches)
 	require.Len(t, trace.Indexers, 1)
 	assert.Equal(t, 1, trace.Indexers[0].Candidates, "the indexer contributed one raw candidate")
+}
+
+func TestNoSiteDetailOmitsUnselectedSitesFromTorznabSearch(t *testing.T) {
+	scope := searchScope{
+		skipReason: indexersInCooldownSkipReason,
+		gazelle: []GazelleLookup{
+			{ShortName: "Orpheus", Status: GazelleNotAsked, Reason: GazelleReasonNotSelected},
+			{ShortName: "Redacted", Status: GazelleNotAsked, Reason: GazelleReasonSourceSite},
+		},
+	}
+	require.Equal(t, "all eligible indexers within cooldown · Redacted (source site)", scope.noSiteDetail())
+}
+
+func TestNoMatchDetailCombinesSiteAndIndexerDecisions(t *testing.T) {
+	resp := TorrentSearchResponse{
+		GazelleLookups: []GazelleLookup{
+			{ShortName: "Orpheus", Status: GazelleNoMatch, Detail: "audio track count mismatch"},
+			{ShortName: "Redacted", Status: GazelleNotAsked, Reason: GazelleReasonSourceSite},
+		},
+		DecisionTrace: &SearchDecisionTrace{
+			TotalResults:        8,
+			RejectionCounts:     map[string]int{"year mismatch": 3, "size mismatch": 2},
+			LateContentFiltered: 2, DuplicateFiltered: 1,
+			Indexers: []SearchIndexerOutcome{{Status: searchIndexerStatusSearched}, {Status: searchIndexerStatusError}},
+		},
+	}
+	require.Equal(t, "Orpheus (audio track count mismatch) · Torznab (size mismatch ×2, year mismatch ×3, 2 excluded by content filters, 1 already in qBittorrent, incomplete search)", resp.noMatchDetail())
 }

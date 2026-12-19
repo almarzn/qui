@@ -20,7 +20,6 @@ import (
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent"
 	"github.com/autobrr/qui/internal/testutil/logbudget"
-	"github.com/autobrr/qui/pkg/stringutils"
 )
 
 func TestIsTorrentViewSeeding(t *testing.T) {
@@ -64,16 +63,10 @@ func TestIsTorrentViewSeeding(t *testing.T) {
 	}
 }
 
-func newTestService() *Service {
-	return &Service{
-		releaseCache:     NewReleaseCache(),
-		stringNormalizer: stringutils.NewDefaultNormalizer(),
-	}
+func newTestService(tb testing.TB) *Service {
+	return testService(tb, Parts{})
 }
 
-// BuildCrossMatchSets asks one CrossMatchSession for the whole library. A
-// snapshot that cannot be read is in Err. Only tests ask for the whole
-// library, so it is not in the production code.
 func (s *Service) BuildCrossMatchSets(ctx context.Context, currentInstanceID int, needs CrossMatchNeeds) *CrossMatchResult {
 	session, err := s.OpenCrossMatchSession(ctx, currentInstanceID, needs)
 	if err != nil {
@@ -97,8 +90,6 @@ func makeView(hash, name, contentPath, savePath string, progress float64, state 
 	}
 }
 
-// crossMatchFixture is one torrent in a BuildCrossMatchSets test: its view on
-// an instance and its file list.
 type crossMatchFixture struct {
 	view  qbittorrent.CrossInstanceTorrentView
 	files qbt.TorrentFiles
@@ -110,14 +101,11 @@ func crossMatchTorrent(instanceID int, hash, name, savePath, contentPath string,
 	return crossMatchFixture{view: view, files: files}
 }
 
-// withTotalSize sets the total size that qBittorrent reports from the files.
 func withTotalSize(torrent crossMatchFixture) crossMatchFixture {
 	torrent.view.Size = sourceFilesTotalSize(torrent.files)
 	return torrent
 }
 
-// buildCrossMatch runs BuildCrossMatchSets for instance 1 over the fixtures,
-// which can sit on instances 1 and 2.
 func buildCrossMatch(t *testing.T, needs CrossMatchNeeds, torrents ...crossMatchFixture) *CrossMatchResult {
 	t.Helper()
 	sm := &tierSyncManager{
@@ -125,15 +113,16 @@ func buildCrossMatch(t *testing.T, needs CrossMatchNeeds, torrents ...crossMatch
 		candidates: make(map[int][]qbittorrent.CrossInstanceTorrentView),
 	}
 	for _, torrent := range torrents {
-		sm.files[normalizeHash(torrent.view.Hash)] = torrent.files
+		sm.files[torrent.view.Hash] = torrent.files
 		sm.candidates[torrent.view.InstanceID] = append(sm.candidates[torrent.view.InstanceID], torrent.view)
 	}
-	svc := newTestService()
-	svc.syncManager = sm
-	svc.instanceStore = newOrderedInstanceStore(
-		&models.Instance{ID: 1, Name: "one", IsActive: true},
-		&models.Instance{ID: 2, Name: "two", IsActive: true},
-	)
+	svc := testService(t, Parts{
+		Sync: sm,
+		Instances: newOrderedInstanceStore(
+			&models.Instance{ID: 1, Name: "one", IsActive: true},
+			&models.Instance{ID: 2, Name: "two", IsActive: true},
+		),
+	})
 	return svc.BuildCrossMatchSets(t.Context(), 1, needs)
 }
 
@@ -145,6 +134,17 @@ const (
 
 func cmFile(name string, size int64) qbt.TorrentFiles {
 	return qbt.TorrentFiles{{Name: name, Size: size}}
+}
+
+func TestSeasonPackIndexLeavesOutSpecials(t *testing.T) {
+	svc := testService(t, Parts{})
+	idx := newMatchIndex()
+	for i, name := range []string{"Birch.S00E01.mkv", "Birch.S01E01.mkv"} {
+		view := makeView(fmt.Sprintf("%040x", i+1), name, "", "", 1, qbt.TorrentStateUploading)
+		svc.indexView(idx, &view, false, nil)
+	}
+	require.NotContains(t, idx.episodeFiles, titleSeasonKey{title: "birch", season: 0})
+	require.Len(t, idx.episodeFiles[titleSeasonKey{title: "birch", season: 1}], 1)
 }
 
 func TestBuildCrossMatchSets_SameInstance(t *testing.T) {
@@ -365,9 +365,6 @@ func TestBuildCrossMatchSets_OtherInstance(t *testing.T) {
 	})
 }
 
-// The size group selects a copy whose name shares no Title key or episode
-// with the source.
-// regression: #3587
 func TestBuildCrossMatchSets_SizeGroup(t *testing.T) {
 	const (
 		retitledSource = "Quiet.Coast.2020.1080p.BluRay.x264-GRP"
@@ -422,7 +419,6 @@ func TestBuildCrossMatchSets_ReleaseMetadataTraceLogsRejection(t *testing.T) {
 	require.Contains(t, logOutput, `"reason":"group mismatch"`)
 }
 
-// regression: #4331
 func TestBuildCrossMatchSets_ReleaseMetadataTraceLimit(t *testing.T) {
 	const rounds = releaseRejectTraceLimit + 6
 	tests := []struct {
@@ -464,9 +460,6 @@ func TestBuildCrossMatchSets_ReleaseMetadataTraceLimit(t *testing.T) {
 	}
 }
 
-// The episodes of a daily show share a Title key and episode 0. Only a pair
-// with the same date, or a pair where one side has no full date, meets the
-// matcher, so a large daily archive does not compare every date.
 func TestBuildCrossMatchSets_DailyShowMeetsOnlyItsDate(t *testing.T) {
 	previousLogger := log.Logger
 	previousLevel := zerolog.GlobalLevel()
@@ -509,9 +502,6 @@ func TestBuildCrossMatchSets_DailyShowMeetsOnlyItsDate(t *testing.T) {
 	require.True(t, met[[2]string{undated, jan16}], "an undated source meets every dated candidate")
 }
 
-// A hardlinked cross-seed with an extra file that search does not ignore fails
-// the size pairing, but its inode makes it a cross-seed, as in the
-// Cross-Seed tab. An independent copy with the same extra file stays out.
 func TestBuildCrossMatchSets_HardlinkWithExtraFile(t *testing.T) {
 	for _, linked := range []bool{true, false} {
 		t.Run(map[bool]string{true: "hardlink", false: "independent copy"}[linked], func(t *testing.T) {
@@ -526,9 +516,7 @@ func TestBuildCrossMatchSets_HardlinkWithExtraFile(t *testing.T) {
 					crossMatchTorrent(1, "bbb", cmEpisode, candidateDir, candidateDir, nil).view,
 				}},
 			}
-			svc := hardlinkTestService(nil)
-			svc.syncManager = sm
-			svc.instanceStore = newOrderedInstanceStore(&models.Instance{ID: 1, Name: "local", IsActive: true, HasLocalFilesystemAccess: true})
+			svc := testService(t, localMatchParts(sm))
 
 			result := svc.BuildCrossMatchSets(t.Context(), 1, CrossMatchNeeds{SameExists: true})
 
@@ -560,12 +548,11 @@ func TestBuildCrossMatchSets_LinkVerificationFailureIsUnknown(t *testing.T) {
 					crossMatchTorrent(1, "bbb", cmEpisode, candidateDir, candidateDir, nil).view,
 				}},
 			}
-			svc := hardlinkTestService(nil)
+			parts := localMatchParts(sm)
 			if backendFailure {
-				svc.SetBackendPool(nil)
+				parts.BackendPool = nil
 			}
-			svc.syncManager = sm
-			svc.instanceStore = newOrderedInstanceStore(&models.Instance{ID: 1, Name: "local", IsActive: true, HasLocalFilesystemAccess: true})
+			svc := testService(t, parts)
 
 			result := svc.BuildCrossMatchSets(t.Context(), 1, CrossMatchNeeds{SameExists: true})
 
@@ -591,9 +578,10 @@ func TestBuildCrossMatchSets_InstanceListFailureIsUnknown(t *testing.T) {
 			crossMatchTorrent(1, "ccc", cmEpisode, "/data/one", "/data/one/episode.mkv", nil).view,
 		}},
 	}
-	svc := newTestService()
-	svc.syncManager = sm
-	svc.instanceStore = &orderedInstanceStore{listErr: errors.New("instance list unavailable")}
+	svc := testService(t, Parts{
+		Sync:      sm,
+		Instances: &orderedInstanceStore{listErr: errors.New("instance list unavailable")},
+	})
 
 	for _, needs := range []CrossMatchNeeds{
 		{SameExists: true, SameSeeding: true, SameTags: true, SameContent: true},
@@ -613,7 +601,6 @@ func TestBuildCrossMatchSets_InstanceListFailureIsUnknown(t *testing.T) {
 	}
 }
 
-// failingPeerSyncManager fails the torrent snapshot of one instance.
 type failingPeerSyncManager struct {
 	*tierSyncManager
 	failInstanceID int
@@ -644,13 +631,14 @@ func TestBuildCrossMatchSets_PeerSnapshotFailureIsUnknown(t *testing.T) {
 			3: {crossMatchTorrent(3, "ccc", other, "/data/c", "/data/c/"+other+".mkv", nil).view},
 		},
 	}
-	svc := newTestService()
-	svc.syncManager = &failingPeerSyncManager{tierSyncManager: sm, failInstanceID: 2}
-	svc.instanceStore = newOrderedInstanceStore(
-		&models.Instance{ID: 1, Name: "one", IsActive: true},
-		&models.Instance{ID: 2, Name: "two", IsActive: true},
-		&models.Instance{ID: 3, Name: "three", IsActive: true},
-	)
+	svc := testService(t, Parts{
+		Sync: &failingPeerSyncManager{tierSyncManager: sm, failInstanceID: 2},
+		Instances: newOrderedInstanceStore(
+			&models.Instance{ID: 1, Name: "one", IsActive: true},
+			&models.Instance{ID: 2, Name: "two", IsActive: true},
+			&models.Instance{ID: 3, Name: "three", IsActive: true},
+		),
+	})
 
 	result := svc.BuildCrossMatchSets(t.Context(), 1, CrossMatchNeeds{OtherExists: true, OtherSeeding: true})
 	require.Contains(t, result.OtherInstanceUnknown, "aaa", "the unreachable instance can hold its only copy")
@@ -661,8 +649,9 @@ func TestBuildCrossMatchSets_PeerSnapshotFailureIsUnknown(t *testing.T) {
 func TestBuildCrossMatchSets_CurrentSnapshotFailure(t *testing.T) {
 	t.Parallel()
 	wantErr := errors.New("torrent snapshot unavailable")
-	svc := newTestService()
-	svc.syncManager = &tierSyncManager{snapshotErr: wantErr}
+	svc := testService(t, Parts{
+		Sync: &tierSyncManager{snapshotErr: wantErr},
+	})
 	result := svc.BuildCrossMatchSets(t.Context(), 1, CrossMatchNeeds{SameContent: true})
 	require.ErrorIs(t, result.Err, wantErr)
 	require.Nil(t, result.SameInstanceContentByHash)

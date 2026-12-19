@@ -11,16 +11,21 @@ export interface JsonEditorProps {
   onChange: (value: string) => void
   placeholder?: string
   "aria-label": string
+  size?: "fill" | "short"
 }
 
-// CodeMirror is its own chunk; the plain textarea stands in while it loads.
 let loadedCodeMirror: typeof import("./json-editor-codemirror") | undefined
 // eslint-disable-next-line react-refresh/only-export-components
 export const preloadJsonEditor = () => import("./json-editor-codemirror").then((m) => (loadedCodeMirror = m))
 const JsonEditorCodeMirror = lazy(preloadJsonEditor)
 
+const fallbackClass = {
+  default: "min-h-[200px] max-h-[50dvh] font-mono text-sm",
+  fill: "min-h-[min(200px,30dvh)] flex-auto font-mono text-sm",
+  short: "min-h-20 max-h-[min(200px,30dvh)] font-mono text-sm",
+}
+
 export function JsonEditor(props: JsonEditorProps) {
-  // lazy() suspends on first render even with the chunk cached; picked once per mount, as a switch would remount CodeMirror.
   const [PreloadedEditor] = useState(() => loadedCodeMirror?.default)
   if (PreloadedEditor) return <PreloadedEditor {...props} />
 
@@ -32,7 +37,7 @@ export function JsonEditor(props: JsonEditorProps) {
           onChange={(e) => props.onChange(e.target.value)}
           placeholder={props.placeholder}
           aria-label={props["aria-label"]}
-          className="min-h-[200px] max-h-[50dvh] font-mono text-sm"
+          className={fallbackClass[props.size ?? "default"]}
         />
       )}
     >

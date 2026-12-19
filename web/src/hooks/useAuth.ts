@@ -5,28 +5,56 @@
 
 import { navigateAfterAuth } from "@/lib/add-intent"
 import { api } from "@/lib/api"
+import { clearBootCache } from "@/lib/boot-cache"
+import { clearBootPrefetch, setSignedInHint } from "@/lib/boot-prefetch"
+import { authUserQueryKey } from "@/lib/query-client"
+import { clearRecentToasts, forgetToasts } from "@/lib/toast-center"
 import type { User } from "@/types"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
+
+const AUTH_CHECK_RETRIES = 3
+
+export function isSignedOutError(error: unknown): boolean {
+  return error instanceof Error && "status" in error && (error.status === 401 || error.status === 403 || error.status === 428)
+}
+
+export function authUserQuery() {
+  return queryOptions<User | null>({
+    queryKey: authUserQueryKey,
+    queryFn: async () => {
+      try {
+        const user = await api.checkAuth()
+        setSignedInHint(Boolean(user))
+        if (!user) clearBootCache()
+        return user
+      } catch (error) {
+        if (isSignedOutError(error)) {
+          setSignedInHint(false)
+          clearBootCache()
+          clearRecentToasts()
+        }
+        throw error
+      }
+    },
+    retry: (failureCount, error) => !isSignedOutError(error) && failureCount < AUTH_CHECK_RETRIES,
+    staleTime: Infinity,
+  })
+}
 
 export function useAuth() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
-  const { data: user, isLoading, error } = useQuery({
-    queryKey: ["auth", "user"],
-    queryFn: () => api.checkAuth(),
-    retry: false,
-    staleTime: Infinity,
-  })
+  const { data: user, isLoading, error, isFetching, refetch } = useQuery(authUserQuery())
 
   const loginMutation = useMutation({
     mutationFn: ({ username, password, rememberMe = false }: { username: string; password: string; rememberMe?: boolean }) =>
       api.login(username, password, rememberMe),
     onSuccess: (data) => {
-      queryClient.setQueryData(["auth", "user"], data.user)
-      // Refetch the theme catalog now that the session can unlock the full
-      // premium CSS: the pre-login fetch only carried the selected theme.
+      clearBootPrefetch()
+      setSignedInHint(true)
+      queryClient.setQueryData(authUserQueryKey, data.user)
       queryClient.invalidateQueries({ queryKey: ["builtin-themes"] })
       navigateAfterAuth(navigate)
     },
@@ -36,7 +64,10 @@ export function useAuth() {
     mutationFn: ({ username, password }: { username: string; password: string }) =>
       api.setup(username, password),
     onSuccess: (data) => {
-      queryClient.setQueryData(["auth", "user"], data.user)
+      clearBootPrefetch()
+      setSignedInHint(true)
+      queryClient.setQueryData(authUserQueryKey, data.user)
+      queryClient.setQueryData(["setup-required"], false)
       queryClient.invalidateQueries({ queryKey: ["builtin-themes"] })
       navigateAfterAuth(navigate)
     },
@@ -45,7 +76,10 @@ export function useAuth() {
   const logoutMutation = useMutation({
     mutationFn: () => api.logout(),
     onSuccess: () => {
-      queryClient.setQueryData(["auth", "user"], null)
+      setSignedInHint(false)
+      clearBootCache()
+      forgetToasts()
+      queryClient.setQueryData(authUserQueryKey, null)
       queryClient.clear()
       navigate({ to: "/login" })
     },
@@ -53,23 +87,30 @@ export function useAuth() {
 
   const setIsAuthenticated = (authenticated: boolean) => {
     if (authenticated) {
-      // Force refetch of user data
-      queryClient.invalidateQueries({ queryKey: ["auth", "user"] })
+      queryClient.invalidateQueries({ queryKey: authUserQueryKey })
     } else {
-      queryClient.setQueryData(["auth", "user"], null)
+      setSignedInHint(false)
+      clearBootCache()
+      clearRecentToasts()
+      queryClient.setQueryData(authUserQueryKey, null)
     }
   }
 
   return {
-    user: user as User | undefined,
+    user: user ?? undefined,
     isAuthenticated: !!user,
     isLoading,
     error,
+    serverUnreachable: error !== null && !user && !isSignedOutError(error),
+    isCheckingAuth: isFetching,
+    retryAuthCheck: () => void refetch(),
     login: loginMutation.mutate,
     setup: setupMutation.mutate,
     logout: logoutMutation.mutate,
+    isLoggingOut: logoutMutation.isPending,
     isLoggingIn: loginMutation.isPending,
     isSettingUp: setupMutation.isPending,
+    setupSucceeded: setupMutation.isSuccess,
     loginError: loginMutation.error,
     setupError: setupMutation.error,
     setIsAuthenticated,

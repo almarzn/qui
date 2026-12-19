@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -71,13 +72,13 @@ func TestMigrationIdempotency(t *testing.T) {
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 
-	db1, err := New(dbPath)
+	db1, err := New(dbPath, "")
 	require.NoError(t, err, "Failed to initialize database first time")
 	var count1 int
 	require.NoError(t, db1.Conn().QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations").Scan(&count1))
 	require.NoError(t, db1.Close())
 
-	db2, err := New(dbPath)
+	db2, err := New(dbPath, "")
 	require.NoError(t, err, "Failed to initialize database second time")
 	t.Cleanup(func() {
 		require.NoError(t, db2.Close())
@@ -149,13 +150,6 @@ func TestConnectionPragmasApplyToEachConnection(t *testing.T) {
 	verifyPragmas(ctx, t, conn2)
 }
 
-// TestConnectionPragmasApplyWithoutNew pins the pragma hook to package init:
-// qui db migrate opens the source database with a bare sql.Open, never New.
-//
-// ponytail: only proves the regression in isolation, with
-// `go test -run TestConnectionPragmasApplyWithoutNew ./internal/database/`.
-// A full-suite run may call New first, which was enough to register the hook
-// under the old lazy path.
 func TestConnectionPragmasApplyWithoutNew(t *testing.T) {
 	sqlDB, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
 	require.NoError(t, err)
@@ -182,6 +176,22 @@ func TestReadOnlyConnectionsDoNotApplyWritePragmas(t *testing.T) {
 		return nil
 	}, true))
 	require.NotContains(t, statementsRO, "PRAGMA journal_mode = WAL", "read-only connections must not attempt to set journal_mode")
+	require.Contains(t, statementsRO, "PRAGMA temp_store = MEMORY", "read-only connections must keep temp_store in memory")
+	require.Contains(t, statementsRO, "PRAGMA cache_size = -16000", "read-only connections must set cache_size")
+}
+
+func TestSQLiteConnectionHookGivesUpOnAHungPragma(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		err := runSQLiteConnectionHook("test.db", func(ctx context.Context, stmt string) error {
+			if stmt == "PRAGMA synchronous = NORMAL" {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "PRAGMA synchronous = NORMAL")
+	})
 }
 
 type columnSpec struct {
@@ -238,6 +248,7 @@ var expectedSchema = map[string][]columnSpec{
 		{Name: "ssh_tier", Type: "TEXT"},
 		{Name: "ssh_hardlink", Type: "BOOLEAN"},
 		{Name: "public_peer_address", Type: "TEXT"},
+		{Name: "selection_key", Type: "TEXT"},
 	},
 	"licenses": {
 		{Name: "id", Type: "INTEGER", PrimaryKey: true},
@@ -311,6 +322,7 @@ var expectedSchema = map[string][]columnSpec{
 		{Name: "created_at", Type: "DATETIME"},
 		{Name: "updated_at", Type: "DATETIME"},
 		{Name: "sorting_config", Type: "TEXT"},
+		{Name: "instance_selection", Type: "TEXT"},
 		{Name: "notify", Type: "INTEGER"},
 	},
 	"automation_activity": {
@@ -326,11 +338,12 @@ var expectedSchema = map[string][]columnSpec{
 		{Name: "reason", Type: "TEXT"},
 		{Name: "details", Type: "TEXT"},
 		{Name: "created_at", Type: "DATETIME"},
+		{Name: "rule_global", Type: "BOOLEAN"},
 	},
 }
 
 var expectedIndexes = map[string][]string{
-	"instances":           {"idx_instances_sort_order", "idx_instances_is_active"},
+	"instances":           {"idx_instances_sort_order", "idx_instances_is_active", "idx_instances_selection_key"},
 	"licenses":            {"idx_licenses_status", "idx_licenses_theme", "idx_licenses_key"},
 	"client_api_keys":     {"idx_client_api_keys_instance_id"},
 	"instance_errors":     {"idx_instance_errors_lookup"},
@@ -383,8 +396,6 @@ var (
 	buildTestTemplateOnce = sync.OnceValue(func() error { return buildTestTemplate(testTemplatePath) })
 )
 
-// TestMain holds the migrated template that openTestDatabase copies. The
-// package cannot use testdb, which imports it.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "qui-database-test-")
 	if err != nil {
@@ -397,9 +408,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// openTestDatabase opens a copy of a migrated template, so only the first call
-// in the package runs every migration. A test of the migrations or of a fresh
-// open calls New itself.
 func openTestDatabase(t *testing.T) *DB {
 	t.Helper()
 	require.NoError(t, buildTestTemplateOnce())
@@ -409,7 +417,7 @@ func openTestDatabase(t *testing.T) *DB {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	require.NoError(t, os.WriteFile(dbPath, data, 0o600))
 
-	db, err := New(dbPath)
+	db, err := New(dbPath, "")
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, db.Close())
@@ -418,7 +426,7 @@ func openTestDatabase(t *testing.T) *DB {
 }
 
 func buildTestTemplate(path string) error {
-	db, err := New(path)
+	db, err := New(path, "")
 	if err != nil {
 		return err
 	}
@@ -447,6 +455,14 @@ func verifyPragmas(ctx context.Context, t *testing.T, q pragmaQuerier) {
 	var busyTimeout int
 	require.NoError(t, q.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout))
 	require.Equal(t, defaultBusyTimeoutMillis, busyTimeout)
+
+	var cacheSize int
+	require.NoError(t, q.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&cacheSize))
+	require.Equal(t, -16000, cacheSize)
+
+	var tempStore int
+	require.NoError(t, q.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&tempStore))
+	require.Equal(t, 2, tempStore)
 
 	rows, err := q.QueryContext(ctx, "PRAGMA foreign_key_check")
 	require.NoError(t, err)
@@ -626,15 +642,6 @@ func TestCleanupUnusedStrings_BasicAuthStringRefs(t *testing.T) {
 	require.False(t, exists, "orphan string should be cleaned up")
 }
 
-// TestStringPoolFKColumnsAreIndexed guards the string_pool GC stall fixed in migration 078
-// (discussion #2048). Every column that references string_pool via ON DELETE RESTRICT must:
-//  1. have a leading index, or FK enforcement full-scans it once per deleted string during
-//     CleanupUnusedStrings and eventually exceeds its deadline; and
-//  2. be collected by referencedStringsInsertQuery, or the GC would try to delete strings the
-//     column still references and fail the RESTRICT check.
-//
-// The check is schema-driven (PRAGMA foreign_key_list), so any future table that adds a
-// string_pool FK is covered automatically without touching this test.
 func TestStringPoolFKColumnsAreIndexed(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	ctx := t.Context()
@@ -655,8 +662,6 @@ func TestStringPoolFKColumnsAreIndexed(t *testing.T) {
 	type fkCol struct{ table, column string }
 	var fkCols []fkCol
 	for _, table := range tables {
-		// Table names come from sqlite_master (trusted schema), so interpolation is safe;
-		// PRAGMA foreign_key_list does not accept bound parameters.
 		fkRows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA foreign_key_list(%q)", table))
 		require.NoError(t, err)
 		for fkRows.Next() {
@@ -677,9 +682,6 @@ func TestStringPoolFKColumnsAreIndexed(t *testing.T) {
 	require.NotEmpty(t, fkCols, "expected to discover string_pool foreign-key columns")
 
 	for _, fc := range fkCols {
-		// (1) FK enforcement during DELETE probes `WHERE col = ?`; this must resolve via an
-		// index (SEARCH), not a full table scan (SCAN). Verified against the freshly migrated
-		// (empty) schema: the planner picks SEARCH purely on index availability here.
 		planRows, err := conn.QueryContext(ctx, fmt.Sprintf("EXPLAIN QUERY PLAN SELECT 1 FROM %q WHERE %q = 1", fc.table, fc.column))
 		require.NoError(t, err)
 		var plan strings.Builder
@@ -698,8 +700,6 @@ func TestStringPoolFKColumnsAreIndexed(t *testing.T) {
 				"full-scan it during string_pool GC. Add an index (see migration 078). Plan:\n%s",
 			fc.table, fc.column, plan.String())
 
-		// (2) The GC must actually collect this reference, or it will try to delete strings the
-		// column still points at and fail the RESTRICT check.
 		require.Containsf(t, referencedStringsInsertQuery,
 			fmt.Sprintf("SELECT %s AS string_id FROM %s", fc.column, fc.table),
 			"%s.%s references string_pool but is not collected by referencedStringsInsertQuery; "+
@@ -939,7 +939,6 @@ func TestReadOnlyTransactionConcurrency(t *testing.T) {
 	require.NoError(t, txWrite.Commit())
 }
 
-// regression: #3738
 func TestSQLiteReaderPoolSizeFollowsCPUsWithinBounds(t *testing.T) {
 	for _, tc := range []struct{ procs, want int }{{2, 8}, {12, 12}, {32, 16}} {
 		prev := runtime.GOMAXPROCS(tc.procs)
@@ -949,7 +948,6 @@ func TestSQLiteReaderPoolSizeFollowsCPUsWithinBounds(t *testing.T) {
 	}
 }
 
-// regression: #3738
 func TestReaderPoolCapsOpenConnections(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	db := openTestDatabase(t)
@@ -996,10 +994,6 @@ func TestReaderPoolCapsOpenConnections(t *testing.T) {
 	require.LessOrEqual(t, db.readerPool.Stats().OpenConnections, limit)
 }
 
-// A read-only transaction runs a query that has no prepared statement yet on its
-// own connection. It must not wait for a second read connection: with every
-// connection held by such a transaction, that wait would last until the deadline.
-// regression: #3738
 func TestReadOnlyTransactionsFillingPoolRunUnpreparedQueries(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	db := openTestDatabase(t)
@@ -1039,8 +1033,6 @@ func TestReadOnlyTransactionsFillingPoolRunUnpreparedQueries(t *testing.T) {
 	}
 }
 
-// Concurrent misses on one query must converge on a single cached statement;
-// the losers close theirs instead of leaking a driver-side prepared statement.
 func TestGetStmtConcurrentMissSharesOneStatement(t *testing.T) {
 	db := openTestDatabase(t)
 	ctx := t.Context()
@@ -1069,7 +1061,7 @@ func TestGetStmtConcurrentMissSharesOneStatement(t *testing.T) {
 func TestWriterLockWaitHonorsContext(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := New(dbPath)
+	db, err := New(dbPath, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
@@ -1081,7 +1073,6 @@ func TestWriterLockWaitHonorsContext(t *testing.T) {
 	_, err = holder.ExecContext(t.Context(), "BEGIN EXCLUSIVE")
 	require.NoError(t, err)
 
-	// This writer takes the write lock and then waits in busy_timeout on the exclusive lock.
 	blockerDone := make(chan error, 1)
 	go func() {
 		_, err := db.ExecContext(t.Context(), "INSERT INTO string_pool (value) VALUES (?)", "blocker")
@@ -1129,4 +1120,35 @@ func TestWriterLockWaitHonorsContext(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, holder.Close())
 	require.NoError(t, <-blockerDone)
+}
+
+func TestNewStartsWhileAnotherConnectionReadsTheWAL(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	db, err := New(dbPath, "")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	other, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, other.Close()) })
+	holder, err := other.Conn(t.Context())
+	require.NoError(t, err)
+	for _, stmt := range []string{
+		"PRAGMA wal_autocheckpoint = 0",
+		"INSERT INTO string_pool (value) VALUES ('held')",
+		"BEGIN",
+	} {
+		_, err = holder.ExecContext(t.Context(), stmt)
+		require.NoError(t, err)
+	}
+	var held int
+	require.NoError(t, holder.QueryRowContext(t.Context(), "SELECT count(*) FROM string_pool").Scan(&held))
+
+	db, err = New(dbPath, "")
+	require.NoError(t, err)
+
+	_, err = holder.ExecContext(t.Context(), "ROLLBACK")
+	require.NoError(t, err)
+	require.NoError(t, holder.Close())
+	require.NoError(t, db.Close())
 }

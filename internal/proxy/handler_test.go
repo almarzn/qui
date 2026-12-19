@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/CAFxX/httpcompression"
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -123,67 +125,92 @@ func TestHandlerRewriteRequest_PathJoining(t *testing.T) {
 	}
 }
 
-func TestHandleSyncMainDataCapturesBodyWithoutLeadingZeros(t *testing.T) {
-	t.Helper()
-
-	handler := NewHandler(nil, nil, nil, nil, nil, nil, "/")
-	require.NotNil(t, handler)
-
-	payload := []byte(`{"rid":1,"full_update":false}`)
-
-	handler.proxy.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		resp := &http.Response{
-			StatusCode:    http.StatusOK,
-			ContentLength: int64(len(payload)),
-			Body:          io.NopCloser(bytes.NewReader(payload)),
-			Header:        make(http.Header),
-			Request:       req,
-		}
-		resp.Header.Set("Content-Type", "application/json")
-		return resp, nil
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/proxy/abc123/sync/maindata", nil)
-
-	routeCtx := chi.NewRouteContext()
-	routeCtx.URLParams.Add("api-key", "abc123")
-
-	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx)
-	ctx = context.WithValue(ctx, ClientAPIKeyContextKey, &models.ClientAPIKey{
-		ClientName: "test-client",
-		InstanceID: 1,
-	})
-	ctx = context.WithValue(ctx, InstanceIDContextKey, 1)
-
+func TestHandleSyncMainData(t *testing.T) {
+	const (
+		incremental = `{"rid":1,"full_update":false,"torrents":{"` + proxyHashA + `":{"uploaded":42}}}`
+		full        = `{"rid":2,"full_update":true}`
+		refresh     = "Queued maindata refresh hint"
+		skip        = "Skipping incremental sync/maindata update"
+		failed      = "Failed to parse sync/maindata response"
+	)
+	compress := func(body string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		w := gzip.NewWriter(&buf)
+		_, err := io.WriteString(w, body)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return buf.Bytes()
+	}
+	gzFull := compress(full)
+	fullOverCopyBuffer := `{"rid":2,"full_update":true,"server_state":{"pad":"` + strings.Repeat("x", 40<<10) + `"}}`
+	outer, err := httpcompression.DefaultAdapter(httpcompression.MinSize(1))
+	require.NoError(t, err)
 	instanceURL, err := url.Parse("http://qbittorrent.example")
 	require.NoError(t, err)
+	route := chi.NewRouteContext()
+	route.URLParams.Add("api-key", "abc123")
+	ctx := context.WithValue(t.Context(), chi.RouteCtxKey, route)
+	ctx = context.WithValue(ctx, ClientAPIKeyContextKey, &models.ClientAPIKey{ClientName: "test-client", InstanceID: 1})
+	ctx = context.WithValue(ctx, InstanceIDContextKey, 1)
+	ctx = context.WithValue(ctx, proxyContextKey, &proxyContext{instanceID: 1, instanceURL: instanceURL})
 
-	ctx = context.WithValue(ctx, proxyContextKey, &proxyContext{
-		instanceID:  1,
-		instanceURL: instanceURL,
-	})
+	for _, tc := range []struct {
+		name, encoding string
+		body           []byte
+		wantLog        string
+	}{
+		{"plain incremental", "", []byte(incremental), skip},
+		{"plain full over several writes", "", []byte(fullOverCopyBuffer), refresh},
+		{"gzip full", "gzip", gzFull, refresh},
+		{"gzip incremental", "gzip", compress(incremental), skip},
+		{"gzip zero rid with torrents", "GZip", compress(`{"rid":0,"torrents":{"` + proxyHashA + `":{}}}`), refresh},
+		{"zero rid without torrents", "", []byte(`{"rid":0,"torrents":{}}`), skip},
+		{"bad gzip header", "gzip", []byte(full), failed},
+		{"invalid JSON in gzip", "gzip", compress(full + full), failed},
+		{"truncated gzip trailer", "gzip", gzFull[:len(gzFull)-1], failed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := log.Logger
+			log.Logger = zerolog.New(&logs)
+			t.Cleanup(func() { log.Logger = previous })
 
-	req = req.WithContext(ctx)
+			handler := NewHandler(nil, nil, nil, nil, nil, nil, "/")
+			handler.proxy.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				header := http.Header{"Content-Type": {"application/json"}}
+				if tc.encoding != "" {
+					header.Set("Content-Encoding", tc.encoding)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK, Header: header, Request: req,
+					ContentLength: int64(len(tc.body)), Body: io.NopCloser(bytes.NewReader(tc.body)),
+				}, nil
+			})
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/proxy/abc123/api/v2/sync/maindata", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			outer(http.HandlerFunc(handler.handleSyncMainData)).ServeHTTP(rec, req)
 
-	rec := httptest.NewRecorder()
-
-	var parseErrorLogged atomic.Bool
-
-	origLogger := log.Logger
-	log.Logger = log.Logger.Hook(zerolog.HookFunc(func(e *zerolog.Event, level zerolog.Level, msg string) {
-		if level == zerolog.ErrorLevel && msg == "Failed to parse sync/maindata response" {
-			parseErrorLogged.Store(true)
-		}
-	}))
-	defer func() {
-		log.Logger = origLogger
-	}()
-
-	handler.handleSyncMainData(rec, req)
-
-	require.False(t, parseErrorLogged.Load(), "expected sync/maindata response to parse successfully")
-	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, payload, rec.Body.Bytes())
+			require.Equal(t, http.StatusOK, rec.Code)
+			if tc.encoding != "" {
+				require.Equal(t, tc.encoding, rec.Header().Get("Content-Encoding"))
+				require.Equal(t, tc.body, rec.Body.Bytes())
+			} else {
+				require.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+				reader, err := gzip.NewReader(rec.Body)
+				require.NoError(t, err)
+				defer reader.Close()
+				body, err := io.ReadAll(reader)
+				require.NoError(t, err)
+				require.Equal(t, tc.body, body)
+			}
+			require.Contains(t, logs.String(), tc.wantLog)
+			if tc.wantLog != failed {
+				require.NotContains(t, logs.String(), failed)
+			}
+		})
+	}
 }
 
 func TestProxyTorrentPeersPassesThroughWithoutCacheWarming(t *testing.T) {
@@ -211,7 +238,6 @@ func TestProxyTorrentPeersPassesThroughWithoutCacheWarming(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			// A full response must not access the client pool to start another fetch.
 			handler := NewHandler(nil, nil, nil, nil, nil, nil, "/")
 			instanceURL, err := url.Parse(upstream.URL)
 			require.NoError(t, err)
@@ -351,18 +377,20 @@ func TestSplitStatusFilters(t *testing.T) {
 func TestParseHashesQueryValues(t *testing.T) {
 	t.Helper()
 
+	abc, def, ghi := strings.Repeat("abc0", 10), strings.Repeat("def0", 10), strings.Repeat("0123", 10)
 	queryParams := url.Values{}
-	queryParams.Add("hashes", "abc|def, ghi")
+	queryParams.Add("hashes", abc+"|"+def+", "+ghi)
 	queryParams.Add("hashes", "all")
-	queryParams.Add("hashes", "DEF|jkl")
+	queryParams.Add("hashes", strings.ToUpper(def)+"|Not-A-Hash ")
 
 	hashes := parseHashesQueryValues(queryParams)
-	require.True(t, slices.Equal([]string{"ABC", "DEF", "GHI", "JKL"}, hashes))
+	require.True(t, slices.Equal([]string{abc, def, ghi, "Not-A-Hash"}, hashes))
 }
 
 func TestBuildTorrentSearchFilters_EnhancedAndLegacyCompatibility(t *testing.T) {
 	t.Helper()
 
+	abc, def, ghi := strings.Repeat("abc0", 10), strings.Repeat("def0", 10), strings.Repeat("0123", 10)
 	queryParams := url.Values{}
 	queryParams.Add("status", "active, downloading")
 	queryParams.Add("excludeStatus", "paused")
@@ -379,8 +407,8 @@ func TestBuildTorrentSearchFilters_EnhancedAndLegacyCompatibility(t *testing.T) 
 	queryParams.Add("trackers", "tracker-a,tracker-b")
 	queryParams.Add("excludeTrackers", "tracker-c")
 	queryParams.Add("excludetrackers", "tracker-d")
-	queryParams.Add("hashes", "abc|def")
-	queryParams.Add("hashes", "DEF|ghi")
+	queryParams.Add("hashes", abc+"|"+def)
+	queryParams.Add("hashes", strings.ToUpper(def)+"|"+ghi)
 	queryParams.Set("expr", " ratio > 1 ")
 
 	filters := buildTorrentSearchFilters(queryParams)
@@ -393,7 +421,7 @@ func TestBuildTorrentSearchFilters_EnhancedAndLegacyCompatibility(t *testing.T) 
 	require.True(t, slices.Equal([]string{"skip", "hold"}, filters.ExcludeTags))
 	require.True(t, slices.Equal([]string{"tracker-a", "tracker-b"}, filters.Trackers))
 	require.True(t, slices.Equal([]string{"tracker-c", "tracker-d"}, filters.ExcludeTrackers))
-	require.True(t, slices.Equal([]string{"ABC", "DEF", "GHI"}, filters.Hashes))
+	require.True(t, slices.Equal([]string{abc, def, ghi}, filters.Hashes))
 	require.Equal(t, "ratio > 1", filters.Expr)
 }
 
@@ -506,8 +534,6 @@ func TestProxyDropsClientRefererAndOrigin(t *testing.T) {
 		{"referer replayed after re-login", "Referer", "foo", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Like the qBittorrent CSRF check, refuse any Referer or Origin.
-			// With relogin, the first request gets the 403 of an expired session, so the proxy replays it.
 			var requests atomic.Int64
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if requests.Add(1) == 1 && tc.relogin {

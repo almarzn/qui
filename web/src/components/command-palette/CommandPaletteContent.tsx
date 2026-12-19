@@ -4,6 +4,7 @@
  */
 
 import { InstanceMarkIcon } from "@/components/instances/marks/InstanceMarkIcon"
+import { useHandoff } from "@/components/kit/use-handoff"
 import { useReturnFocus } from "@/components/kit/use-return-focus"
 import { ThemeThumbnail } from "@/components/themes/ThemeThumbnail"
 import { Command, CommandEmpty, CommandGroup, CommandItem, CommandList, CommandShortcut } from "@/components/ui/command"
@@ -12,14 +13,17 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { TruncatedText } from "@/components/ui/truncated-text"
 import { useMediaQuery } from "@/hooks/useMediaQuery"
 import { isMac, keyLabels, modShortcut } from "@/lib/keyboard"
+import type { TorrentActionCommandId } from "@/lib/shortcuts/commands"
+import { getCommandHandler } from "@/lib/shortcuts/listener"
 import { passwordManagerAttributes } from "@/lib/password-manager"
 import { Command as CommandPrimitive } from "cmdk"
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronRight, Search, X } from "lucide-react"
-import { type CSSProperties, type KeyboardEvent, type ReactNode, useId, useReducer, useRef } from "react"
+import { type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject, useId, useReducer, useRef } from "react"
 import { flushSync } from "react-dom"
 import { useTranslation } from "react-i18next"
 import { findEntry, INITIAL_PALETTE_STATE, type PaletteEntry, type PaletteGroup, paletteKeyAction, paletteReducer, searchEntries } from "./palette"
 import { useDestinations } from "./useDestinations"
+import { useTorrentActions } from "./useTorrentActions"
 import { useTorrentResults } from "./useTorrentResults"
 import { useVisibleHeight } from "./useVisibleHeight"
 
@@ -40,18 +44,22 @@ function Hint({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-/**
- * One list, with a search field above it. Typing searches every instance,
- * page, section, action and torrent. An entry with sections opens them as a
- * second level.
- */
-export function CommandPaletteContent({ close, startText = "" }: { close: () => void; startText?: string }) {
-  const { t } = useTranslation(["common", "torrents"])
-  // Radix selects the text of the search field when the palette opens, so the first key replaces a start text.
+const RUNS_AT_ONCE: ReadonlySet<TorrentActionCommandId> = new Set(["torrent.copy-name", "torrent.copy-hash", "torrent.copy-full-path", "torrent.copy-magnet-link"])
+
+function runCommand(commandId: TorrentActionCommandId) {
+  const handler = getCommandHandler(commandId)
+  if (handler?.canRun()) handler.run()
+}
+
+export function CommandPaletteContent({ close, startText = "", openerRef }: { close: () => void; startText?: string; openerRef?: RefObject<HTMLElement | null> }) {
+  const { t } = useTranslation(["common", "settings", "torrents"])
   const [state, dispatch] = useReducer(paletteReducer, { ...INITIAL_PALETTE_STATE, query: startText })
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
-  const returnFocus = useReturnFocus()
+  const returnFocus = useReturnFocus(openerRef)
+  const handoff = useHandoff(open => {
+    if (!open) close()
+  })
   const idPrefix = useId()
   const touch = useMediaQuery("(pointer: coarse)")
   const visibleHeight = useVisibleHeight()
@@ -60,10 +68,9 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
   const query = state.query.trim()
   const destinations = useDestinations(close)
   const parent = findEntry(destinations, state.parentId)
-  // A second level holds no torrents, so only the first level searches them.
   const torrents = useTorrentResults(parent ? "" : query, close)
-  const scope = parent?.sections ?? destinations
-  // A touch keyboard has no key for ⌘↵. There, the row that searches the torrents is the first row, so the key that sends the text runs it. When no torrent matches, that key opens the first destination.
+  const torrentActions = useTorrentActions()
+  const scope = parent?.sections ?? [...destinations, { id: "torrent-actions", label: t("settings:shortcuts.groups.torrentActions"), entries: torrentActions }]
   const searchFirst = touch && !torrents.noMatch ? torrents.entries.slice(0, 1) : []
   const groups: PaletteGroup[] = [
     { id: "torrent-search", entries: searchFirst },
@@ -74,7 +81,6 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
   const highlighted = rows.find(entry => entry.id === state.highlightId) ?? rows.at(0)
   const moreOf = !parent && highlighted?.sections ? highlighted : undefined
 
-  // cmdk scrolls only to a row that its own keys highlight. When the palette moves the highlight, the list follows it here.
   const changeText = (text: string) => {
     dispatch({ type: "typed", query: text })
     listRef.current?.scrollTo({ top: 0 })
@@ -84,7 +90,18 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
     listRef.current?.scrollTo({ top: 0 })
     inputRef.current?.focus()
   }
-  const select = (entry: PaletteEntry) => (entry.run ? entry.run() : openSections(entry))
+  const select = (entry: PaletteEntry) => {
+    if (entry.commandId === undefined) {
+      if (entry.run) entry.run()
+      else openSections(entry)
+    } else if (RUNS_AT_ONCE.has(entry.commandId)) {
+      runCommand(entry.commandId)
+      close()
+    } else {
+      const { commandId } = entry
+      handoff.handOff(() => runCommand(commandId))
+    }
+  }
   const back = () => {
     flushSync(() => dispatch({ type: "wentBack" }))
     if (parent) document.getElementById(rowId(parent))?.scrollIntoView({ block: "nearest" })
@@ -107,12 +124,11 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
     else if (action.type === "goBack") back()
   }
 
-  // In a list where a row has the arrow to its sections, a row without the arrow keeps its shortcut in the same column.
   const renderRow = (entry: PaletteEntry, alignsShortcut: boolean) => {
     const subtitle = [entry.current ? t("common:commandPalette.current") : null, parent ? null : entry.trail, entry.note].filter(Boolean).join(" · ")
     const copies = entry.copies ?? 0
+    const keyLabel = entry.shortcut === undefined ? entry.keyHint : modShortcut(entry.shortcut === "Enter" ? keyLabels.enter : entry.shortcut)
     return (
-      // With an id of the palette, the search field can name the row to a screen reader. cmdk knows a row by its own id, so it also leaves the highlight alone when the row goes away.
       <CommandItem asChild key={entry.id} value={entry.id} disabled={entry.disabled} onSelect={() => select(entry)} className="cursor-pointer gap-3 rounded-lg px-3 py-2">
         <div id={rowId(entry)}>
           <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-foreground/[0.06] text-muted-foreground">
@@ -134,9 +150,7 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
               <TooltipContent>{t("torrents:copyGroups.copies", { count: copies, name: entry.label })}</TooltipContent>
             </Tooltip>
           )}
-          {entry.shortcut !== undefined && (
-            <CommandShortcut className="text-sm tracking-normal pointer-coarse:hidden">{modShortcut(entry.shortcut === "Enter" ? keyLabels.enter : entry.shortcut)}</CommandShortcut>
-          )}
+          {keyLabel !== undefined && <CommandShortcut className="text-sm tracking-normal pointer-coarse:hidden">{keyLabel}</CommandShortcut>}
           {!parent && entry.sections ? (
             <button
               type="button"
@@ -150,7 +164,7 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
             >
               <ChevronRight className="size-4" />
             </button>
-          ) : alignsShortcut && entry.shortcut !== undefined && <span className="size-6 shrink-0 pointer-coarse:hidden" />}
+          ) : alignsShortcut && keyLabel !== undefined && <span className="size-6 shrink-0 pointer-coarse:hidden" />}
         </div>
       </CommandItem>
     )
@@ -162,9 +176,14 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
       showCloseButton={false}
       overlayClassName="bg-black/40 backdrop-blur-sm"
       aria-describedby={undefined}
-      onOpenAutoFocus={returnFocus.remember}
-      onCloseAutoFocus={returnFocus.restore}
-      // The sizes follow the height that an on-screen keyboard leaves free, so the keyboard does not cover the list.
+      onOpenAutoFocus={(event) => {
+        returnFocus.remember()
+        if (document.activeElement === inputRef.current) event.preventDefault()
+      }}
+      onCloseAutoFocus={(event) => {
+        returnFocus.restore(event)
+        handoff.onCloseAutoFocus(event)
+      }}
       style={visibleHeight === null ? undefined : { "--visible-height": `${visibleHeight}px` } as CSSProperties}
       className="top-[calc(var(--visible-height,100vh)*0.12)] flex max-h-[calc(var(--visible-height,100vh)*0.76)] translate-y-0 flex-col gap-0 overflow-hidden rounded-2xl bg-popover p-0 text-popover-foreground shadow-2xl outline-none sm:max-w-2xl"
     >
@@ -172,10 +191,12 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
       <Command
         shouldFilter={false}
         loop
-        // Ctrl+K closes the palette on Windows and Linux, so Ctrl+J/K/N/P move the highlight only on macOS.
         vimBindings={isMac}
         value={highlighted?.id ?? ""}
-        onValueChange={id => dispatch({ type: "highlighted", id })}
+        onValueChange={id => {
+          dispatch({ type: "highlighted", id })
+          rows.find(entry => entry.id === id)?.preload?.()
+        }}
         onKeyDown={onKeyDown}
         label={t("common:commandPalette.title")}
         className="h-auto min-h-0 rounded-none"
@@ -188,7 +209,6 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
           ) : (
             <Search className="size-5 text-muted-foreground" />
           )}
-          {/* cmdk moves the highlight to its first row when its own search text changes. The palette sets the highlight itself, so cmdk gets no text. */}
           <CommandPrimitive.Input asChild value="" onValueChange={changeText}>
             <input
               ref={inputRef}
@@ -199,7 +219,6 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
               className="h-14 min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-muted-foreground"
             />
           </CommandPrimitive.Input>
-          {/* A touch screen has no Escape key. cmdk runs the highlighted row on an Enter that reaches it, so Enter stays with the button. */}
           <button
             type="button"
             onClick={close}
@@ -210,7 +229,6 @@ export function CommandPaletteContent({ close, startText = "" }: { close: () => 
             <X className="size-5" />
           </button>
         </div>
-        {/* A press in the list must not take the cursor out of the search field: a heading or a disabled row runs nothing, and the keys would then go nowhere. */}
         <CommandList ref={listRef} onMouseDown={event => event.preventDefault()} className="max-h-[min(28rem,calc(var(--visible-height,100vh)*0.56))] scroll-py-2 overscroll-contain px-2 pb-2">
           {parent && <CommandEmpty className="py-8 text-center text-sm text-muted-foreground">{t("common:commandPalette.noMatchIn", { name: parent.label })}</CommandEmpty>}
           {groups.map(group => (

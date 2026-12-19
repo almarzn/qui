@@ -3,14 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import type { TorznabSearchCacheMetadata } from "./indexers"
+import type { IndexerWait, TorznabSearchCacheMetadata } from "./indexers"
+import type { FailureReason, SavePath, TorrentCategory, TorrentHash, TorrentName, TorrentTag, TrackerAddress } from "./sensitive"
 
 export interface CrossSeedTorrentInfo {
   instanceId?: number
   instanceName?: string
-  hash?: string
-  name: string
-  category?: string
+  hash?: TorrentHash
+  name: TorrentName
+  category?: TorrentCategory
   size?: number
   progress?: number
   totalFiles?: number
@@ -26,15 +27,12 @@ export interface CrossSeedTorrentInfo {
   filteredIndexers?: number[]
   excludedIndexers?: Record<number, string>
   contentMatches?: string[]
-  /** What a search asks each RED/OPS site: will_ask, or not_asked with its reason. */
   gazellePlan?: CrossSeedGazelleLookup[]
 }
 
 export type CrossSeedGazelleLookupStatus = "will_ask" | "match" | "no_match" | "not_asked" | "failed"
 
 export type CrossSeedGazelleLookupReason =
-  | "disabled"
-  | "no_api_key"
   | "cooldown"
   | "not_selected"
   | "source_site"
@@ -42,19 +40,21 @@ export type CrossSeedGazelleLookupReason =
   | "not_music"
   | "key_rejected"
   | "timed_out"
+  | "no_answer"
+  | "server_error"
+  | "rate_limited"
   | "error"
 
-/** The RED/OPS lookup of one site for one search: the plan before the search, or the outcome after it. */
 export interface CrossSeedGazelleLookup {
-  /** API host of the site. */
   site: string
-  name: string
+  name: TrackerAddress
   shortName: string
   indexerId: number
   status: CrossSeedGazelleLookupStatus
   reason?: CrossSeedGazelleLookupReason
-  detail?: string
-  /** Torznab indexers of the site that the search leaves out. */
+  detail?: FailureReason
+  retryAt?: string
+  httpStatus?: number
   replacedIndexerIds?: number[]
 }
 
@@ -63,14 +63,13 @@ export interface CrossSeedGazelleSite {
   name: string
   shortName: string
   indexerId: number
-  /** RED/OPS is on and the site has an API key. */
   active: boolean
   replacedIndexerIds: number[]
 }
 
 export interface CrossSeedGazelleSiteSummary {
   site: string
-  name: string
+  name: TrackerAddress
   asked: number
   matched: number
   failed: number
@@ -85,22 +84,21 @@ export interface CrossSeedInstanceResult {
   success: boolean
   status: string
   class: CrossSeedResultClass
-  message?: string
-  /** The Cross-seed instance that a routed add goes to. instanceId stays the instance that holds the match. */
+  message?: FailureReason
   crossSeedInstanceId?: number
   crossSeedInstanceName?: string
   matchedTorrent?: {
-    hash: string
-    name: string
+    hash: TorrentHash
+    name: TorrentName
     progress: number
     size: number
   }
 }
 
 export interface CrossSeedTorrentSearchResult {
-  indexer: string
+  indexer: TrackerAddress
   indexerId: number
-  title: string
+  title: TorrentName
   downloadUrl: string
   infoUrl?: string
   size: number
@@ -112,21 +110,20 @@ export interface CrossSeedTorrentSearchResult {
   downloadVolumeFactor: number
   uploadVolumeFactor: number
   guid: string
-  infoHashV1?: string
-  infoHashV2?: string
+  infoHashV1?: TorrentHash
+  infoHashV2?: TorrentHash
   imdbId?: string
   tvdbId?: string
   matchReason?: string
   matchScore: number
 }
 
-/** Set when the ARR external-ID lookup could not supply IDs and the search ran title-only. */
 export type CrossSeedQueryDegradedReason = "arr_lookup_failed" | "arr_no_ids"
 
 export interface CrossSeedSearchRejectedCandidate {
-  indexer: string
+  indexer: TrackerAddress
   indexerId: number
-  title: string
+  title: TorrentName
   size: number
   reason: string
 }
@@ -136,11 +133,11 @@ export type CrossSeedSearchIndexerStatus = "searched" | "not_covered" | "error" 
 export interface CrossSeedSearchIndexerOutcome {
   indexerId: number
   status: CrossSeedSearchIndexerStatus
-  detail?: string
+  detail?: FailureReason
+  wait?: IndexerWait
   candidates: number
 }
 
-/** Explains why the Torznab passes accepted or rejected candidates. Absent when no Torznab search ran. */
 export interface CrossSeedSearchDecisionTrace {
   sourceSize: number
   tolerancePercent: number
@@ -151,7 +148,6 @@ export interface CrossSeedSearchDecisionTrace {
   duplicateFiltered: number
   finalMatches: number
   rejectionCounts?: Record<string, number>
-  /** Capped at 5 candidates per rejection reason; rejectionCounts holds the full totals. */
   rejectedCandidates?: CrossSeedSearchRejectedCandidate[]
   indexers?: CrossSeedSearchIndexerOutcome[]
 }
@@ -176,13 +172,13 @@ export interface CrossSeedTorrentSearchSelection {
 }
 
 export interface CrossSeedApplyResult {
-  title: string
-  indexer: string
-  torrentName?: string
-  infoHash?: string
+  title: TorrentName
+  indexer: TrackerAddress
+  torrentName?: TorrentName
+  infoHash?: TorrentHash
   success: boolean
   instanceResults?: CrossSeedInstanceResult[]
-  error?: string
+  error?: FailureReason
 }
 
 export interface CrossSeedApplyResponse {
@@ -190,11 +186,11 @@ export interface CrossSeedApplyResponse {
 }
 
 export interface ManualCrossSeedProposal {
-  hash: string
-  name: string
+  hash: TorrentHash
+  name: TorrentName
   size: number
-  category: string
-  effectiveSavePath: string
+  category: TorrentCategory
+  effectiveSavePath: SavePath
   overlapBytes: number
   overlapFraction: number
 }
@@ -205,12 +201,11 @@ export interface ManualCrossSeedProposalsResponse {
   assemblyUnavailableReason: string
   proposalLimit: number
   proposalsTruncated: boolean
-  sourceName: string
+  sourceName: TorrentName
   sourceSize: number
   sourceFileCount: number
-  defaultTags: string[]
-  /** Set when settings pin every cross-seed to one category; the apply discards any pick. */
-  pinnedCategory: string
+  defaultTags: TorrentTag[]
+  pinnedCategory: TorrentCategory
   proposals: ManualCrossSeedProposal[]
 }
 
@@ -226,15 +221,15 @@ export interface ManualAssembleResponse {
   ready: boolean
   applied: boolean
   reason: string
-  message: string
-  targets: { hash: string; name: string; reason: string }[]
+  message: FailureReason
+  targets: { hash: TorrentHash; name: TorrentName; reason: string }[]
   matchedEpisodes: number
   totalEpisodes: number
   coverage: number
   linkedBytes: number
   missingBytes: number
-  destination: string
-  defaultCategory: string
+  destination: SavePath
+  defaultCategory: TorrentCategory
   linkMode: string
 }
 
@@ -245,23 +240,93 @@ export interface ManualCrossSeedApplyResponse {
 
 export interface CrossSeedBlocklistEntry {
   instanceId: number
-  infoHash: string
+  infoHash: TorrentHash
   note?: string
+  torrentName?: TorrentName
+  tracker?: TrackerAddress
   createdAt: string
 }
 
+export type CrossSeedRecheck = "checking" | "seeding" | "resumed" | "incomplete" | "over_budget" | "mismatch" | "auto_resume_disabled" | "unavailable"
+
 export interface CrossSeedRunResult {
-  instanceId: number
-  instanceName: string
-  indexerName?: string
-  success: boolean
-  status: string
-  message?: string
-  matchedTorrentHash?: string
-  matchedTorrentName?: string
-  /** The Cross-seed instance that a routed add goes to. instanceId stays the instance that holds the match. */
+  recheck?: CrossSeedRecheck
+  missingBytes?: number
+  recovery?: {
+    keptFiles: number
+    keptBytes: number
+    copyFiles: number
+    copyBytes: number
+    pendingBytes: number
+    sharedPiece?: boolean
+  }
+  seq: number
+  class: CrossSeedResultClass
+  reason: string
+  title?: TorrentName
+  indexerName?: TrackerAddress
+  torrentHash?: TorrentHash
+  torrentName?: TorrentName
+  instanceId?: number
+  instanceName?: string
   crossSeedInstanceId?: number
   crossSeedInstanceName?: string
+  detail?: FailureReason
+  at: string
+}
+
+export type CrossSeedResultClassCounts = Record<CrossSeedResultClass, number>
+
+export type CrossSeedResultReasonCounts = Partial<Record<CrossSeedResultClass, Record<string, number>>>
+
+export interface CrossSeedRunResultsPage {
+  results: CrossSeedRunResult[]
+  total: number
+  classCounts: CrossSeedResultClassCounts
+  reasonCounts: CrossSeedResultReasonCounts
+  resultsKept: boolean
+  skippedKept: boolean
+  upTo: number
+  newResults: number
+  newReasonCounts: CrossSeedResultReasonCounts
+}
+
+export type CrossSeedRunFilter = "all" | "added" | "failed"
+
+export interface CrossSeedRunCounts {
+  recheckCounts?: Partial<Record<CrossSeedRecheck, number>>
+  counts: CrossSeedResultClassCounts
+  reasonCounts: CrossSeedResultReasonCounts
+}
+
+export type CrossSeedRunListItem = CrossSeedRun & CrossSeedRunCounts
+
+export interface RunList<Run> {
+  runs: Run[]
+  filterCounts: Record<CrossSeedRunFilter, number>
+  summary: {
+    lastRun: Run | null
+    added7Days: number
+    failed7Days: number
+  }
+  hasOlder: boolean
+}
+
+export type CrossSeedRunList = RunList<CrossSeedRunListItem>
+
+export interface RunListParams {
+  limit?: number
+  offset?: number
+  filter?: CrossSeedRunFilter
+}
+
+export interface RunResultsParams {
+  limit?: number
+  offset?: number
+  upTo?: number
+  class?: CrossSeedResultClass
+  reason?: string
+  q?: string
 }
 
 export interface CrossSeedRun {
@@ -276,9 +341,10 @@ export interface CrossSeedRun {
   crossSeedsAdded: number
   candidatesFailed: number
   candidatesSkipped: number
-  message?: string
-  errorMessage?: string
-  results?: CrossSeedRunResult[]
+  message?: FailureReason
+  errorMessage?: FailureReason
+  dryRun: boolean
+  resultsKept: boolean
   createdAt: string
 }
 
@@ -415,29 +481,30 @@ export interface CrossSeedAutomationStatus {
 }
 
 export interface CrossSeedSearchFilters {
-  categories: string[]
-  tags: string[]
-  excludeCategories?: string[]
-  excludeTags?: string[]
+  categories: TorrentCategory[]
+  tags: TorrentTag[]
+  excludeCategories?: TorrentCategory[]
+  excludeTags?: TorrentTag[]
 }
 
-export interface CrossSeedSearchSettings {
+export interface SitePick {
+  indexerIds: number[]
+  gazelleSites: string[]
+}
+
+export interface CrossSeedSearchSettings extends SitePick {
   instanceId?: number | null
   categories: string[]
   tags: string[]
   excludeCategories: string[]
   excludeTags: string[]
-  indexerIds: number[]
   intervalSeconds: number
   cooldownMinutes: number
-  /** 0 turns the rule off. */
   maxAddedAgeDays: number
   skipIndividualEpisodes: boolean
-  torznabEnabled: boolean
   scheduleEnabled: boolean
   scheduleIntervalHours: number
   scheduleMaxSearches: number
-  /** A scheduled run searches only torrents added in this many last days. */
   scheduleMaxAgeDays: number
   createdAt?: string
   updatedAt?: string
@@ -448,13 +515,16 @@ export type CrossSeedSearchSettingsPatch = Partial<Omit<CrossSeedSearchSettings,
 export type CrossSeedSearchResultStatus = "added" | "skipped" | "failed"
 
 export interface CrossSeedSearchResult {
-  torrentHash: string
-  torrentName: string
-  indexerName: string
-  releaseTitle: string
+  torrentHash: TorrentHash
+  torrentName: TorrentName
+  indexerName: TrackerAddress
+  releaseTitle: TorrentName
   status: CrossSeedSearchResultStatus
-  message?: string
+  message?: FailureReason
+  reason?: string
   processedAt: string
+  instanceId?: number
+  instanceName?: string
   crossSeedInstanceId?: number
   crossSeedInstanceName?: string
 }
@@ -465,7 +535,7 @@ export interface CrossSeedSearchRun {
   id: number
   instanceId: number
   kind: CrossSeedSearchRunKind
-  status: string
+  status: "running" | "success" | "failed" | "canceled"
   startedAt: string
   completedAt?: string
   totalTorrents: number
@@ -474,25 +544,28 @@ export interface CrossSeedSearchRun {
   crossSeedsAdded: number
   torrentsFailed: number
   torrentsSkipped: number
-  message?: string
-  errorMessage?: string
+  message?: FailureReason
+  errorMessage?: FailureReason
   filters: CrossSeedSearchFilters
   indexerIds: number[]
   intervalSeconds: number
   cooldownMinutes: number
-  results: CrossSeedSearchResult[]
+  resultsKept: boolean
   gazelleSummary?: CrossSeedGazelleSiteSummary[]
   searchLimit?: number
-  /** Set when the run stopped at its cap: the torrents left for the next run. */
   waitingTorrents?: number
   createdAt: string
 }
 
+export type LibraryRunListItem = CrossSeedSearchRun & CrossSeedRunCounts
+
+export type LibraryRunList = RunList<LibraryRunListItem>
+
 export interface CrossSeedSearchCandidate {
-  torrentHash: string
-  torrentName: string
-  category?: string
-  tags: string[]
+  torrentHash: TorrentHash
+  torrentName: TorrentName
+  category?: TorrentCategory
+  tags: TorrentTag[]
 }
 
 export interface CrossSeedSearchStatus {
@@ -501,20 +574,19 @@ export interface CrossSeedSearchStatus {
   currentTorrent?: CrossSeedSearchCandidate
   recentResults: CrossSeedSearchResult[]
   nextRunAt?: string
-  /** Set while the Library Scan schedule is on. A time in the past means the run is due. */
   nextScheduledRunAt?: string
   effectiveIntervalSeconds?: number
+  secondsPerTorrent?: number
 }
 
 export interface SeasonPackRun {
   id: number
-  torrentName: string
+  torrentName: TorrentName
   phase: "check" | "apply" | "resume"
   status: "ready" | "ready_no_threshold" | "skipped" | "applied" | "failed"
   reason: string
-  message: string
+  message: FailureReason
   instanceId?: number
-  /** The instance that gets the add: the Cross-seed instance of a routed apply, or instanceId. */
   addedInstanceId?: number
   matchedEpisodes: number
   totalEpisodes: number
@@ -523,10 +595,9 @@ export interface SeasonPackRun {
   createdAt: string
 }
 
-/** One base folder of a Source instance and where its Cross-seed instance sees it. An empty mappedPath means the same path. */
 export interface CrossSeedRouteRow {
-  baseDir: string
-  mappedPath: string
+  baseDir: SavePath
+  mappedPath: SavePath
 }
 
 export interface CrossSeedRoute {
@@ -536,16 +607,13 @@ export interface CrossSeedRoute {
 }
 
 export interface CrossSeedRouteStatus extends CrossSeedRoute {
-  /** routedTorrents is null when the Cross-seed instance is unavailable. */
   rows: (CrossSeedRouteRow & { routedTorrents: number | null })[]
-  /** The route rule that the saved route breaks. Absent when it passes. */
-  brokenRule?: string
+  brokenRule?: FailureReason
 }
 
 export type CrossSeedRouteTestRowResult = "sees" | "seesFolderNotMarker" | "cannotSeeFolder" | "cannotWrite"
 
-/** The Test route result: one entry for each base folder, or crossSeedUnavailable with no rows. */
 export interface CrossSeedRouteTestResult {
-  crossSeedUnavailable?: string
-  rows: { baseDir: string; listedPath: string; result: CrossSeedRouteTestRowResult; error?: string }[]
+  crossSeedUnavailable?: FailureReason
+  rows: { baseDir: SavePath; listedPath: SavePath; result: CrossSeedRouteTestRowResult; error?: FailureReason }[]
 }

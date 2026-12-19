@@ -3,10 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { LazyDashboardLayoutEditor } from "@/components/dashboard/lazy-dashboard-layout-editor"
 import { DashboardOverview } from "@/components/dashboard/DashboardOverview"
+import { DashboardPlaceholder } from "@/components/dashboard/DashboardPlaceholder"
+import { markFeatureNoticeSeen } from "@/components/feature-notice/due-notice"
+import { FeatureNotice } from "@/components/feature-notice/FeatureNotice"
 import { MigrationHint } from "@/components/instances/MigrationHint"
 import { PasswordIssuesBanner } from "@/components/instances/PasswordIssuesBanner"
-import { Page } from "@/components/layout/Page"
+import { Page, type PageUtilityVariant } from "@/components/layout/Page"
+import { PendingPage } from "@/components/layout/PagePending"
 import { MagnetHandlerBanner } from "@/components/MagnetHandlerBanner"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -18,13 +23,16 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { createStreamKey, useSyncStreamManager, type StreamState } from "@/contexts/SyncStreamContext"
-import { useIsPhone } from "@/hooks/useMediaQuery"
 import { useDelayedVisibility } from "@/hooks/useDelayedVisibility"
 import { useInstances } from "@/hooks/useInstances"
 import { usePersistedTitleBarSpeeds } from "@/hooks/usePersistedTitleBarSpeeds"
+import { usePageTitle } from "@/hooks/usePageTitle"
 import { useTitleBarSpeeds } from "@/hooks/useTitleBarSpeeds"
 import { api } from "@/lib/api"
+import { readCachedDashboardStats, readCachedInstances, saveCachedDashboardStats, type CachedDashboardStatsMap } from "@/lib/boot-cache"
+import { useClientSettingsSettled, useDisplayProfiles } from "@/lib/client-settings"
 import type { DashboardInstanceStats } from "@/lib/dashboard-overview"
 import {
   DASHBOARD_STATS_FALLBACK_ORDER,
@@ -37,7 +45,6 @@ import {
   resolveDashboardTorrentCounts,
   shouldUseDashboardStatsFallback
 } from "@/lib/dashboard-stream"
-import { useIncognitoMode } from "@/lib/incognito"
 import { isStreamUsable, streamFallbackPollInterval } from "@/lib/sync-stream-state"
 import { themeArea } from "@/lib/theme-areas"
 import type {
@@ -53,7 +60,7 @@ import type {
 } from "@/types"
 import { useQueries, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { ChevronDown, Eye, EyeOff, HardDrive, Plus } from "lucide-react"
+import { HardDrive, LayoutGrid, Plus } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
@@ -134,7 +141,7 @@ function recordsShallowEqual(
 }
 
 function instanceStreamDataFromResponse(
-  response: TorrentResponse | undefined,
+  response: Partial<TorrentResponse> | undefined,
   current?: InstanceStreamData
 ): InstanceStreamData | undefined {
   if (!response) {
@@ -200,6 +207,21 @@ function mergeCachedInstanceData(
   return next
 }
 
+const DASHBOARD_STATS_WRITE_INTERVAL_MS = 3000
+
+function createInitialInstanceData(instances: InstanceResponse[]): Record<number, InstanceStreamData> {
+  const cached = readCachedDashboardStats() ?? {}
+  const initial: Record<number, InstanceStreamData> = {}
+  for (const instance of instances) {
+    const entry = cached[instance.id]
+    if (entry && (entry.stats || entry.serverState)) {
+      const hydrated = instanceStreamDataFromResponse(entry)
+      if (hydrated) initial[instance.id] = hydrated
+    }
+  }
+  return initial
+}
+
 // eslint-disable-next-line react-refresh/only-export-components
 export function useAllInstanceStats(instances: InstanceResponse[], options: { enabled: boolean }): DashboardInstanceStats[] {
   const { enabled: streamEnabled } = options
@@ -227,8 +249,9 @@ export function useAllInstanceStats(instances: InstanceResponse[], options: { en
     }),
     []
   )
-  const [instanceData, setInstanceData] = useState<Record<number, InstanceStreamData>>({})
-  const latestDataRef = useRef<Record<number, InstanceStreamData>>({})
+  const [instanceData, setInstanceData] = useState<Record<number, InstanceStreamData>>(() => createInitialInstanceData(instances))
+  const latestDataRef = useRef<Record<number, InstanceStreamData>>(instanceData)
+  const lastCacheWriteRef = useRef(0)
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const fallbackQueries = useQueries({
     queries: instances.map(instance => {
@@ -239,10 +262,6 @@ export function useAllInstanceStats(instances: InstanceResponse[], options: { en
       )
 
       return {
-        // Independent lightweight (limit:1) probe used only to keep dashboard stats
-        // alive while an instance's stream is down. It does NOT share the torrent
-        // list's cache entry (that key now also encodes filters/scope), so keep this
-        // request minimal rather than relying on reuse.
         queryKey: createDashboardStatsFallbackQueryKey(instance.id),
         queryFn: () => api.getTorrents(instance.id, {
           page: 0,
@@ -268,15 +287,44 @@ export function useAllInstanceStats(instances: InstanceResponse[], options: { en
       const cachedResponse = queryClient.getQueryData<TorrentResponse>(
         createDashboardStatsFallbackQueryKey(instanceId)
       )
-
-      return instanceStreamDataFromResponse(cachedResponse, current)
+      if (cachedResponse) {
+        return instanceStreamDataFromResponse(cachedResponse, current)
+      }
+      const bootEntry = readCachedDashboardStats()?.[instanceId]
+      if (bootEntry) {
+        return instanceStreamDataFromResponse(bootEntry, current)
+      }
+      return undefined
     },
     [queryClient]
   )
 
+  const persistDashboardSnapshot = useCallback((snapshot: Record<number, InstanceStreamData>) => {
+    const now = Date.now()
+    if (now - lastCacheWriteRef.current < DASHBOARD_STATS_WRITE_INTERVAL_MS) return
+    const next: CachedDashboardStatsMap = {}
+    let count = 0
+    for (const [idStr, entry] of Object.entries(snapshot)) {
+      if (!entry || entry.isLoading || !entry.hasLiveDashboardStatsPayload || (!entry.stats && !entry.serverState)) continue
+      next[Number(idStr)] = {
+        stats: entry.stats ?? undefined,
+        serverState: entry.serverState ?? undefined,
+        counts: entry.torrentCounts,
+        appInfo: entry.appInfo ?? undefined,
+        instanceMeta: entry.instanceMeta ?? undefined,
+      }
+      count++
+    }
+    if (count > 0) {
+      lastCacheWriteRef.current = now
+      saveCachedDashboardStats(next)
+    }
+  }, [])
+
   const flushInstanceData = useCallback(
     (force = false) => {
       const snapshot = latestDataRef.current
+      persistDashboardSnapshot(snapshot)
       setInstanceData(prev => {
         if (!force && recordsShallowEqual(prev, snapshot)) {
           return prev
@@ -284,7 +332,7 @@ export function useAllInstanceStats(instances: InstanceResponse[], options: { en
         return cloneInstanceDataRecord(snapshot)
       })
     },
-    []
+    [persistDashboardSnapshot]
   )
 
   const scheduleFlush = useCallback(() => {
@@ -378,8 +426,6 @@ export function useAllInstanceStats(instances: InstanceResponse[], options: { en
   useEffect(() => {
     const activeInstanceIds = new Set<number>()
 
-    // Query handoff: when the dashboard is hidden we tear down the heavy stream
-    // connections and let the title-bar transfer-info polling take over.
     if (streamEnabled) {
       instances.forEach(instance => {
         const params = {
@@ -586,8 +632,6 @@ export function useAllInstanceStats(instances: InstanceResponse[], options: { en
       altSpeedEnabled: serverState?.use_alt_speed_limits ?? state.altSpeedEnabled,
       isLoading,
       error,
-      streamConnected: state.streamConnected,
-      // A stopped poll refreshes nothing, so its fallback data must not hide the error
       streamError: resolveDashboardStreamError(state.streamError, isFallbackActive && state.fallbackPollInterval !== false, fallbackData),
       hasLiveDashboardStatsPayload: state.hasLiveDashboardStatsPayload,
       isDashboardStatsFallbackActive: isFallbackActive,
@@ -599,7 +643,7 @@ export function useAllInstanceStats(instances: InstanceResponse[], options: { en
 }
 
 
-function QuickActionsDropdown({ statsData, compact = false }: { statsData: DashboardInstanceStats[]; compact?: boolean }) {
+function QuickActionsDropdown({ statsData, variant = "ghost" }: { statsData: DashboardInstanceStats[]; variant?: PageUtilityVariant }) {
   const { t } = useTranslation("dashboard")
   const connectedInstances = statsData
     .filter(({ instance }) => instance?.connected)
@@ -611,20 +655,16 @@ function QuickActionsDropdown({ statsData, compact = false }: { statsData: Dashb
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        {compact ? (
-          <Button variant="outline" className="gap-0.5 px-3" aria-label={t("quickActions.addTorrent")}>
-            <Plus className="h-4 w-4" />
-            <ChevronDown className="h-3 w-3 opacity-60" />
-          </Button>
-        ) : (
-          <Button variant="outline">
-            <Plus className="h-4 w-4 mr-2" />
-            {t("quickActions.addTorrent")}
-            <ChevronDown className="h-3 w-3 ml-1" />
-          </Button>
-        )}
-      </DropdownMenuTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button variant={variant} size="icon" className="shrink-0" aria-label={t("quickActions.addTorrent")}>
+              <Plus className="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{t("quickActions.addTorrent")}</TooltipContent>
+      </Tooltip>
       <DropdownMenuContent align="end" className="w-56">
         <DropdownMenuLabel>{t("quickActions.addTorrent")}</DropdownMenuLabel>
         <DropdownMenuSeparator />
@@ -646,6 +686,41 @@ function QuickActionsDropdown({ statsData, compact = false }: { statsData: Dashb
   )
 }
 
+function AddInstanceIcon() {
+  return (
+    <span className="relative">
+      <HardDrive className="size-4" />
+      <Plus className="absolute -right-1.5 -top-1.5 size-3 rounded-full bg-background" strokeWidth={3} />
+    </span>
+  )
+}
+
+export function DashboardPending() {
+  const { t } = useTranslation("dashboard")
+  const [hasInstances] = useState(() => (readCachedInstances()?.length ?? 0) > 0)
+  return (
+    <PendingPage
+      title={t("title")}
+      description={t("description")}
+      phoneIncognito={hasInstances}
+      utilityControls={hasInstances ? (variant) => (
+        <div inert className="contents">
+          <Button variant={variant} size="icon" className="shrink-0">
+            <Plus className="size-4" />
+          </Button>
+          <Button variant={variant} size="icon" className="shrink-0">
+            <AddInstanceIcon />
+          </Button>
+          <Button variant={variant} size="icon" className="shrink-0">
+            <LayoutGrid className="size-4" />
+          </Button>
+        </div>
+      ) : undefined}
+    >
+      <DashboardPlaceholder />
+    </PendingPage>
+  )
+}
 
 export function Dashboard() {
   const { t } = useTranslation("dashboard")
@@ -661,12 +736,15 @@ export function Dashboard() {
   const hasInstances = allInstances.length > 0
   const hasActiveInstances = activeInstances.length > 0
   const { isHiddenDelayed } = useDelayedVisibility(3000)
-  const phone = useIsPhone()
   const [titleBarSpeedsEnabled] = usePersistedTitleBarSpeeds(false)
-  const [incognitoMode, setIncognitoMode] = useIncognitoMode()
+  const settingsSettled = useClientSettingsSettled()
+  const { active: activeProfile } = useDisplayProfiles()
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null)
+  if (editingProfileId !== null && editingProfileId !== activeProfile.id) {
+    setEditingProfileId(null)
+  }
+  const editMode = editingProfileId !== null && editingProfileId === activeProfile.id
 
-  // While the page is visible, the stream sends the statistics. After the delayed hide,
-  // the stream stops, and only the title bar speeds read the transfer info.
   const statsData = useAllInstanceStats(activeInstances, { enabled: !isHiddenDelayed })
   const transferInfoQueries = useQueries({
     queries: activeInstances.map(instance => ({
@@ -693,8 +771,7 @@ export function Dashboard() {
     { dl: 0, up: 0, hasData: false }
   )
   const backgroundSpeeds = backgroundSpeedsState.hasData ? { dl: backgroundSpeedsState.dl, up: backgroundSpeedsState.up } : undefined
-  useTitleBarSpeeds({
-    mode: "dashboard",
+  const titleBarSpeeds = useTitleBarSpeeds({
     enabled: titleBarSpeedsEnabled && hasActiveInstances,
     foregroundSpeeds: hasActiveInstances ? {
       dl: statsData.reduce((sum, { stats }) => sum + (stats?.totalDownloadSpeed ?? 0), 0),
@@ -702,23 +779,12 @@ export function Dashboard() {
     } : undefined,
     backgroundSpeeds: isHiddenDelayed && hasActiveInstances ? backgroundSpeeds : undefined,
   })
-
-  const incognitoToggle = (
-    <Button
-      variant="outline"
-      size="icon"
-      aria-label={incognitoMode ? t("incognito.turnOff") : t("incognito.turnOn")}
-      aria-pressed={incognitoMode}
-      onClick={() => setIncognitoMode(!incognitoMode)}
-    >
-      {incognitoMode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-    </Button>
-  )
+  usePageTitle({ speeds: titleBarSpeeds })
 
   if (isLoading) {
     return (
       <Page title={t("title")} description={t("description")}>
-        <div className="h-56 animate-pulse rounded bg-muted" />
+        <DashboardPlaceholder />
       </Page>
     )
   }
@@ -727,33 +793,72 @@ export function Dashboard() {
     <Page
       title={t("title")}
       description={t("description")}
-      controls={hasInstances && (
+      phoneIncognito={hasInstances}
+      utilityControls={hasInstances ? (variant) => (
         <>
-          <QuickActionsDropdown statsData={statsData} compact={phone} />
-          <Link to="/settings" search={{ tab: "instances" as const, modal: "add-instance" }}>
-            {phone ? (
-              <Button variant="outline" size="icon" aria-label={t("addInstance")}>
-                <HardDrive className="h-4 w-4" />
-              </Button>
-            ) : (
-              <Button variant="outline">
-                <HardDrive className="h-4 w-4 mr-2" />
-                {t("addInstance")}
-              </Button>
-            )}
-          </Link>
-          {incognitoToggle}
+          <QuickActionsDropdown statsData={statsData} variant={variant} />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Link to="/settings" search={{ tab: "instances" as const, modal: "add-instance" }}>
+                <Button variant={variant} size="icon" className="shrink-0" aria-label={t("addInstance")}>
+                  <AddInstanceIcon />
+                </Button>
+              </Link>
+            </TooltipTrigger>
+            <TooltipContent>{t("addInstance")}</TooltipContent>
+          </Tooltip>
+          {hasActiveInstances && (
+            <Tooltip disableHoverableContent>
+              <FeatureNotice
+                id="dashboard-layout"
+                side="bottom"
+                onAction={() => {
+                  void LazyDashboardLayoutEditor.preload()
+                  if (settingsSettled) {
+                    setEditingProfileId(activeProfile.id)
+                  }
+                }}
+              >
+                <TooltipTrigger asChild onFocus={(event) => event.preventDefault()}>
+                  <Button
+                    type="button"
+                    variant={editMode ? "secondary" : variant}
+                    size="icon"
+                    className="shrink-0"
+                    aria-label={editMode ? t("layout.editing") : t("layout.edit")}
+                    aria-expanded={editMode}
+                    aria-disabled={!settingsSettled || undefined}
+                    onPointerEnter={() => void LazyDashboardLayoutEditor.preload()}
+                    onFocus={() => void LazyDashboardLayoutEditor.preload()}
+                    onTouchStart={() => void LazyDashboardLayoutEditor.preload()}
+                    onClick={() => {
+                      if (settingsSettled) {
+                        markFeatureNoticeSeen("dashboard-layout")
+                        setEditingProfileId(current => current === activeProfile.id ? null : activeProfile.id)
+                      }
+                    }}
+                  >
+                    <LayoutGrid className="size-4" aria-hidden="true" />
+                  </Button>
+                </TooltipTrigger>
+              </FeatureNotice>
+              <TooltipContent>{editMode ? t("layout.editing") : t("layout.edit")}</TooltipContent>
+            </Tooltip>
+          )}
         </>
-      )}
+      ) : undefined}
     >
       <PasswordIssuesBanner instances={instances || []} />
 
-      {/* The banner to register qui as the magnet handler, for Firefox */}
       <MagnetHandlerBanner />
 
       {hasInstances ? (
         hasActiveInstances ? (
-          <DashboardOverview statsData={statsData} />
+          <DashboardOverview
+            statsData={statsData}
+            editMode={editMode}
+            onEditModeChange={next => setEditingProfileId(next ? activeProfile.id : null)}
+          />
         ) : (
           <Card {...themeArea("dashboard-card")} className="p-8 text-center">
             <div className="space-y-3">
@@ -763,7 +868,7 @@ export function Dashboard() {
               </p>
               <Link to="/settings" search={{ tab: "instances" as const }}>
                 <Button variant="outline" size="sm">
-                  {t("emptyState.manageInstances")}
+                  {t("emptyState.enableAction")}
                 </Button>
               </Link>
             </div>

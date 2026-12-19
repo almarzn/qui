@@ -35,7 +35,6 @@ function getDateLocales(style: "iso" | "us" | "eu"): string[] {
   }
 }
 
-// Get stored preferences from localStorage
 function getStoredPreferences(): DateTimePreferences {
   try {
     const stored = localStorage.getItem("qui-datetime-preferences")
@@ -112,9 +111,12 @@ function formatRelativeToNow(date: Date, addSuffix = true): string {
   return formatRelativeUnit(value, unit, addSuffix, isFuture)
 }
 
-// A new Intl.DateTimeFormat is slow to build, and the torrent table formats
-// every date cell on each render, so keep one formatter per locale and options.
 const formatterCache = new Map<string, Intl.DateTimeFormat>()
+const dateAndTimeFormatterCache = new Map<string, { dateFormatter?: Intl.DateTimeFormat; timeFormatter: Intl.DateTimeFormat }>()
+const timeOnlyFormatterCache = new Map<string, Intl.DateTimeFormat>()
+const MAX_TIMESTAMP_CACHE = 4096
+let timestampCacheScope = ""
+const timestampFormatCache = new Map<number, string>()
 
 function getFormatter(locales: string[], options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
   const key = JSON.stringify([locales, options])
@@ -126,59 +128,103 @@ function getFormatter(locales: string[], options: Intl.DateTimeFormatOptions): I
   return formatter
 }
 
-function formatDateAndTime(date: Date, preferences: DateTimePreferences, includeSeconds = false): string {
+function getDateAndTimeFormatters(preferences: DateTimePreferences, includeSeconds: boolean) {
+  const language = getCurrentLanguage()
+  const key = `${language}|${preferences.dateFormat}|${preferences.timezone ?? ""}|${preferences.timeFormat}|${includeSeconds ? "1" : "0"}`
+  let cached = dateAndTimeFormatterCache.get(key)
+  if (cached) {
+    return { key, formatters: cached }
+  }
+
   const timeZone = preferences.timezone
   const hour12 = preferences.timeFormat === "12h"
   const secondOption = includeSeconds ? { second: "2-digit" as const } : {}
 
   switch (preferences.dateFormat) {
-    case "iso": {
-      const dateFormatter = getFormatter(getDateLocales("iso"), {
-        timeZone,
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-      })
-      const timeFormatter = getFormatter(getDisplayLocales(), {
-        timeZone,
-        hour: "2-digit",
-        minute: "2-digit",
-        ...secondOption,
-        hour12,
-      })
-      return `${dateFormatter.format(date)} ${timeFormatter.format(date)}`
-    }
+    case "iso":
+      cached = {
+        dateFormatter: getFormatter(getDateLocales("iso"), {
+          timeZone,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }),
+        timeFormatter: getFormatter(getDisplayLocales(), {
+          timeZone,
+          hour: "2-digit",
+          minute: "2-digit",
+          ...secondOption,
+          hour12,
+        }),
+      }
+      break
     case "us":
-      return getFormatter(getDateLocales("us"), {
-        timeZone,
-        month: "2-digit",
-        day: "2-digit",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        ...secondOption,
-        hour12,
-      }).format(date)
+      cached = {
+        timeFormatter: getFormatter(getDateLocales("us"), {
+          timeZone,
+          month: "2-digit",
+          day: "2-digit",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          ...secondOption,
+          hour12,
+        }),
+      }
+      break
     case "eu":
-      return getFormatter(getDateLocales("eu"), {
-        timeZone,
-        day: "2-digit",
-        month: "2-digit",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        ...secondOption,
-        hour12,
-      }).format(date)
+      cached = {
+        timeFormatter: getFormatter(getDateLocales("eu"), {
+          timeZone,
+          day: "2-digit",
+          month: "2-digit",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          ...secondOption,
+          hour12,
+        }),
+      }
+      break
     default:
-      return getFormatter(getDisplayLocales(), {
-        timeZone,
-        hour: "2-digit",
-        minute: "2-digit",
-        ...secondOption,
-        hour12,
-      }).format(date)
+      cached = {
+        timeFormatter: getFormatter(getDisplayLocales(), {
+          timeZone,
+          hour: "2-digit",
+          minute: "2-digit",
+          ...secondOption,
+          hour12,
+        }),
+      }
+      break
   }
+
+  dateAndTimeFormatterCache.set(key, cached)
+  return { key, formatters: cached }
+}
+
+function formatDateAndTime(timestamp: number, preferences: DateTimePreferences, includeSeconds = false): string {
+  const { key, formatters } = getDateAndTimeFormatters(preferences, includeSeconds)
+  if (timestampCacheScope !== key) {
+    timestampCacheScope = key
+    timestampFormatCache.clear()
+  }
+
+  const cached = timestampFormatCache.get(timestamp)
+  if (cached !== undefined) {
+    return cached
+  }
+
+  const date = new Date(timestamp * 1000)
+  const formatted = formatters.dateFormatter
+    ? `${formatters.dateFormatter.format(date)} ${formatters.timeFormatter.format(date)}`
+    : formatters.timeFormatter.format(date)
+
+  if (timestampFormatCache.size >= MAX_TIMESTAMP_CACHE) {
+    timestampFormatCache.clear()
+  }
+  timestampFormatCache.set(timestamp, formatted)
+  return formatted
 }
 
 function formatDateOnlyAbsolute(date: Date, preferences: { dateFormat: DateTimePreferences["dateFormat"]; timezone?: string }, weekday?: "short"): string {
@@ -214,45 +260,27 @@ function formatDateOnlyAbsolute(date: Date, preferences: { dateFormat: DateTimeP
   }
 }
 
-/**
- * Formats a calendar day of the browser in the date format of the preferences, after the name of its weekday when
- * weekday is set. The time zone of the preferences does not move the day, and the relative format gives the ISO form.
- */
 export function formatCalendarDay(date: Date, preferences: DateTimePreferences, weekday?: "short"): string {
   return formatDateOnlyAbsolute(date, { dateFormat: preferences.dateFormat === "relative" ? "iso" : preferences.dateFormat }, weekday)
 }
 
-/**
- * Format a timestamp using user preferences
- * @param timestamp Unix timestamp in seconds
- * @param preferences Optional preferences (will use stored if not provided)
- * @param includeSeconds Whether to include seconds in absolute timestamps
- * @returns Formatted date/time string
- */
 export function formatTimestamp(timestamp: number, preferences?: DateTimePreferences, includeSeconds = false): string {
   if (!timestamp || timestamp === 0) return getNotAvailable()
 
   const prefs = preferences || getStoredPreferences()
-  const date = new Date(timestamp * 1000)
 
   if (prefs.dateFormat === "relative") {
-    return formatRelativeToNow(date)
+    return formatRelativeToNow(new Date(timestamp * 1000))
   }
 
   try {
-    return formatDateAndTime(date, prefs, includeSeconds)
+    return formatDateAndTime(timestamp, prefs, includeSeconds)
   } catch (error) {
     console.error("Error formatting timestamp:", error)
     return new Date(timestamp * 1000).toLocaleString(getDisplayLocales())
   }
 }
 
-/**
- * Format a date only (without time) using user preferences
- * @param timestamp Unix timestamp in seconds
- * @param preferences Optional preferences (will use stored if not provided)
- * @returns Formatted date string
- */
 export function formatDateOnly(timestamp: number, preferences?: DateTimePreferences): string {
   if (!timestamp || timestamp === 0) return getNotAvailable()
 
@@ -278,13 +306,23 @@ export function formatDateOnly(timestamp: number, preferences?: DateTimePreferen
   }
 }
 
-/**
- * Format time only (without date) using user preferences
- * @param timestamp Unix timestamp in seconds
- * @param preferences Optional preferences (will use stored if not provided)
- * @param includeSeconds Whether to include seconds in the formatted time
- * @returns Formatted time string
- */
+function getTimeOnlyFormatter(preferences: DateTimePreferences, includeSeconds: boolean): Intl.DateTimeFormat {
+  const language = getCurrentLanguage()
+  const key = `${language}|${preferences.timezone ?? ""}|${preferences.timeFormat}|${includeSeconds ? "1" : "0"}`
+  let formatter = timeOnlyFormatterCache.get(key)
+  if (!formatter) {
+    formatter = getFormatter(getDisplayLocales(), {
+      timeZone: preferences.timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      ...(includeSeconds ? { second: "2-digit" as const } : {}),
+      hour12: preferences.timeFormat === "12h",
+    })
+    timeOnlyFormatterCache.set(key, formatter)
+  }
+  return formatter
+}
+
 export function formatTimeOnly(timestamp: number, preferences?: DateTimePreferences, includeSeconds = false): string {
   if (!timestamp || timestamp === 0) return getNotAvailable()
 
@@ -292,26 +330,15 @@ export function formatTimeOnly(timestamp: number, preferences?: DateTimePreferen
   const date = new Date(timestamp * 1000)
 
   try {
-    return date.toLocaleTimeString(getDisplayLocales(), {
-      timeZone: prefs.timezone,
-      hour: "2-digit",
-      minute: "2-digit",
-      ...(includeSeconds ? { second: "2-digit" } : {}),
-      hour12: prefs.timeFormat === "12h",
-    })
+    return getTimeOnlyFormatter(prefs, includeSeconds).format(date)
   } catch (error) {
     console.error("Error formatting time:", error)
-    return new Date(timestamp * 1000).toLocaleTimeString(getDisplayLocales())
+    return date.toLocaleTimeString(getDisplayLocales())
   }
 }
 
 const narrowAgeFormatters = new Map<string, Intl.NumberFormat>()
 
-/**
- * Format an age as one narrow unit in the active language: minutes below one
- * hour, hours below one day, and days above that ("4m", "6h", "2d" in English).
- * An age below one minute shows as one minute.
- */
 export function formatNarrowAge(ageMs: number): string {
   const minutes = Math.max(1, Math.floor(ageMs / 60000))
   const [value, unit] = minutes < 60 ? [minutes, "minute"] : minutes < 24 * 60 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / (24 * 60)), "day"]
@@ -325,10 +352,6 @@ export function formatNarrowAge(ageMs: number): string {
   return formatter.format(value)
 }
 
-/**
- * Format the clock time of a moment in the last days: the time alone for a
- * moment from today, and the weekday with the time for an older one.
- */
 export function formatClockTime(date: Date, preferences?: DateTimePreferences, now = new Date()): string {
   const prefs = preferences || getStoredPreferences()
   const hour12 = prefs.timeFormat === "12h"
@@ -340,9 +363,22 @@ export function formatClockTime(date: Date, preferences?: DateTimePreferences, n
   }
 }
 
-function formatClockTimeIn(date: Date, now: Date, timeZone: string | undefined, hour12: boolean): string {
+export function isSameDay(a: Date, b: Date, timeZone: string | undefined): boolean {
+  try {
+    return isSameDayIn(a, b, timeZone)
+  } catch (error) {
+    console.error("Error comparing days:", error)
+    return isSameDayIn(a, b, undefined)
+  }
+}
+
+function isSameDayIn(a: Date, b: Date, timeZone: string | undefined): boolean {
   const day = getFormatter(["en-CA"], { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
-  const today = day.format(date) === day.format(now)
+  return day.format(a) === day.format(b)
+}
+
+function formatClockTimeIn(date: Date, now: Date, timeZone: string | undefined, hour12: boolean): string {
+  const today = isSameDayIn(date, now, timeZone)
 
   return getFormatter(getDisplayLocales(), {
     timeZone,
@@ -353,24 +389,11 @@ function formatClockTimeIn(date: Date, now: Date, timeZone: string | undefined, 
   }).format(date)
 }
 
-/**
- * Format a JavaScript Date object using user preferences
- * @param date JavaScript Date object
- * @param preferences Optional preferences (will use stored if not provided)
- * @returns Formatted date/time string
- */
 export function formatDate(date: Date, preferences?: DateTimePreferences): string {
   const timestamp = Math.floor(date.getTime() / 1000)
   return formatTimestamp(timestamp, preferences)
 }
 
-/**
- * Format an ISO 8601 timestamp string using user preferences
- * Useful for activity logs and event timestamps from APIs
- * @param isoTimestamp ISO 8601 timestamp string (e.g., "2025-01-15T10:30:00Z")
- * @param preferences Optional preferences (will use stored if not provided)
- * @returns Formatted date/time string or the original string if parsing fails
- */
 export function formatISOTimestamp(isoTimestamp: string, preferences?: DateTimePreferences): string {
   if (!isoTimestamp) return getNotAvailable()
 
@@ -385,14 +408,6 @@ export function formatISOTimestamp(isoTimestamp: string, preferences?: DateTimeP
   }
 }
 
-/**
- * Format relative time from a date-like value.
- * Always returns relative time, independent of user preferences.
- * Use this for status displays where relative time is always appropriate.
- * @param value Date, ISO string, or Unix timestamp in seconds
- * @param addSuffix Whether to add suffix text (default: true)
- * @returns Relative time string or "—" for invalid input
- */
 export function formatRelativeTime(value?: string | number | Date | null, addSuffix = true): string {
   if (value === undefined || value === null) {
     return "—"
@@ -406,11 +421,6 @@ export function formatRelativeTime(value?: string | number | Date | null, addSuf
   return formatRelativeToNow(date, addSuffix)
 }
 
-/**
- * Format time as HH:mm:ss
- * @param date Date to format
- * @returns Time string in HH:mm:ss format
- */
 export function formatTimeHMS(date: Date): string {
   const hours = date.getHours().toString().padStart(2, "0")
   const minutes = date.getMinutes().toString().padStart(2, "0")
@@ -418,12 +428,6 @@ export function formatTimeHMS(date: Date): string {
   return `${hours}:${minutes}:${seconds}`
 }
 
-/**
- * qBittorrent serializes completion_on / seen_complete for a never-completed
- * torrent as a version-dependent sentinel: -1 on 5.x, minus the host's 1970
- * UTC offset on 4.2-4.6 (positive west of UTC, e.g. 28800 on US Pacific),
- * uint32(-1) on 4.1. Real timestamps sit far above one day past the epoch.
- */
 export function isNeverCompletedTimestamp(ts: number | undefined | null): boolean {
   return !ts || ts <= 86400 || ts === 4294967295
 }

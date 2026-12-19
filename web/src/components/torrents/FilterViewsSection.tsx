@@ -3,21 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
+import { DialogActions } from "@/components/kit/DialogActions"
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
 import {
   AccordionContent,
   AccordionItem,
   AccordionTrigger
 } from "@/components/ui/accordion"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from "@/components/ui/alert-dialog"
+import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -26,6 +20,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Skeleton } from "@/components/ui/skeleton"
 import {
   useCreateFilterView,
   useDeleteFilterView,
@@ -42,9 +37,9 @@ import { toast } from "sonner"
 
 interface FilterViewsSectionProps {
   selectedFilters: TorrentFilters
-  /** Must be the sidebar's applyFilterChange so subcategory expansion is recomputed. */
   onApply: (filters: TorrentFilters) => void
   hasActiveFilters: boolean
+  accordionItemClassName?: string
   triggerClassName: string
   contentClassName: string
   itemClassName: string
@@ -54,12 +49,13 @@ export function FilterViewsSection({
   selectedFilters,
   onApply,
   hasActiveFilters,
+  accordionItemClassName = "border rounded-lg",
   triggerClassName,
   contentClassName,
   itemClassName,
 }: FilterViewsSectionProps) {
   const { t } = useTranslation("torrents")
-  const { data: views } = useFilterViews()
+  const { data: views, isLoading: viewsLoading } = useFilterViews()
   const createView = useCreateFilterView()
   const updateView = useUpdateFilterView()
   const deleteView = useDeleteFilterView()
@@ -81,7 +77,6 @@ export function FilterViewsSection({
     setNameDialogOpen(true)
   }
 
-  // The toast holds the replaced filters so Undo can write them back.
   const updateViewFilters = (view: FilterView) => {
     const replaced = view.filters
     updateView.mutate({
@@ -101,31 +96,39 @@ export function FilterViewsSection({
 
   const submitName = () => {
     const name = nameDraft.trim()
-    if (!name || createView.isPending || updateView.isPending) return
+    if (!name) return
 
-    // Close only once the write lands, so a 409 leaves the typed name in place.
-    const opts = { onSuccess: () => setNameDialogOpen(false) }
+    setNameDialogOpen(false)
     if (renameTarget) {
       updateView.mutate({
         id: renameTarget.id,
         data: { name, filters: renameTarget.filters },
-      }, opts)
+      })
     } else {
-      createView.mutate({ name, filters: toViewFilters(selectedFilters) }, opts)
+      createView.mutate({ name, filters: toViewFilters(selectedFilters) })
     }
   }
 
+  const activeView = views?.find(view => filterViewsEqual(selectedFilters, view.filters))
+
   return (
     <>
-      <AccordionItem value="views" className="border rounded-lg">
+      <AccordionItem value="views" className={accordionItemClassName}>
         <AccordionTrigger className={cn(triggerClassName, "hover:no-underline")}>
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <Bookmark className="h-4 w-4" />
             <span className="text-sm font-medium">{t("filterSidebar.views.title")}</span>
+            {activeView && <span className="min-w-0 truncate text-xs text-muted-foreground">· {activeView.name}</span>}
           </div>
         </AccordionTrigger>
         <AccordionContent className={contentClassName}>
           <div className="flex flex-col">
+            {viewsLoading && (
+              <div className={cn("space-y-2", itemClassName)}>
+                <Skeleton className="h-3.5 w-28" />
+                <Skeleton className="h-3.5 w-20" />
+              </div>
+            )}
             {views?.length === 0 && (
               <p className={cn("text-xs text-muted-foreground", itemClassName)}>
                 {t("filterSidebar.views.empty")}
@@ -146,7 +149,7 @@ export function FilterViewsSection({
                   >
                     {view.name}
                   </button>
-                  <DropdownMenu>
+                  {view.id > 0 && <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <button
                         type="button"
@@ -170,7 +173,7 @@ export function FilterViewsSection({
                         {t("filterSidebar.views.delete")}
                       </DropdownMenuItem>
                     </DropdownMenuContent>
-                  </DropdownMenu>
+                  </DropdownMenu>}
                 </div>
               )
             })}
@@ -191,67 +194,51 @@ export function FilterViewsSection({
         </AccordionContent>
       </AccordionItem>
 
-      <AlertDialog open={nameDialogOpen} onOpenChange={setNameDialogOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {renameTarget ? t("filterSidebar.views.renameTitle") : t("filterSidebar.views.saveTitle")}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {renameTarget ? t("filterSidebar.views.renameDescription") : t("filterSidebar.views.saveDescription")}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <div className="py-4 space-y-2">
-            <Label htmlFor="filterViewName">{t("filterSidebar.views.nameLabel")}</Label>
-            <Input
-              id="filterViewName"
-              value={nameDraft}
-              maxLength={100}
-              onChange={(e) => setNameDraft(e.target.value)}
-              placeholder={t("filterSidebar.views.namePlaceholder")}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault()
-                  submitName()
-                }
-              }}
-            />
-          </div>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("filterSidebar.views.cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(e) => {
+      <ResponsiveDialog
+        kind="quick"
+        size="sm"
+        open={nameDialogOpen}
+        onOpenChange={setNameDialogOpen}
+        title={renameTarget ? t("filterSidebar.views.renameTitle") : t("filterSidebar.views.saveTitle")}
+        description={renameTarget ? t("filterSidebar.views.renameDescription") : t("filterSidebar.views.saveDescription")}
+        footer={
+          <DialogActions>
+            <Button type="button" variant="outline" onClick={() => setNameDialogOpen(false)}>
+              {t("filterSidebar.views.cancel")}
+            </Button>
+            <Button type="button" onClick={submitName} disabled={!nameDraft.trim()}>
+              {t("filterSidebar.views.saveTitle")}
+            </Button>
+          </DialogActions>
+        }
+      >
+        <div className="space-y-2">
+          <Label htmlFor="filterViewName">{t("filterSidebar.views.nameLabel")}</Label>
+          <Input
+            id="filterViewName"
+            value={nameDraft}
+            maxLength={100}
+            onChange={(e) => setNameDraft(e.target.value)}
+            placeholder={t("filterSidebar.views.namePlaceholder")}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
                 e.preventDefault()
                 submitName()
-              }}
-              disabled={!nameDraft.trim() || createView.isPending || updateView.isPending}
-            >
-              {t("filterSidebar.views.save")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+              }
+            }}
+          />
+        </div>
+      </ResponsiveDialog>
 
-      <AlertDialog open={deleteTarget !== null} onOpenChange={(open) => !open && setDeleteTarget(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("filterSidebar.views.deleteTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("filterSidebar.views.deleteDescription", { name: deleteTarget?.name ?? "" })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("filterSidebar.views.cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => deleteTarget && deleteView.mutate(deleteTarget.id)}
-              disabled={deleteView.isPending}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              {t("filterSidebar.views.delete")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => !open && setDeleteTarget(null)}
+        title={t("filterSidebar.views.deleteTitle")}
+        description={t("filterSidebar.views.deleteDescription", { name: deleteTarget?.name ?? "" })}
+        cancelLabel={t("filterSidebar.views.cancel")}
+        confirmLabel={t("filterSidebar.views.deleteTitle")}
+        onConfirm={() => (deleteTarget ? deleteView.mutateAsync(deleteTarget.id) : undefined)}
+      />
     </>
   )
 }

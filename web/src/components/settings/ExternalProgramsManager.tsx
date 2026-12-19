@@ -15,28 +15,28 @@ import { Field } from "@/components/kit/Field"
 import { ResourceList } from "@/components/kit/ResourceList"
 import { Section } from "@/components/kit/Section"
 import { SwitchRow } from "@/components/kit/SwitchRow"
-import { usePendingIds } from "@/components/kit/use-pending-ids"
+import { useRowToggle } from "@/components/kit/use-row-toggle"
+import { externalProgramsQuery } from "@/components/settings/settings-queries"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { FieldHelp } from "@/components/ui/field-help"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import { TruncatedText } from "@/components/ui/truncated-text"
 import { APIError, api } from "@/lib/api"
+import { patchCache } from "@/lib/optimistic"
 import type { ExternalProgram, ExternalProgramPayload, PathMapping } from "@/types"
 
 const PROGRAMS_KEY = ["externalPrograms"]
 const TOGGLE_KEY = ["externalPrograms", "toggle"]
 
-/** The automations that use a program, from the 409 answer to a delete. */
 interface AutomationReference {
   id: number
-  instanceId: number
   name: string
 }
 
 interface DeleteState {
   program: ExternalProgram
-  /** The automations that use the program, once the server refused the first delete. */
   conflict: AutomationReference[] | null
   open: boolean
 }
@@ -54,6 +54,16 @@ const PLACEHOLDERS = [
   ["{comment}", "comment"],
 ] as const
 
+const isAutomationReference = (value: unknown): value is AutomationReference =>
+  typeof value === "object" && value !== null && "id" in value && typeof value.id === "number" && "name" in value && typeof value.name === "string"
+
+function blockingAutomations(error: Error): AutomationReference[] | undefined {
+  if (!(error instanceof APIError) || error.status !== 409) return undefined
+  const { data } = error
+  if (typeof data !== "object" || data === null || !("automations" in data) || !Array.isArray(data.automations)) return undefined
+  return data.automations.filter(isAutomationReference)
+}
+
 function toPayload(program: ExternalProgram): ExternalProgramPayload {
   const { name, path, args_template, enabled, use_terminal, path_mappings } = program
   return { name, path, args_template, enabled, use_terminal, path_mappings: path_mappings ?? [] }
@@ -64,65 +74,44 @@ export function ExternalProgramsManager() {
   const queryClient = useQueryClient()
   const [editorOpen, setEditorOpen] = useState(false)
   const [editing, setEditing] = useState<ExternalProgram | null>(null)
-  // A new key on each open gives the form fresh state.
   const [editorSession, setEditorSession] = useState(0)
-  // The dialog keeps its program and its text while it fades out.
   const [deleting, setDeleting] = useState<DeleteState | null>(null)
 
   const errorText = (error: unknown) => error instanceof Error && error.message ? error.message : t("externalPrograms.unknownError")
 
-  const programsQuery = useQuery({
-    queryKey: PROGRAMS_KEY,
-    queryFn: () => api.listExternalPrograms(),
-    staleTime: 30 * 1000,
-  })
+  const programsQuery = useQuery(externalProgramsQuery)
 
   const saveMutation = useMutation({
     mutationFn: ({ id, data }: { id: number | null; data: ExternalProgramPayload }) =>
       id === null ? api.createExternalProgram(data) : api.updateExternalProgram(id, data),
     onSuccess: (saved, { id }) => {
-      // The switch sends every field of its row, so the row holds the saved values before the switch is in reach again.
-      if (id !== null) queryClient.setQueryData<ExternalProgram[]>(PROGRAMS_KEY, (old) => old?.map((item) => item.id === id ? saved : item))
+      queryClient.setQueryData<ExternalProgram[]>(PROGRAMS_KEY, (old) => id === null ? old && [...old, saved] : old?.map((item) => item.id === id ? saved : item))
       void queryClient.invalidateQueries({ queryKey: PROGRAMS_KEY })
       setEditorOpen(false)
-      toast.success(t(id === null ? "externalPrograms.toasts.created" : "externalPrograms.toasts.updated"))
     },
   })
 
-  const setEnabledInCache = (id: number, enabled: boolean) =>
-    queryClient.setQueryData<ExternalProgram[]>(PROGRAMS_KEY, (old) => old?.map((item) => item.id === id ? { ...item, enabled } : item))
-
-  // The switch and the editor of a program take no save while its switch save runs, so two saves of one program never overlap.
-  const toggleMutation = useMutation({
+  const toggle = useRowToggle<ExternalProgram>({
+    listKey: PROGRAMS_KEY,
     mutationKey: TOGGLE_KEY,
-    mutationFn: (program: ExternalProgram) => api.updateExternalProgram(program.id, toPayload(program)),
-    onMutate: async (program) => {
-      await queryClient.cancelQueries({ queryKey: PROGRAMS_KEY })
-      setEnabledInCache(program.id, program.enabled)
-    },
-    onError: (error, program) => {
-      setEnabledInCache(program.id, !program.enabled)
-      toast.error(t("externalPrograms.toasts.updateFailed", { error: errorText(error) }))
-    },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: PROGRAMS_KEY }),
+    checked: (program) => program.enabled,
+    patch: (program, enabled) => ({ ...program, enabled }),
+    mutationFn: (program, enabled) => api.updateExternalProgram(program.id, toPayload({ ...program, enabled })),
+    failedText: t("externalPrograms.toasts.toggleFailed"),
   })
-  const toggling = usePendingIds(TOGGLE_KEY)
 
   const deleteMutation = useMutation({
-    mutationFn: ({ id, force }: { id: number; force: boolean }) => api.deleteExternalProgram(id, force),
+    mutationFn: ({ program, force }: { program: ExternalProgram; force: boolean }) => api.deleteExternalProgram(program.id, force),
+    onMutate: ({ program }) => patchCache<ExternalProgram[]>(queryClient, PROGRAMS_KEY, (programs) => programs.filter((item) => item.id !== program.id)),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: PROGRAMS_KEY })
-      // A forced delete removes the program action from the automations that used it.
       void queryClient.invalidateQueries({ queryKey: ["automations"] })
-      toast.success(t("externalPrograms.toasts.deleted"))
     },
-    onError: (error) => {
-      const automations = error instanceof APIError && error.status === 409
-        ? (error.data as { automations?: AutomationReference[] } | undefined)?.automations
-        : undefined
-      if (automations) {
-        // The dialog stays open and lists the automations, and the next confirm forces the delete.
-        setDeleting((current) => current && { ...current, conflict: automations })
+    onSettled: () => queryClient.invalidateQueries({ queryKey: PROGRAMS_KEY }),
+    onError: (error, { program }, rollback) => {
+      rollback?.()
+      const automations = blockingAutomations(error)
+      if (automations && !(deleting?.open && deleting.program.id !== program.id)) {
+        setDeleting({ program, conflict: automations, open: true })
         return
       }
       toast.error(t("externalPrograms.toasts.deleteFailed", { error: errorText(error) }))
@@ -159,14 +148,10 @@ export function ExternalProgramsManager() {
             title: program.name,
             icon: program.use_terminal ? SquareTerminal : AppWindow,
             meta: [
-              <span key="command" className="font-mono">{command(program)}</span>,
+              <TruncatedText key="command" openOnTap={false} className="block font-mono sm:truncate">{command(program)}</TruncatedText>,
               ...(program.path_mappings?.length ? [t("externalPrograms.pathMappingsCount", { count: program.path_mappings.length })] : []),
             ],
-            enabled: {
-              checked: program.enabled,
-              onCheckedChange: (enabled) => toggleMutation.mutate({ ...program, enabled }),
-              disabled: toggling.has(program.id),
-            },
+            enabled: toggle.enabled(program),
             onOpen: () => openEditor(program),
             actions: [
               {
@@ -184,14 +169,13 @@ export function ExternalProgramsManager() {
           }}
         />
       </Section>
-      {/* Outside the section, so a failed refetch of the list never takes an open form away. */}
       <ProgramEditor
         key={editorSession}
         open={editorOpen}
         onOpenChange={setEditorOpen}
         program={editing}
         pending={saveMutation.isPending}
-        submitDisabled={editing !== null && toggling.has(editing.id)}
+        submitDisabled={editing !== null && toggle.pending.has(editing.id)}
         error={saveMutation.error
           ? t(editing ? "externalPrograms.toasts.updateFailed" : "externalPrograms.toasts.createFailed", { error: errorText(saveMutation.error) })
           : undefined}
@@ -205,8 +189,9 @@ export function ExternalProgramsManager() {
           description={deleting.conflict
             ? t("externalPrograms.deleteConflictIntro")
             : t("externalPrograms.deleteDescription", { name: deleting.program.name })}
-          confirmLabel={t(deleting.conflict ? "externalPrograms.deleteAnyway" : "externalPrograms.delete")}
-          onConfirm={() => deleteMutation.mutateAsync({ id: deleting.program.id, force: deleting.conflict !== null })}
+          confirmLabel={t(deleting.conflict ? "externalPrograms.deleteAnyway" : "externalPrograms.deleteConfirm")}
+          closeAtOnce
+          onConfirm={() => deleteMutation.mutate({ program: deleting.program, force: deleting.conflict !== null })}
         >
           {deleting.conflict && (
             <div className="space-y-3 text-sm">
@@ -227,7 +212,6 @@ export function ExternalProgramsManager() {
 interface ProgramEditorProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** The program to edit, or null for a new one. */
   program: ExternalProgram | null
   pending: boolean
   submitDisabled: boolean
@@ -306,7 +290,7 @@ function ProgramEditor({ open, onOpenChange, program, pending, submitDisabled, e
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
-          className="font-mono md:text-[13px]"
+          className="font-mono md:text-13"
           onChange={(event) => {
             setPath(event.target.value)
             setErrors((prev) => ({ ...prev, path: undefined }))
@@ -321,7 +305,7 @@ function ProgramEditor({ open, onOpenChange, program, pending, submitDisabled, e
             rows={3}
             autoCapitalize="off"
             spellCheck={false}
-            className="font-mono md:text-[13px]"
+            className="font-mono md:text-13"
             onChange={(event) => setArgsTemplate(event.target.value)}
           />
         </Field>
@@ -339,12 +323,11 @@ function ProgramEditor({ open, onOpenChange, program, pending, submitDisabled, e
   )
 }
 
-/** The placeholders that the arguments can hold, folded away until the user opens them. */
 function PlaceholderList() {
   const { t } = useTranslation("settings")
   return (
     <Collapsible>
-      <CollapsibleTrigger className="group -mx-1 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 max-sm:min-h-10">
+      <CollapsibleTrigger className="group -mx-1 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 max-sm:min-h-10">
         {t("externalPrograms.availablePlaceholders")}
         <ChevronDown aria-hidden="true" className="size-3.5 transition-transform group-data-[state=open]:rotate-180" />
       </CollapsibleTrigger>
@@ -362,7 +345,6 @@ function PlaceholderList() {
   )
 }
 
-/** Pairs of a remote path and a local path. A phone puts the two paths of a pair one above the other, each with its label. */
 function PathMappingsField({ mappings, onChange }: { mappings: PathMapping[]; onChange: (mappings: PathMapping[]) => void }) {
   const { t } = useTranslation("settings")
   const labelId = useId()
@@ -381,7 +363,7 @@ function PathMappingsField({ mappings, onChange }: { mappings: PathMapping[]; on
         autoComplete="off"
         autoCapitalize="off"
         spellCheck={false}
-        className="font-mono md:text-[13px]"
+        className="font-mono md:text-13"
         onChange={(event) => update(index, { [side]: event.target.value })}
       />
     </label>

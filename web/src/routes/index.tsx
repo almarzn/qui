@@ -3,25 +3,11 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { createFileRoute, Navigate } from "@tanstack/react-router"
-import { useAuth } from "@/hooks/useAuth"
-import { useTranslation } from "react-i18next"
+import { createFileRoute, redirect } from "@tanstack/react-router"
 
 export const Route = createFileRoute("/")({
-  component: IndexComponent,
+  staticData: { title: null },
+  beforeLoad: () => {
+    throw redirect({ to: "/dashboard", replace: true })
+  },
 })
-
-function IndexComponent() {
-  const { t } = useTranslation("common")
-  const { isAuthenticated, isLoading } = useAuth()
-
-  if (isLoading) {
-    return <div>{t("mobileNav.loading")}</div>
-  }
-
-  if (!isAuthenticated) {
-    return <Navigate to="/login" />
-  }
-
-  return <Navigate to="/dashboard" />
-}

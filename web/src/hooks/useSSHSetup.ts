@@ -5,13 +5,8 @@
 
 import { api, APIError } from "@/lib/api"
 import type { SSHCredentials, SSHTestResponse } from "@/types"
-import { useCallback, useReducer } from "react"
+import { useCallback, useReducer, useRef } from "react"
 
-// The SSH setup flow of one instance: save or clear credentials, test the
-// connection, and pin or replace the host key the test presented. One state at
-// a time: a request in flight has no error beside it. A result survives a
-// failed pin, save or clear so the user still sees what the host presented; a
-// failed test drops it, since the error now answers for the connection.
 export type SSHSetupState =
   | { kind: "idle"; result: SSHTestResponse | null; error: string | null }
   | { kind: "saving"; result: SSHTestResponse | null }
@@ -26,6 +21,7 @@ export type SSHSetupAction =
   | { type: "pin" }
   | { type: "testFailed"; error: string }
   | { type: "failed"; error: string }
+  | { type: "reset" }
 
 export const initialSSHSetupState: SSHSetupState = { kind: "idle", result: null, error: null }
 
@@ -34,7 +30,6 @@ export function sshSetupReducer(state: SSHSetupState, action: SSHSetupAction): S
     case "save":
       return { kind: "saving", result: state.result }
     case "saved":
-      // The credentials changed, so the last test answers for another setup.
       return { kind: "idle", result: null, error: null }
     case "test":
       return { kind: "testing", result: state.result }
@@ -46,12 +41,20 @@ export function sshSetupReducer(state: SSHSetupState, action: SSHSetupAction): S
       return { kind: "idle", result: null, error: action.error }
     case "failed":
       return { kind: "idle", result: state.result, error: action.error }
+    case "reset":
+      return initialSSHSetupState
   }
 }
 
-// The pin routes' 409 texts for a key or endpoint that moved under the request.
-function isHostKeyConflict(message: string): boolean {
-  return /host key|endpoint changed|different key/i.test(message)
+const STALE_PIN_CODES = new Set([
+  "ssh_host_key_mismatch",
+  "ssh_host_key_already_pinned",
+  "ssh_host_key_not_pinned",
+  "ssh_endpoint_changed",
+])
+
+function isStalePin(error: unknown): boolean {
+  return error instanceof APIError && error.code !== undefined && STALE_PIN_CODES.has(error.code)
 }
 
 function errorText(error: unknown): string {
@@ -60,23 +63,22 @@ function errorText(error: unknown): string {
 
 interface UseSSHSetupOptions {
   instanceId: number
-  // Called after every write, so the caller refreshes the instance row.
   onChanged: () => Promise<unknown> | void
 }
 
 export function useSSHSetup({ instanceId, onChanged }: UseSSHSetupOptions) {
   const [state, dispatch] = useReducer(sshSetupReducer, initialSSHSetupState)
+  const generation = useRef(0)
 
-  // The test route writes the tier it probed, so the row is refreshed before
-  // the result shows: the probe table reads the tier from the instance.
   const test = useCallback(async () => {
+    const run = generation.current
     dispatch({ type: "test" })
     try {
       const result = await api.testSSH(instanceId)
       await onChanged()
-      dispatch({ type: "tested", result })
+      if (run === generation.current) dispatch({ type: "tested", result })
     } catch (error) {
-      dispatch({ type: "testFailed", error: errorText(error) })
+      if (run === generation.current) dispatch({ type: "testFailed", error: errorText(error) })
     }
   }, [instanceId, onChanged])
 
@@ -86,12 +88,13 @@ export function useSSHSetup({ instanceId, onChanged }: UseSSHSetupOptions) {
       await api.setSSHCredentials(instanceId, credentials)
       await onChanged()
       dispatch({ type: "saved" })
+      void test()
       return true
     } catch (error) {
       dispatch({ type: "failed", error: errorText(error) })
       return false
     }
-  }, [instanceId, onChanged])
+  }, [instanceId, onChanged, test])
 
   const clear = useCallback(async () => {
     dispatch({ type: "save" })
@@ -106,12 +109,6 @@ export function useSSHSetup({ instanceId, onChanged }: UseSSHSetupOptions) {
     }
   }, [instanceId, onChanged])
 
-  // Confirm pins the key the test presented; replace swaps a pin for it. The
-  // server re-dials and compares, so a 409 about the key or the endpoint
-  // (already pinned, not pinned, endpoint changed, or the host presented yet
-  // another key) is answered by testing again: the next result shows the
-  // state the row is in now. Any other refusal, such as a running orphan-scan
-  // delete, is shown as it is.
   const pin = useCallback(async (replace: boolean) => {
     const hostKey = state.result?.hostKey
     if (!hostKey) {
@@ -125,7 +122,7 @@ export function useSSHSetup({ instanceId, onChanged }: UseSSHSetupOptions) {
         await api.confirmSSHHostKey(instanceId, hostKey)
       }
     } catch (error) {
-      if (!(error instanceof APIError && error.status === 409 && isHostKeyConflict(error.message))) {
+      if (!isStalePin(error)) {
         dispatch({ type: "failed", error: errorText(error) })
         return
       }
@@ -134,5 +131,10 @@ export function useSSHSetup({ instanceId, onChanged }: UseSSHSetupOptions) {
     await test()
   }, [instanceId, onChanged, state.result?.hostKey, test])
 
-  return { state, test, save, clear, pin }
+  const reset = useCallback(() => {
+    generation.current += 1
+    dispatch({ type: "reset" })
+  }, [])
+
+  return { state, test, save, clear, pin, reset }
 }
