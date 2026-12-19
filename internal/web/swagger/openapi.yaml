@@ -18227,7 +18227,8 @@ components:
           type: integer
           format: int64
         linkCount:
-          type: [integer, 'null']
+          type: integer
+          nullable: true
           description: Null when qui could not read the file
         hardlinked:
           type: boolean
