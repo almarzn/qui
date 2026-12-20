@@ -36,7 +36,7 @@ export function SeedingCell({ node, state, nowMs }: { node: SpaceNode; state: Se
   const { t } = useTranslation("spaceManagement")
   const { stats } = node
   const label = (
-    <span className="flex min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-[13px]">
+    <span className="flex min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-13">
       <SeedingDot state={state} />
       <span className="shrink-0">{t(SEEDING_STATE_KEYS[state])}</span>
       {state !== "notSeeded" && <SeedingNote node={node} state={state} nowMs={nowMs} />}

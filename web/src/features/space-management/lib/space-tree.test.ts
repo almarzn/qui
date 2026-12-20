@@ -80,7 +80,6 @@ function season(id: string, overrides: Partial<SpaceNode> = {}): SpaceNode {
 
 const filters = (patch: Partial<SpaceFilters>): SpaceFilters => ({ ...EMPTY_SPACE_FILTERS, ...patch })
 
-// Invented titles only.
 const lowRatioSeason = season("s1", { title: "Season 1", stats: { uploaded: 1, downloaded: 10, ratio: 0.1, seedingTimeSeconds: 40 * DAY, lastActivity: isoDaysAgo(60) } })
 const highRatioSeason = season("s2", { title: "Season 2", stats: { uploaded: 30, downloaded: 10, ratio: 3, seedingTimeSeconds: 2 * DAY, lastActivity: isoDaysAgo(1) } })
 const series = node("series", {

@@ -29,12 +29,10 @@ export function useSpaceTree() {
   return useQuery({
     queryKey: spaceQueryKeys.tree(),
     queryFn: () => spaceApi.getTree(false),
-    // The server caches the tree for ~5 minutes; refetching sooner returns the same data.
     staleTime: 5 * 60_000,
   })
 }
 
-/** Rebuilds the server-side tree cache and stores the result. */
 export function useRefreshSpaceTree() {
   const queryClient = useQueryClient()
   return useMutation({
@@ -46,7 +44,6 @@ export function useRefreshSpaceTree() {
   })
 }
 
-/** Dry-run plan for the confirmation dialog. */
 export function useSpaceDeletePlan(request: Omit<SpaceDeleteRequest, "dryRun">, enabled: boolean) {
   return useQuery({
     queryKey: spaceQueryKeys.deletePlan(request),
@@ -63,21 +60,17 @@ export function useSpaceDelete() {
   return useMutation({
     mutationFn: (request: Omit<SpaceDeleteRequest, "dryRun">) => spaceApi.delete({ ...request, dryRun: false }),
     onSettled: () => {
-      // Deleted items change both the tree and the disk numbers: rebuild the server cache.
       refresh.mutate()
       void queryClient.invalidateQueries({ queryKey: spaceQueryKeys.overview() })
     },
   })
 }
 
-/** The page is offered once at least one Sonarr/Radarr instance exists. */
 export function useSpaceManagementAvailable(): boolean {
   const { data } = useQuery({
-    // Shares the cache entry of the arr settings manager, so adding an instance shows the page.
     queryKey: ["arrInstances"],
     queryFn: () => api.listArrInstances(),
     staleTime: 5 * 60_000,
-    // The demo has no arr backend and hides the nav anyway.
     enabled: !isDemo,
   })
   return (data?.length ?? 0) > 0

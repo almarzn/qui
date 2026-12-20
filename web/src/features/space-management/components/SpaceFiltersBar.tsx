@@ -3,12 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { OptionTabs } from "@/components/kit/OptionTabs"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { SearchInput } from "@/components/ui/SearchInput"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, LayoutGrid, List, SlidersHorizontal } from "lucide-react"
 import { useId } from "react"
@@ -26,6 +29,10 @@ import {
 } from "../lib/space-tree"
 
 export type SpaceView = "list" | "treemap"
+
+const SORT_KEYS: readonly SpaceSortKey[] = ["reclaimable", "size"]
+const VIEWS: readonly SpaceView[] = ["list", "treemap"]
+const CUSTOM_FILTERS = "custom"
 
 const QUICK_FILTER_KEYS: Record<QuickFilter, string> = {
   all: "filters.quick.all",
@@ -56,7 +63,7 @@ function NumberField({ label, value, onChange, step }: { label: string; value: s
   const id = useId()
   return (
     <div className="flex items-center justify-between gap-3">
-      <Label htmlFor={id} className="text-xs">{label}</Label>
+      <Label htmlFor={id} size="sm">{label}</Label>
       <Input
         id={id}
         type="number"
@@ -75,6 +82,18 @@ export function SpaceFiltersBar({ section, onSectionChange, sectionCounts, quick
   const { t } = useTranslation("spaceManagement")
   const update = (patch: Partial<SpaceFilterInputs>) => onInputsChange({ ...inputs, ...patch })
   const activeQuick = activeQuickFilter(inputs)
+  const directionLabel = sort.direction === "asc" ? t("filters.ascending") : t("filters.descending")
+  const quickOptions = [
+    ...QUICK_FILTERS.map(quick => ({
+      value: quick,
+      label: <>{t(QUICK_FILTER_KEYS[quick])}<span className="font-normal tabular-nums text-muted-foreground">{quickCounts[quick]}</span></>,
+    })),
+    ...(activeQuick === null ? [{ value: CUSTOM_FILTERS, label: t("filters.more") }] : []),
+  ]
+  const pickQuick = (value: string) => {
+    const quick = QUICK_FILTERS.find(candidate => candidate === value)
+    if (quick) onInputsChange(applyQuickFilter(inputs, quick))
+  }
 
   return (
     <div className="space-y-3.5">
@@ -98,7 +117,13 @@ export function SpaceFiltersBar({ section, onSectionChange, sectionCounts, quick
           ))}
         </div>
         <div className="flex items-center gap-2 pb-2">
-          <Select value={sort.key} onValueChange={(key) => onSortChange({ ...sort, key: key as SpaceSortKey })}>
+          <Select
+            value={sort.key}
+            onValueChange={(value) => {
+              const key = SORT_KEYS.find(candidate => candidate === value)
+              if (key) onSortChange({ ...sort, key })
+            }}
+          >
             <SelectTrigger className="h-8 w-36" aria-label={t("filters.sortBy")}>
               <SelectValue />
             </SelectTrigger>
@@ -107,94 +132,75 @@ export function SpaceFiltersBar({ section, onSectionChange, sectionCounts, quick
               <SelectItem value="size">{t("filters.sortSize")}</SelectItem>
             </SelectContent>
           </Select>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-8 w-8"
-            onClick={() => onSortChange({ ...sort, direction: sort.direction === "asc" ? "desc" : "asc" })}
-            aria-label={sort.direction === "asc" ? t("filters.ascending") : t("filters.descending")}
-            title={sort.direction === "asc" ? t("filters.ascending") : t("filters.descending")}
-          >
-            {sort.direction === "asc" ? <ArrowUpNarrowWide className="h-4 w-4" /> : <ArrowDownWideNarrow className="h-4 w-4" />}
-          </Button>
-          <div className="flex rounded-md bg-muted p-0.5" role="group" aria-label={t("view.label")}>
-            {([["list", List, "view.list"], ["treemap", LayoutGrid, "view.treemap"]] as const).map(([key, Icon, label]) => (
-              <button
-                key={key}
-                type="button"
-                aria-pressed={view === key}
-                aria-label={t(label)}
-                title={t(label)}
-                onClick={() => onViewChange(key)}
-                className={cn(
-                  "grid h-7 w-7 place-items-center rounded-[5px] text-muted-foreground",
-                  view === key && "bg-background text-foreground shadow-sm"
-                )}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-8"
+                onClick={() => onSortChange({ ...sort, direction: sort.direction === "asc" ? "desc" : "asc" })}
+                aria-label={directionLabel}
               >
-                <Icon className="h-4 w-4" />
-              </button>
-            ))}
-          </div>
+                {sort.direction === "asc" ? <ArrowUpNarrowWide /> : <ArrowDownWideNarrow />}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{directionLabel}</TooltipContent>
+          </Tooltip>
+          <Tabs
+            value={view}
+            onValueChange={(value) => {
+              const next = VIEWS.find(candidate => candidate === value)
+              if (next) onViewChange(next)
+            }}
+          >
+            <TabsList aria-label={t("view.label")}>
+              {([["list", List, "view.list"], ["treemap", LayoutGrid, "view.treemap"]] as const).map(([key, Icon, label]) => (
+                <Tooltip key={key}>
+                  <TooltipTrigger asChild>
+                    <TabsTrigger value={key} aria-label={t(label)} className="px-2">
+                      <Icon className="size-4" />
+                    </TabsTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>{t(label)}</TooltipContent>
+                </Tooltip>
+              ))}
+            </TabsList>
+          </Tabs>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5">
-        <div className="min-w-[200px] flex-1">
-          <SearchInput
-            value={inputs.search}
-            placeholder={t("filters.searchPlaceholder")}
-            onChange={(event) => update({ search: event.target.value })}
-            onClear={() => update({ search: "" })}
-            className="h-9"
-          />
-        </div>
-        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-muted p-[3px]" role="group" aria-label={t("filters.quickLabel")}>
-          {QUICK_FILTERS.map(quick => (
-            <button
-              key={quick}
-              type="button"
-              aria-pressed={activeQuick === quick}
-              onClick={() => onInputsChange(applyQuickFilter(inputs, quick))}
-              className={cn(
-                "h-[30px] rounded-md px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground",
-                activeQuick === quick && "bg-background text-foreground shadow-sm"
-              )}
-            >
-              {t(QUICK_FILTER_KEYS[quick])}
-              <span className="ml-1.5 font-normal tabular-nums text-muted-foreground">{quickCounts[quick]}</span>
-            </button>
-          ))}
-          <Popover>
-            <PopoverTrigger asChild>
-              <button
-                type="button"
-                className={cn(
-                  "flex h-[30px] items-center gap-1.5 rounded-md px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground",
-                  activeQuick === null && "bg-background text-foreground shadow-sm"
-                )}
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                {t("filters.more")}
-              </button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-72 space-y-3">
-              <NumberField label={t("filters.ratioBelow")} value={inputs.ratioBelow} step="0.1" onChange={(ratioBelow) => update({ ratioBelow })} />
-              <NumberField
-                label={t("filters.seedingLongerThan")}
-                value={inputs.seedingLongerThanDays}
-                step="1"
-                onChange={(seedingLongerThanDays) => update({ seedingLongerThanDays })}
-              />
-              <NumberField
-                label={t("filters.inactiveFor")}
-                value={inputs.inactiveForDays}
-                step="1"
-                onChange={(inactiveForDays) => update({ inactiveForDays })}
-              />
-            </PopoverContent>
-          </Popover>
-        </div>
-      </div>
+      <OptionTabs value={activeQuick ?? CUSTOM_FILTERS} onValueChange={pickQuick} label={t("filters.quickLabel")} options={quickOptions}>
+        <SearchInput
+          value={inputs.search}
+          placeholder={t("filters.searchPlaceholder")}
+          onChange={(event) => update({ search: event.target.value })}
+          onClear={() => update({ search: "" })}
+          className="h-9"
+        />
+        <Popover>
+          <PopoverTrigger asChild>
+            <Button variant="outline" size="sm">
+              <SlidersHorizontal className="size-3.5" />
+              {t("filters.more")}
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-72 space-y-3">
+            <NumberField label={t("filters.ratioBelow")} value={inputs.ratioBelow} step="0.1" onChange={(ratioBelow) => update({ ratioBelow })} />
+            <NumberField
+              label={t("filters.seedingLongerThan")}
+              value={inputs.seedingLongerThanDays}
+              step="1"
+              onChange={(seedingLongerThanDays) => update({ seedingLongerThanDays })}
+            />
+            <NumberField
+              label={t("filters.inactiveFor")}
+              value={inputs.inactiveForDays}
+              step="1"
+              onChange={(inactiveForDays) => update({ inactiveForDays })}
+            />
+          </PopoverContent>
+        </Popover>
+      </OptionTabs>
     </div>
   )
 }

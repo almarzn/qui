@@ -4,9 +4,10 @@
  */
 
 import { Checkbox } from "@/components/ui/checkbox"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn, formatBytes } from "@/lib/utils"
 import { ChevronRight } from "lucide-react"
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react"
+import { memo, useCallback, useMemo, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 
 import { SEEDING_COLORS, SEEDING_STATE_KEYS, tint } from "../lib/colors"
@@ -27,13 +28,12 @@ interface SpaceTreemapViewProps {
   selected: ReadonlySet<string>
   onToggleSelect: (node: SpaceNode) => void
   onOpen: (node: SpaceNode) => void
+  selectionBar?: ReactNode
 }
 
 function useElementSize<T extends HTMLElement>() {
-  const ref = useRef<T>(null)
   const [size, setSize] = useState({ width: 0, height: 0 })
-  useEffect(() => {
-    const element = ref.current
+  const ref = useCallback((element: T | null) => {
     if (!element) return
     const observer = new ResizeObserver(([entry]) => {
       const { width, height } = entry.contentRect
@@ -74,63 +74,60 @@ const Block = memo(function Block({ block, state, checkState, onActivate }: Bloc
   }
 
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      title={t("treemap.blockTitle", { title: node.title, size: formatBytes(node.sizeBytes) })}
-      aria-label={isSeries ? t("treemap.zoomInto", { title: node.title }) : node.title}
-      onClick={handleClick}
-      onKeyDown={handleKeyDown}
-      className="absolute p-px"
-      style={{ left: block.x, top: block.y, width: block.width, height: block.height }}
-    >
-      <div
-        className={cn(
-          "relative h-full w-full cursor-pointer overflow-hidden rounded-[3px] border transition-[filter] hover:brightness-110 focus-visible:outline-none",
-          selected ? "ring-2 ring-inset ring-primary" : "border-transparent"
-        )}
-        style={{ background: tint(color, selected ? 75 : 45), borderColor: tint(color, 80) }}
-      >
-        {showCheckbox && (
-          <Checkbox
-            checked={checkState}
-            className="absolute left-1.5 top-1.5 bg-card"
-            onClick={(event) => event.stopPropagation()}
-            onCheckedChange={() => onActivate(node, true)}
-            aria-label={t("selection.selectRow", { title: node.title })}
-          />
-        )}
-        {showLabel && (
-          <div className={cn("flex h-full flex-col p-1.5 text-xs leading-tight", showCheckbox && "pl-7")}>
-            <span className="truncate font-medium">
-              {node.title}
-              {isSeries && <ChevronRight className="ml-0.5 inline h-3 w-3 align-[-2px]" />}
-            </span>
-            {showSize && <span className="truncate text-muted-foreground tabular-nums">{formatBytes(node.sizeBytes)}</span>}
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <div
+          role="button"
+          tabIndex={0}
+          aria-label={isSeries ? t("treemap.zoomInto", { title: node.title }) : node.title}
+          onClick={handleClick}
+          onKeyDown={handleKeyDown}
+          className="absolute p-px"
+          style={{ left: block.x, top: block.y, width: block.width, height: block.height }}
+        >
+          <div
+            className={cn(
+              "relative h-full w-full cursor-pointer overflow-hidden rounded-xs border transition hover:brightness-110 focus-visible:outline-none",
+              selected ? "ring-2 ring-inset ring-primary" : "border-transparent"
+            )}
+            style={{ background: tint(color, selected ? 75 : 45), borderColor: tint(color, 80) }}
+          >
+            {showCheckbox && (
+              <Checkbox
+                checked={checkState}
+                className="absolute left-1.5 top-1.5 bg-card"
+                onClick={(event) => event.stopPropagation()}
+                onCheckedChange={() => onActivate(node, true)}
+                aria-label={t("selection.selectRow", { title: node.title })}
+              />
+            )}
+            {showLabel && (
+              <div className={cn("flex h-full flex-col p-1.5 text-xs leading-tight", showCheckbox && "pl-7")}>
+                <span className="truncate font-medium">
+                  {node.title}
+                  {isSeries && <ChevronRight className="ml-0.5 inline size-3 align-[-2px]" />}
+                </span>
+                {showSize && <span className="truncate text-muted-foreground tabular-nums">{formatBytes(node.sizeBytes)}</span>}
+              </div>
+            )}
           </div>
-        )}
-      </div>
-    </div>
+        </div>
+      </TooltipTrigger>
+      <TooltipContent>{t("treemap.blockTitle", { title: node.title, size: formatBytes(node.sizeBytes) })}</TooltipContent>
+    </Tooltip>
   )
 })
 
-/**
- * Treemap of the visible items: area is size, colour is seeding state. A click on a series
- * zooms into its seasons; a click on anything else opens its details. Shift, Ctrl or Cmd with
- * a click, or the checkbox, selects the block for deletion.
- */
-export function SpaceTreemapView({ roots, nowMs, selected, onToggleSelect, onOpen }: SpaceTreemapViewProps) {
+export function SpaceTreemapView({ roots, nowMs, selected, onToggleSelect, onOpen, selectionBar }: SpaceTreemapViewProps) {
   const { t } = useTranslation("spaceManagement")
   const [containerRef, size] = useElementSize<HTMLDivElement>()
   const [zoomId, setZoomId] = useState<string | null>(null)
 
-  // A zoomed series that a filter or refresh removed falls back to the full view.
   const zoomed = zoomId ? roots.find(node => node.id === zoomId && (node.children?.length ?? 0) > 0) ?? null : null
   const items = useMemo(() => zoomed ? zoomed.children ?? [] : roots, [zoomed, roots])
 
   const blocks = useMemo(
     () => squarify(items.map(node => ({ value: node.sizeBytes, item: node })), { x: 0, y: 0, width: size.width, height: size.height })
-      // Blocks under a few square pixels cannot be seen or clicked.
       .filter(block => block.width * block.height >= 4),
     [items, size.width, size.height]
   )
@@ -155,7 +152,7 @@ export function SpaceTreemapView({ roots, nowMs, selected, onToggleSelect, onOpe
           </button>
           {zoomed && (
             <>
-              <ChevronRight className="h-4 w-4 text-muted-foreground" />
+              <ChevronRight className="size-4 text-muted-foreground" />
               <span className="truncate font-medium">{zoomed.title}</span>
               <button type="button" className="ml-2 text-xs text-primary hover:underline" onClick={() => onOpen(zoomed)}>
                 {t("treemap.seriesDetails")}
@@ -183,6 +180,7 @@ export function SpaceTreemapView({ roots, nowMs, selected, onToggleSelect, onOpe
           />
         ))}
       </div>
+      {selectionBar}
       <p className="text-xs text-muted-foreground">{t("treemap.hint")}</p>
     </div>
   )

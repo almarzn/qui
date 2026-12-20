@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "Refresh",
     "delete": "Delete",
-    "clearSelection": "Clear selection",
     "refreshError": "Could not refresh: {{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "Select all visible items",
     "selectRow": "Select {{title}}",
-    "frees": "Selected: {{items}} · frees {{size}}"
+    "frees": "Selected: {{items}} · frees {{size}}",
+    "label": "Selected items"
   },
   "status": {
     "loadError": "Could not load the space tree: {{error}}",

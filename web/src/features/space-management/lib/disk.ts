@@ -12,10 +12,6 @@ export interface SpaceFilesystem {
   paths: string[]
 }
 
-/**
- * Mounts that report the same total and free bytes sit on the same filesystem
- * (a download and a library folder on one disk); each filesystem is listed once.
- */
 export function uniqueFilesystems(mounts: SpaceMount[]): SpaceFilesystem[] {
   const byKey = new Map<string, SpaceFilesystem>()
   for (const mount of mounts) {
@@ -42,11 +38,6 @@ export interface DiskBreakdown {
   segments: Record<DiskSegmentKey, number>
 }
 
-/**
- * One bar for all download and library storage: seeded arr items, library files no torrent
- * seeds, orphan torrents, other used space, and free space. The feature totals are scaled down
- * when they exceed the used space, so the bar never overflows.
- */
 export function diskBreakdown(overview: SpaceOverview): DiskBreakdown | null {
   const filesystems = uniqueFilesystems(overview.mounts)
   if (filesystems.length === 0) return null

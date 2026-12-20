@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "Aktualisieren",
     "delete": "Löschen",
-    "clearSelection": "Auswahl aufheben",
     "refreshError": "Aktualisieren fehlgeschlagen: {{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "Alle sichtbaren Einträge auswählen",
     "selectRow": "{{title}} auswählen",
-    "frees": "Ausgewählt: {{items}} · gibt {{size}} frei"
+    "frees": "Ausgewählt: {{items}} · gibt {{size}} frei",
+    "label": "Ausgewählte Einträge"
   },
   "status": {
     "loadError": "Der Speicherbaum konnte nicht geladen werden: {{error}}",

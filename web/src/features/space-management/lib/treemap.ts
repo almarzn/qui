@@ -3,9 +3,6 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// Squarified treemap layout (Bruls, Huizing, van Wijk 2000). Each block's area is
-// proportional to its value, and rows are filled while that keeps the blocks closer to squares.
-
 export interface TreemapRect {
   x: number
   y: number
@@ -18,17 +15,12 @@ export interface TreemapBlock<T> extends TreemapRect {
   value: number
 }
 
-/** Largest aspect ratio in a row of areas laid along a side of the given length. */
 function worstRatio(sum: number, min: number, max: number, side: number): number {
   const sideSq = side * side
   const sumSq = sum * sum
   return Math.max((sideSq * max) / sumSq, sumSq / (sideSq * min))
 }
 
-/**
- * Lays out the items inside the bounds. Items with a value of zero or less are left out;
- * the rest are placed largest first.
- */
 export function squarify<T>(
   items: ReadonlyArray<{ value: number; item: T }>,
   bounds: TreemapRect
@@ -53,7 +45,6 @@ export function squarify<T>(
     let max = areas[start]
     let worst = worstRatio(sum, min, max, side)
 
-    // Grow the row while adding the next block does not make the worst aspect ratio worse.
     while (end < sorted.length) {
       const area = areas[end]
       const next = worstRatio(sum + area, Math.min(min, area), Math.max(max, area), side)
@@ -66,7 +57,6 @@ export function squarify<T>(
     }
 
     if (rect.width >= rect.height) {
-      // Column along the left edge.
       const columnWidth = sum / rect.height
       let y = rect.y
       for (let i = start; i < end; i++) {
@@ -76,7 +66,6 @@ export function squarify<T>(
       }
       rect = { x: rect.x + columnWidth, y: rect.y, width: rect.width - columnWidth, height: rect.height }
     } else {
-      // Row along the top edge.
       const rowHeight = sum / rect.width
       let x = rect.x
       for (let i = start; i < end; i++) {

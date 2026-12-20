@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "Оновити",
     "delete": "Видалити",
-    "clearSelection": "Скасувати вибір",
     "refreshError": "Не вдалося оновити: {{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "Вибрати всі видимі елементи",
     "selectRow": "Вибрати {{title}}",
-    "frees": "Вибрано: {{items}} · звільнить {{size}}"
+    "frees": "Вибрано: {{items}} · звільнить {{size}}",
+    "label": "Вибрані елементи"
   },
   "status": {
     "loadError": "Не вдалося завантажити дерево місця: {{error}}",

@@ -15,7 +15,6 @@ interface ReclaimableValueProps {
   className?: string
 }
 
-/** Reclaimable bytes, marked as a lower bound or unknown when some files could not be checked. */
 export function ReclaimableValue({ bytes, known, className }: ReclaimableValueProps) {
   const { t } = useTranslation("spaceManagement")
   const display = reclaimableDisplay(bytes, known)

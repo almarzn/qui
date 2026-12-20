@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "Obnovit",
     "delete": "Smazat",
-    "clearSelection": "Zrušit výběr",
     "refreshError": "Obnovení se nezdařilo: {{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "Vybrat všechny viditelné položky",
     "selectRow": "Vybrat {{title}}",
-    "frees": "Vybráno: {{items}} · uvolní {{size}}"
+    "frees": "Vybráno: {{items}} · uvolní {{size}}",
+    "label": "Vybrané položky"
   },
   "status": {
     "loadError": "Strom místa se nepodařilo načíst: {{error}}",

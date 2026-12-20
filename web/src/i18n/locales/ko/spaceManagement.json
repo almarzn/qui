@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "새로 고침",
     "delete": "삭제",
-    "clearSelection": "선택 해제",
     "refreshError": "새로 고칠 수 없습니다: {{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "보이는 항목 모두 선택",
     "selectRow": "{{title}} 선택",
-    "frees": "선택: {{items}} · {{size}} 확보"
+    "frees": "선택: {{items}} · {{size}} 확보",
+    "label": "선택한 항목"
   },
   "status": {
     "loadError": "공간 트리를 불러올 수 없습니다: {{error}}",

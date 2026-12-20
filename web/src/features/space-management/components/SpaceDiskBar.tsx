@@ -20,7 +20,6 @@ const SEGMENT_LABEL_KEYS: Record<DiskSegmentKey, string> = {
   free: "disk.segments.free",
 }
 
-/** Header: one bar for the download and library storage, split by what uses it. */
 export function SpaceDiskBar() {
   const { t } = useTranslation("spaceManagement")
   const { data, isPending, error } = useSpaceOverview()
@@ -54,14 +53,19 @@ export function SpaceDiskBar() {
     <div className="space-y-3.5">
       <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1.5">
         {headline}
-        <span className="min-w-0 text-sm text-muted-foreground tabular-nums" title={disk.paths.join(", ")}>
-          <Trans
-            t={t}
-            i18nKey="disk.usage"
-            values={{ used: formatBytes(disk.usedBytes), total: formatBytes(disk.totalBytes), free: formatBytes(disk.freeBytes) }}
-            components={{ strong: <span className="font-medium text-foreground" /> }}
-          />
-        </span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="min-w-0 text-sm text-muted-foreground tabular-nums">
+              <Trans
+                t={t}
+                i18nKey="disk.usage"
+                values={{ used: formatBytes(disk.usedBytes), total: formatBytes(disk.totalBytes), free: formatBytes(disk.freeBytes) }}
+                components={{ strong: <span className="font-medium text-foreground" /> }}
+              />
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>{disk.paths.join(", ")}</TooltipContent>
+        </Tooltip>
       </div>
       <div
         className="flex h-2 w-full overflow-hidden rounded-full bg-muted"
@@ -87,7 +91,7 @@ export function SpaceDiskBar() {
       <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-muted-foreground tabular-nums">
         {DISK_SEGMENT_KEYS.map(key => (
           <span key={key} className="flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-[2px] border border-border/50" style={{ background: DISK_SEGMENT_COLORS[key] }} />
+            <span className="h-2 w-2 rounded-xs border border-border/50" style={{ background: DISK_SEGMENT_COLORS[key] }} />
             {t(SEGMENT_LABEL_KEYS[key])}
             <span className="font-medium text-foreground">{formatBytes(disk.segments[key])}</span>
           </span>

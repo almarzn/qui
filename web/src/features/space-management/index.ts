@@ -3,6 +3,5 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// Public surface of the Space Management feature. Code outside this folder imports only from here.
 export { SpaceManagementPage } from "./components/SpaceManagementPage"
 export { useSpaceManagementAvailable } from "./queries"

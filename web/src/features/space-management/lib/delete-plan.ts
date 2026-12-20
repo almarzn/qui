@@ -12,7 +12,6 @@ export interface DeleteActionGroup {
   files: SpaceDeleteAction[]
 }
 
-/** Groups delete actions per item, in the order the items were selected. */
 export function groupDeleteActions(actions: SpaceDeleteAction[], nodes: SpaceNode[]): DeleteActionGroup[] {
   const groups = new Map<string, DeleteActionGroup>()
   for (const node of nodes) {

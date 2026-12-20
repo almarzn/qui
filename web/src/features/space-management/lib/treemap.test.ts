@@ -15,7 +15,6 @@ function overlaps(a: TreemapRect, b: TreemapRect): boolean {
 }
 
 describe("squarify", () => {
-  // The worked example from Bruls et al.
   const values = [6, 6, 4, 3, 2, 2, 1]
   const blocks = squarify(values.map((value, index) => ({ value, item: index })), bounds)
 

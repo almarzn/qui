@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "刷新",
     "delete": "删除",
-    "clearSelection": "清除选择",
     "refreshError": "无法刷新：{{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "选择所有可见条目",
     "selectRow": "选择 {{title}}",
-    "frees": "已选：{{items}} · 释放 {{size}}"
+    "frees": "已选：{{items}} · 释放 {{size}}",
+    "label": "已选项目"
   },
   "status": {
     "loadError": "无法加载空间树：{{error}}",

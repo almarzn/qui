@@ -3,16 +3,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { DialogActions } from "@/components/kit/DialogActions"
+import { ResponsiveDialog } from "@/components/kit/ResponsiveDialog"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
 import { cn, formatBytes } from "@/lib/utils"
 import { ChevronRight, Loader2 } from "lucide-react"
 import { useId, useMemo, useState, type ReactNode } from "react"
@@ -32,7 +26,7 @@ function ActionStatus({ action }: { action: SpaceDeleteAction }) {
   const { t } = useTranslation("spaceManagement")
   if (action.status === "planned") return null
   return (
-    <span className={cn("whitespace-nowrap text-xs", action.status === "error" ? "text-destructive" : "text-[var(--ratio-good)]")}>
+    <span className={cn("whitespace-nowrap text-xs", action.status === "error" ? "text-destructive" : "text-success")}>
       {t([`actionStatus.${action.status}`, "actionStatus.unknown"])}
     </span>
   )
@@ -61,7 +55,7 @@ function GroupRow({ group, node, showFrees, defaultOpen }: { group: DeleteAction
   return (
     <details className="group border-t first:border-t-0" open={defaultOpen}>
       <summary className="grid cursor-pointer list-none grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2.5 px-3.5 py-2.5 [&::-webkit-details-marker]:hidden">
-        <ChevronRight className="h-3.5 w-3.5 text-muted-foreground transition-transform group-open:rotate-90 motion-reduce:transition-none" />
+        <ChevronRight className="size-3.5 text-muted-foreground transition-transform group-open:rotate-90 motion-reduce:transition-none" />
         <span className="grid min-w-0">
           <h4 className="truncate font-medium">{group.title}</h4>
           <span className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">{counts.map(count => <span key={count}>{count}</span>)}</span>
@@ -72,19 +66,19 @@ function GroupRow({ group, node, showFrees, defaultOpen }: { group: DeleteAction
           </span>
         )}
       </summary>
-      <ul className="grid gap-1.5 pb-3 pl-[38px] pr-3.5 text-xs">
+      <ul className="grid gap-1.5 pb-3 pl-9.5 pr-3.5 text-xs">
         {group.torrents.map((action, index) => (
           <ActionLine key={`t|${action.target}|${index}`} kind={t("deleteDialog.kindTorrent")} action={action}>
             {action.target}
             {action.tracker && <span className="ml-1.5 text-muted-foreground">{action.tracker}</span>}
             {action.isCrossSeed && (
-              <span className="ml-1.5 whitespace-nowrap rounded-full border px-1.5 text-[11px] text-muted-foreground">{t("details.crossSeed")}</span>
+              <span className="ml-1.5 whitespace-nowrap rounded-full border px-1.5 text-10 text-muted-foreground">{t("details.crossSeed")}</span>
             )}
           </ActionLine>
         ))}
         {group.files.map((action, index) => (
           <ActionLine key={`f|${action.target}|${index}`} kind={t("deleteDialog.kindFile")} action={action}>
-            <span className="font-mono text-[11.5px]">{action.target}</span>
+            <span className="font-mono text-xs">{action.target}</span>
           </ActionLine>
         ))}
       </ul>
@@ -175,7 +169,7 @@ export function SpaceDeleteDialog({ nodes, onClose, onDeleted }: SpaceDeleteDial
     if (!result && plan.isPending) {
       return (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" />
+          <Loader2 className="size-4 animate-spin" />
           {t("deleteDialog.planning")}
         </div>
       )
@@ -204,83 +198,84 @@ export function SpaceDeleteDialog({ nodes, onClose, onDeleted }: SpaceDeleteDial
 
   const canConfirm = hasOption && !result && !busy && plan.isSuccess && plan.data.actions.length > 0
 
+  const footer = result ? (
+    <DialogActions>
+      <Button onClick={onClose}>{t("deleteDialog.close")}</Button>
+    </DialogActions>
+  ) : (
+    <DialogActions>
+      <Button variant="outline" onClick={onClose} disabled={busy}>{t("deleteDialog.cancel")}</Button>
+      <Button variant="destructive" onClick={() => execute.mutate(request, { onSuccess: onDeleted })} disabled={!canConfirm}>
+        {busy && <Loader2 className="animate-spin" />}
+        {busy ? t("deleteDialog.deleting") : t("deleteDialog.confirm")}
+      </Button>
+    </DialogActions>
+  )
+
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
-      <DialogContent className="flex max-h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
-        <DialogHeader className="px-6 pt-6">
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
-        </DialogHeader>
-
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5">
-          {showFreed && (
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                <span className="text-3xl font-semibold leading-tight tracking-tight tabular-nums">
-                  {result ? t("deleteDialog.freed", { size: formatBytes(freedBytes) }) : t("deleteDialog.frees", { size: formatBytes(freedBytes) })}
-                </span>
-                <span className="text-sm text-muted-foreground tabular-nums">{t("deleteDialog.ofSelected", { size: formatBytes(selectedBytes) })}</span>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                <div
-                  className="h-full rounded-full bg-destructive transition-[width] duration-300 motion-reduce:transition-none"
-                  style={{ width: `${selectedBytes > 0 ? Math.min(100, (freedBytes / selectedBytes) * 100) : 0}%` }}
-                />
-              </div>
+    <ResponsiveDialog
+      kind="form"
+      open
+      onOpenChange={(open) => { if (!open) onClose() }}
+      dismissible={!busy}
+      title={title}
+      description={description}
+      footer={footer}
+    >
+      <div className="space-y-4">
+        {showFreed && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span className="text-3xl font-semibold leading-tight tracking-tight tabular-nums">
+                {result ? t("deleteDialog.freed", { size: formatBytes(freedBytes) }) : t("deleteDialog.frees", { size: formatBytes(freedBytes) })}
+              </span>
+              <span className="text-sm text-muted-foreground tabular-nums">{t("deleteDialog.ofSelected", { size: formatBytes(selectedBytes) })}</span>
             </div>
-          )}
-
-          {!result && (
-            <div className="grid gap-2">
-              <OptionRow
-                id={torrentsId}
-                checked={deleteTorrents}
-                disabled={busy}
-                onChange={setDeleteTorrents}
-                label={t("deleteDialog.optionTorrents")}
-                help={t("deleteDialog.optionTorrentsHelp")}
-                count={torrentsCount}
-              />
-              <OptionRow
-                id={arrFilesId}
-                checked={deleteArrFiles}
-                disabled={busy}
-                onChange={setDeleteArrFiles}
-                label={t("deleteDialog.optionArrFiles")}
-                help={t("deleteDialog.optionArrFilesHelp")}
-                count={filesCount}
+            <div className="h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+              <div
+                className="h-full rounded-full bg-destructive transition-all duration-300 motion-reduce:transition-none"
+                style={{ width: `${selectedBytes > 0 ? Math.min(100, (freedBytes / selectedBytes) * 100) : 0}%` }}
               />
             </div>
-          )}
+          </div>
+        )}
 
-          {missingBytes > 0 && (
-            <div className="flex gap-2.5 rounded-lg bg-[color-mix(in_oklab,var(--ratio-almost)_13%,transparent)] px-3 py-2.5 text-sm">
-              <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-[var(--ratio-almost)]" />
-              <span>{t("deleteDialog.bothHint", { size: formatBytes(missingBytes) })}</span>
-            </div>
-          )}
+        {!result && (
+          <div className="grid gap-2">
+            <OptionRow
+              id={torrentsId}
+              checked={deleteTorrents}
+              disabled={busy}
+              onChange={setDeleteTorrents}
+              label={t("deleteDialog.optionTorrents")}
+              help={t("deleteDialog.optionTorrentsHelp")}
+              count={torrentsCount}
+            />
+            <OptionRow
+              id={arrFilesId}
+              checked={deleteArrFiles}
+              disabled={busy}
+              onChange={setDeleteArrFiles}
+              label={t("deleteDialog.optionArrFiles")}
+              help={t("deleteDialog.optionArrFilesHelp")}
+              count={filesCount}
+            />
+          </div>
+        )}
 
-          {renderPlan()}
+        {missingBytes > 0 && (
+          <div className="flex gap-2.5 rounded-lg bg-warning/15 px-3 py-2.5 text-sm">
+            <span className="mt-1.5 size-2 shrink-0 rounded-full bg-warning" />
+            <span>{t("deleteDialog.bothHint", { size: formatBytes(missingBytes) })}</span>
+          </div>
+        )}
 
-          {execute.error && (
-            <p className="text-sm text-destructive">{t("deleteDialog.executeError", { error: execute.error.message })}</p>
-          )}
-        </div>
+        {renderPlan()}
 
-        <DialogFooter className="border-t px-6 py-3.5">
-          {result ? (
-            <Button onClick={onClose}>{t("deleteDialog.close")}</Button>
-          ) : (
-            <>
-              <Button variant="outline" onClick={onClose} disabled={busy}>{t("deleteDialog.cancel")}</Button>
-              <Button variant="destructive" onClick={() => execute.mutate(request, { onSuccess: onDeleted })} disabled={!canConfirm}>
-                {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                {busy ? t("deleteDialog.deleting") : t("deleteDialog.confirm")}
-              </Button>
-            </>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        {execute.error && (
+          <p className="text-sm text-destructive">{t("deleteDialog.executeError", { error: execute.error.message })}</p>
+        )}
+      </div>
+    </ResponsiveDialog>
   )
 }

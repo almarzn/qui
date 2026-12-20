@@ -9,8 +9,6 @@ import { getApiBaseUrl } from "@/lib/base-url"
 
 import type { SpaceDeleteRequest, SpaceDeleteResponse, SpaceNode, SpaceOverview, SpaceTree } from "./types"
 
-// The feature keeps its own small client instead of growing the shared ApiClient,
-// so it can move into an extension later without touching lib/api.ts.
 async function spaceRequest<T>(endpoint: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${getApiBaseUrl()}/space${endpoint}`, {
     ...init,
@@ -24,22 +22,21 @@ async function spaceRequest<T>(endpoint: string, init?: RequestInit): Promise<T>
 
   if (!response.ok) {
     let message = i18n.t("errors.httpStatus", { ns: "common", status: response.status })
-    let data: unknown
-    try {
-      data = await response.json()
-      const parsed = (data as { error?: unknown; message?: unknown } | null)
-      const candidate = parsed?.error ?? parsed?.message
-      if (typeof candidate === "string" && candidate.trim() !== "") message = candidate
-    } catch {
-      // Non-JSON error body (proxy page); keep the status message.
-    }
+    const data: unknown = await response.json().catch(() => undefined)
+    const candidate = errorMessageOf(data)
+    if (typeof candidate === "string" && candidate.trim() !== "") message = candidate
     throw new APIError(message, response.status, data)
   }
 
-  return response.json() as Promise<T>
+  return response.json()
 }
 
-// Go encodes a nil slice as null; the UI reads these lists without guards.
+function errorMessageOf(data: unknown): unknown {
+  if (typeof data !== "object" || data === null) return undefined
+  const error = "error" in data ? data.error : undefined
+  return error ?? ("message" in data ? data.message : undefined)
+}
+
 function normalizeNode(node: SpaceNode): SpaceNode {
   return {
     ...node,

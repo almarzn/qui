@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "Atualizar",
     "delete": "Excluir",
-    "clearSelection": "Limpar seleção",
     "refreshError": "Não foi possível atualizar: {{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "Selecionar todos os itens visíveis",
     "selectRow": "Selecionar {{title}}",
-    "frees": "Selecionados: {{items}} · libera {{size}}"
+    "frees": "Selecionados: {{items}} · libera {{size}}",
+    "label": "Itens selecionados"
   },
   "status": {
     "loadError": "Não foi possível carregar a árvore de espaço: {{error}}",

@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// Mirrors the /api/space/* contract. Keep in sync with internal/web/swagger/openapi.yaml.
-
 export type SpaceMountKind = "download" | "library"
 
 export interface SpaceMount {
@@ -19,7 +17,6 @@ export interface SpaceTotals {
   trackedBytes: number
   reclaimableBytes: number
   orphanTorrentBytes: number
-  /** Bytes of library files that no torrent seeds. */
   orphanFileBytes: number
 }
 
@@ -29,8 +26,6 @@ export interface SpaceOverview {
   generatedAt: string
 }
 
-// A season or movie with no torrents is "not seeded". orphanFile no longer covers files
-// Sonarr/Radarr track; those stay on their season or movie.
 export type SpaceNodeKind = "series" | "season" | "movie" | "orphanTorrent" | "orphanFile"
 
 export type SpaceArrType = "sonarr" | "radarr"
@@ -39,9 +34,7 @@ export interface SpaceStats {
   uploaded: number
   downloaded: number
   ratio: number
-  /** Max over the node's torrents. */
   seedingTimeSeconds: number
-  /** RFC3339, max over the node's torrents. */
   lastActivity?: string
 }
 
@@ -58,7 +51,6 @@ export interface SpaceTorrent {
   instanceName: string
   hash: string
   name: string
-  /** Hostname only. */
   tracker: string
   savePath: string
   contentPath: string
@@ -83,18 +75,15 @@ export interface SpaceNode {
   arrInstanceName?: string
   arrType?: SpaceArrType
   quality?: string
-  /** RFC3339 import date. */
   addedAt?: string
   sizeBytes: number
   reclaimableBytes: number
   reclaimableKnown: boolean
   libraryPaths: string[]
   downloadPaths: string[]
-  /** Leaf-level detail; empty on series. */
   files: SpaceFile[]
   torrents: SpaceTorrent[]
   stats: SpaceStats
-  /** series -> seasons */
   children?: SpaceNode[]
 }
 
@@ -121,9 +110,7 @@ export interface SpaceDeleteAction {
   target: string
   status: SpaceDeleteActionStatus
   error?: string
-  /** Set on deleteTorrent actions. */
   isCrossSeed?: boolean
-  /** Tracker hostname, set on deleteTorrent actions. */
   tracker?: string
 }
 

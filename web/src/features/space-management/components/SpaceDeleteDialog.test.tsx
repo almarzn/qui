@@ -17,7 +17,6 @@ import { SpaceDeleteDialog } from "./SpaceDeleteDialog"
 
 afterEach(cleanup)
 
-// Invented titles and paths only.
 const movie: SpaceNode = {
   id: "radarr:1:movie:7",
   kind: "movie",

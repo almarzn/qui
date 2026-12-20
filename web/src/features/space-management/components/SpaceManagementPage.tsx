@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { SelectionBar } from "@/components/kit/SelectionBar"
 import { Page } from "@/components/layout/Page"
 import { Button } from "@/components/ui/button"
 import { useDateTimeFormatters } from "@/hooks/useDateTimeFormatters"
@@ -60,7 +61,6 @@ export function SpaceManagementPage() {
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set())
   const [detailsNode, setDetailsNode] = useState<SpaceNode | null>(null)
   const [deleteNodes, setDeleteNodes] = useState<SpaceNode[] | null>(null)
-  // Filters compare against page-load time; a long-open page drifts by minutes at most.
   const [nowMs] = useState(() => Date.now())
 
   const deferredInputs = useDeferredValue(filterInputs)
@@ -110,6 +110,20 @@ export function SpaceManagementPage() {
     })
   }
 
+  const clearSelection = useCallback(() => setSelected(new Set()), [])
+  const selectionBar = selection.length > 0 && (
+    <SelectionBar
+      label={t("selection.label")}
+      summary={t("selection.frees", { items: selection.length, size: formatBytes(selectionFrees) })}
+      onClear={clearSelection}
+    >
+      <Button variant="destructive" size="sm" onClick={openDelete}>
+        <Trash2 />
+        {t("actions.delete")}
+      </Button>
+    </SelectionBar>
+  )
+
   const renderItems = () => {
     if (tree.isPending) {
       return (
@@ -135,6 +149,7 @@ export function SpaceManagementPage() {
           selected={selected}
           onToggleSelect={handleToggleSelect}
           onOpen={setDetailsNode}
+          selectionBar={selectionBar}
         />
       )
     }
@@ -149,6 +164,7 @@ export function SpaceManagementPage() {
         onToggleSelect={handleToggleSelect}
         onToggleExpand={handleToggleExpand}
         onOpen={setDetailsNode}
+        selectionBar={selectionBar}
       />
     )
   }
@@ -159,7 +175,7 @@ export function SpaceManagementPage() {
       description={t("page.description")}
       controls={
         <Button variant="outline" onClick={handleRefresh} disabled={refresh.isPending || tree.isPending}>
-          <RefreshCw className={refresh.isPending ? "mr-2 h-4 w-4 animate-spin" : "mr-2 h-4 w-4"} />
+          <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />
           {t("actions.refresh")}
         </Button>
       }
@@ -188,30 +204,13 @@ export function SpaceManagementPage() {
         </p>
       )}
 
-      {selection.length > 0 && (
-        <div className="sticky bottom-4 z-30 flex justify-center">
-          <div className="flex w-full max-w-xl items-center gap-3 rounded-xl bg-primary py-2 pl-4 pr-2 text-sm text-primary-foreground shadow-lg">
-            <span className="min-w-0 flex-1 truncate tabular-nums">
-              {t("selection.frees", { items: selection.length, size: formatBytes(selectionFrees) })}
-            </span>
-            <Button variant="ghost" size="sm" className="text-primary-foreground/80 hover:bg-primary-foreground/10 hover:text-primary-foreground" onClick={() => setSelected(new Set())}>
-              {t("actions.clearSelection")}
-            </Button>
-            <Button variant="destructive" size="sm" className="dark:bg-destructive" onClick={openDelete}>
-              <Trash2 className="mr-2 h-4 w-4" />
-              {t("actions.delete")}
-            </Button>
-          </div>
-        </div>
-      )}
-
       <SpaceDetailsSheet node={detailsNode} nowMs={nowMs} onClose={() => setDetailsNode(null)} />
 
       {deleteNodes && (
         <SpaceDeleteDialog
           nodes={deleteNodes}
           onClose={() => setDeleteNodes(null)}
-          onDeleted={() => setSelected(new Set())}
+          onDeleted={clearSelection}
         />
       )}
     </Page>

@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "重新整理",
     "delete": "刪除",
-    "clearSelection": "清除選取",
     "refreshError": "無法重新整理：{{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "選取所有可見項目",
     "selectRow": "選取 {{title}}",
-    "frees": "已選：{{items}} · 釋放 {{size}}"
+    "frees": "已選：{{items}} · 釋放 {{size}}",
+    "label": "已選項目"
   },
   "status": {
     "loadError": "無法載入空間樹：{{error}}",

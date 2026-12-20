@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "Actualitza",
     "delete": "Elimina",
-    "clearSelection": "Buida la selecció",
     "refreshError": "No s’ha pogut actualitzar: {{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "Selecciona tots els elements visibles",
     "selectRow": "Selecciona {{title}}",
-    "frees": "Seleccionats: {{items}} · allibera {{size}}"
+    "frees": "Seleccionats: {{items}} · allibera {{size}}",
+    "label": "Elements seleccionats"
   },
   "status": {
     "loadError": "No s’ha pogut carregar l’arbre de l’espai: {{error}}",

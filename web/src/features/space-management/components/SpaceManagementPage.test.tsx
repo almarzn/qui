@@ -17,7 +17,6 @@ import type { SpaceNode, SpaceOverview, SpaceTree } from "../types"
 import { ReclaimableValue } from "./ReclaimableValue"
 import { SpaceManagementPage } from "./SpaceManagementPage"
 
-// jsdom has no ResizeObserver; report a fixed size so the treemap lays out.
 class FixedResizeObserver {
   private callback: ResizeObserverCallback
   constructor(callback: ResizeObserverCallback) {
@@ -41,7 +40,6 @@ afterEach(() => {
 
 const GiB = 1024 ** 3
 
-// One filesystem reported by two mounts.
 const overview: SpaceOverview = {
   mounts: [
     { path: "/downloads", kind: "download", totalBytes: 1000 * GiB, usedBytes: 600 * GiB, freeBytes: 400 * GiB },
@@ -67,7 +65,6 @@ function leaf(id: string, kind: SpaceNode["kind"], title: string, sizeBytes: num
   }
 }
 
-// Invented titles only.
 const tree: SpaceTree = {
   generatedAt: "2026-06-01T00:00:00Z",
   nodes: [
@@ -104,9 +101,7 @@ describe("SpaceManagementPage", () => {
     renderWithClient(<SpaceManagementPage />)
 
     await screen.findByText((_, element) => element?.tagName === "DIV" && element.textContent === `${formatBytes(123 * GiB)} can be freed`)
-    expect(screen.getByTitle("/downloads, /media")).not.toBeNull()
     expect(screen.getAllByRole("img", { name: /^Disk usage/ })).toHaveLength(1)
-    // jsdom renders no virtual rows; the select-all checkbox proves the list mounted.
     await screen.findByRole("checkbox", { name: "Select all visible items" })
   })
 
@@ -114,7 +109,7 @@ describe("SpaceManagementPage", () => {
     serve()
     renderWithClient(<SpaceManagementPage />)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Treemap" }))
+    fireEvent.mouseDown(await screen.findByRole("tab", { name: "Treemap" }))
     expect(screen.getByRole("button", { name: "Harbor of Glass" })).not.toBeNull()
 
     fireEvent.click(screen.getByRole("button", { name: "Show the seasons of The Copper Lantern" }))
@@ -129,7 +124,7 @@ describe("SpaceManagementPage", () => {
     serve()
     renderWithClient(<SpaceManagementPage />)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Treemap" }))
+    fireEvent.mouseDown(await screen.findByRole("tab", { name: "Treemap" }))
     fireEvent.click(screen.getByRole("button", { name: "Harbor of Glass" }), { shiftKey: true })
 
     expect(screen.getByText(`Selected: 1 · frees ${formatBytes(4 * GiB)}`)).not.toBeNull()

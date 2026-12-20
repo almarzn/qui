@@ -5,6 +5,7 @@
 
 import { Badge } from "@/components/ui/badge"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useDateTimeFormatters } from "@/hooks/useDateTimeFormatters"
 import { formatRelativeTime } from "@/lib/dateTimeUtils"
 import { getStateLabel } from "@/lib/torrent-state-utils"
@@ -53,9 +54,12 @@ function FileItem({ file }: { file: SpaceFile }) {
   const linkCount = file.linkCount ?? null
   return (
     <li className="flex items-center gap-2 py-1 text-xs">
-      <span className="min-w-0 flex-1 truncate font-mono" title={[file.libraryPath, file.downloadPath].filter(Boolean).join("\n")}>
-        {fileName(path)}
-      </span>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="min-w-0 flex-1 truncate font-mono">{fileName(path)}</span>
+        </TooltipTrigger>
+        <TooltipContent className="whitespace-pre-line break-all">{[file.libraryPath, file.downloadPath].filter(Boolean).join("\n")}</TooltipContent>
+      </Tooltip>
       <span className="tabular-nums text-muted-foreground">{formatBytes(file.sizeBytes)}</span>
       <span className="w-16 text-right text-muted-foreground">
         {linkCount === null ? t("details.linksUnknown") : t("details.links", { links: linkCount })}
@@ -96,7 +100,6 @@ interface SpaceDetailsSheetProps {
   onClose: () => void
 }
 
-/** Everything about one item: stats, paths, files with hardlink info, and torrents. */
 export function SpaceDetailsSheet({ node, nowMs, onClose }: SpaceDetailsSheetProps) {
   const { t } = useTranslation("spaceManagement")
   const { formatISOTimestamp } = useDateTimeFormatters()

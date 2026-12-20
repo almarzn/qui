@@ -7,7 +7,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { cn, formatBytes } from "@/lib/utils"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { ChevronRight } from "lucide-react"
-import { memo, useCallback, useRef } from "react"
+import { memo, useCallback, useRef, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 
 import { SEEDING_COLORS } from "../lib/colors"
@@ -35,6 +35,7 @@ export interface SpaceListViewProps {
   onToggleSelect: (node: SpaceNode) => void
   onToggleExpand: (id: string) => void
   onOpen: (node: SpaceNode) => void
+  selectionBar?: ReactNode
 }
 
 function FreesCell({ node, maxReclaimableBytes, color }: { node: SpaceNode; maxReclaimableBytes: number; color: string }) {
@@ -108,16 +109,16 @@ const NodeRow = memo(function NodeRow({ node, depth, hasChildren, expanded, chec
         ) : (
           <span className="w-5 shrink-0" />
         )}
-        <button type="button" className={cn("min-w-0 truncate text-left", depth > 0 && "text-muted-foreground")} title={node.title}>
+        <button type="button" className={cn("min-w-0 truncate text-left", depth > 0 && "text-muted-foreground")}>
           {node.title}
           {node.year ? <span className="ml-1.5 text-muted-foreground">{node.year}</span> : null}
         </button>
       </div>
-      <div
-        className="col-start-1 row-start-2 min-w-0 pl-[calc(var(--indent)+3.25rem)] md:col-start-auto md:row-start-auto md:pl-0"
-        style={{ ["--indent" as string]: `${indent}px` }}
-      >
-        <SeedingCell node={node} state={state} nowMs={nowMs} />
+      <div className="col-start-1 row-start-2 flex min-w-0 pl-13 md:col-start-auto md:row-start-auto md:pl-0">
+        <span aria-hidden="true" className="shrink-0 md:hidden" style={{ width: indent }} />
+        <div className="min-w-0 flex-1">
+          <SeedingCell node={node} state={state} nowMs={nowMs} />
+        </div>
       </div>
       <div className="hidden text-right text-xs tabular-nums text-muted-foreground md:block">{formatBytes(node.sizeBytes)}</div>
       <div className="col-start-2 row-span-2 row-start-1 md:col-start-auto md:row-span-1 md:row-start-auto">
@@ -127,7 +128,7 @@ const NodeRow = memo(function NodeRow({ node, depth, hasChildren, expanded, chec
   )
 })
 
-export function SpaceListView({ rows, maxReclaimableBytes, nowMs, selected, allCheckState, onToggleAll, onToggleSelect, onToggleExpand, onOpen }: SpaceListViewProps) {
+export function SpaceListView({ rows, maxReclaimableBytes, nowMs, selected, allCheckState, onToggleAll, onToggleSelect, onToggleExpand, onOpen, selectionBar }: SpaceListViewProps) {
   const { t } = useTranslation("spaceManagement")
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -177,6 +178,7 @@ export function SpaceListView({ rows, maxReclaimableBytes, nowMs, selected, allC
           )
         })}
       </div>
+      {selectionBar}
     </div>
   )
 }

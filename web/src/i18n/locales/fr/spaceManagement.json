@@ -7,7 +7,6 @@
   "actions": {
     "refresh": "Actualiser",
     "delete": "Supprimer",
-    "clearSelection": "Vider la sélection",
     "refreshError": "Échec de l’actualisation : {{error}}"
   },
   "disk": {
@@ -114,7 +113,8 @@
   "selection": {
     "selectAll": "Sélectionner tous les éléments visibles",
     "selectRow": "Sélectionner {{title}}",
-    "frees": "Sélection : {{items}} · libère {{size}}"
+    "frees": "Sélection : {{items}} · libère {{size}}",
+    "label": "Éléments sélectionnés"
   },
   "status": {
     "loadError": "Impossible de charger l’arborescence : {{error}}",

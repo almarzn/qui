@@ -5,15 +5,10 @@
 
 import type { SpaceNode } from "../types"
 
-// Pure tree logic for the Space Management page: filtering, sorting, flattening for the
-// virtualized list, seeding state, and leaf-based selection. Kept free of React so it is unit-testable.
-
 const DAY_SECONDS = 86_400
 const DAY_MS = DAY_SECONDS * 1000
 
-/** Below this ratio a seeded item counts as low ratio (quick filter and colour). */
 export const LOW_RATIO = 1
-/** At least this many idle days make a seeded item inactive (quick filter and colour). */
 export const INACTIVE_DAYS = 30
 
 export type SpaceSortKey = "size" | "reclaimable"
@@ -26,13 +21,9 @@ export interface SpaceSort {
 
 export interface SpaceFilters {
   search: string
-  /** Keep seeded nodes whose rolled-up ratio is below this value. */
   ratioBelow: number | null
-  /** Keep seeded nodes that have seeded for at least this many days. */
   seedingLongerThanDays: number | null
-  /** Keep seeded nodes without activity for at least this many days. */
   inactiveForDays: number | null
-  /** Keep only nodes no torrent seeds. */
   notSeeded: boolean
 }
 
@@ -50,7 +41,6 @@ export function isOrphan(node: SpaceNode): boolean {
   return node.kind === "orphanTorrent" || node.kind === "orphanFile"
 }
 
-/** A node is seeded when at least one torrent (main or cross-seed) holds its data. */
 export function isSeeded(node: SpaceNode): boolean {
   return node.torrents.length > 0
 }
@@ -67,7 +57,6 @@ export function hasActiveFilters(filters: SpaceFilters): boolean {
     filters.notSeeded
 }
 
-/** Whole days since an RFC3339 timestamp, or null when it is missing or unparsable. */
 export function daysSince(iso: string | undefined, nowMs: number): number | null {
   if (!iso) return null
   const time = Date.parse(iso)
@@ -76,14 +65,12 @@ export function daysSince(iso: string | undefined, nowMs: number): number | null
 }
 
 function isIdle(node: SpaceNode, days: number, nowMs: number): boolean {
-  // No recorded activity at all counts as idle: nothing has touched it.
   const idle = daysSince(node.stats.lastActivity, nowMs)
   return idle === null || idle >= days
 }
 
 export type SeedingState = "healthy" | "lowRatio" | "inactive" | "notSeeded"
 
-/** Colour class of a node: not seeded wins over inactive, which wins over low ratio. */
 export function seedingState(node: SpaceNode, nowMs: number): SeedingState {
   if (!isSeeded(node)) return "notSeeded"
   if (isIdle(node, INACTIVE_DAYS, nowMs)) return "inactive"
@@ -100,7 +87,6 @@ function matchesStats(node: SpaceNode, filters: SpaceFilters, nowMs: number): bo
   const seeded = isSeeded(node)
   if (filters.notSeeded && seeded) return false
   const { stats } = node
-  // Torrent stats describe seeding; an item nothing seeds has none to compare.
   if (filters.ratioBelow !== null && !(seeded && stats.ratio < filters.ratioBelow)) return false
   if (filters.seedingLongerThanDays !== null && !(seeded && stats.seedingTimeSeconds >= filters.seedingLongerThanDays * DAY_SECONDS)) {
     return false
@@ -109,11 +95,6 @@ function matchesStats(node: SpaceNode, filters: SpaceFilters, nowMs: number): bo
   return true
 }
 
-/**
- * Filters the tree. Stat filters apply to leaves (seasons, movies, orphans); a series stays
- * when at least one of its seasons passes. A series title that matches the search keeps every
- * season that passes the stat filters.
- */
 export function filterTree(nodes: SpaceNode[], filters: SpaceFilters, nowMs: number): SpaceNode[] {
   if (!hasActiveFilters(filters)) return nodes
   const needle = filters.search.trim().toLowerCase()
@@ -140,7 +121,6 @@ function sortValue(node: SpaceNode, key: SpaceSortKey): number {
   return key === "size" ? node.sizeBytes : node.reclaimableBytes
 }
 
-/** Sorts every level of the tree; ties fall back to the title so the order is stable. */
 export function sortTree(nodes: SpaceNode[], sort: SpaceSort): SpaceNode[] {
   const factor = sort.direction === "asc" ? 1 : -1
   return [...nodes]
@@ -186,10 +166,6 @@ export function reclaimablePct(node: SpaceNode, maxReclaimableBytes: number): nu
   return Math.min(100, (node.reclaimableBytes / maxReclaimableBytes) * 100)
 }
 
-// Selection holds leaf ids only (seasons, movies, orphans, and a series without seasons).
-// A parent's checkbox is derived from its visible children.
-
-/** The ids a click on this node selects: its visible leaves, or itself when it has none. */
 export function selectableIds(node: SpaceNode): string[] {
   const children = node.children ?? []
   if (children.length === 0) return [node.id]
@@ -214,7 +190,6 @@ export function nodesCheckState(nodes: SpaceNode[], selected: ReadonlySet<string
   return checkStateFor(nodes.flatMap(selectableIds), selected)
 }
 
-/** Selects every visible leaf under the nodes, or clears them when all are already selected. */
 export function toggleNodes(selected: ReadonlySet<string>, nodes: SpaceNode[]): Set<string> {
   const ids = nodes.flatMap(selectableIds)
   const next = new Set(selected)
@@ -226,10 +201,6 @@ export function toggleNodes(selected: ReadonlySet<string>, nodes: SpaceNode[]): 
   return next
 }
 
-/**
- * The selected leaves that are still visible, in tree order. A delete acts on these only,
- * so a filter change or a refresh never deletes a row the user cannot see.
- */
 export function visibleSelection(nodes: SpaceNode[], selected: ReadonlySet<string>): SpaceNode[] {
   const result: SpaceNode[] = []
   const walk = (node: SpaceNode) => {
@@ -249,16 +220,11 @@ export type ReclaimableDisplay =
   | { kind: "atLeast"; bytes: number }
   | { kind: "unknown" }
 
-/**
- * When the backend could not stat every file (`reclaimableKnown=false`), its byte count is a
- * lower bound: show it as "at least", or as unknown when nothing could be counted.
- */
 export function reclaimableDisplay(bytes: number, known: boolean): ReclaimableDisplay {
   if (known) return { kind: "known", bytes }
   return bytes > 0 ? { kind: "atLeast", bytes } : { kind: "unknown" }
 }
 
-/** The two largest units of a duration: "133d 5h", "5h 12m", "12m 3s", "3s". */
 export function formatDurationShort(totalSeconds: number): string {
   const seconds = Math.max(0, Math.floor(totalSeconds))
   const units: Array<[string, number]> = [
@@ -275,7 +241,6 @@ export function formatDurationShort(totalSeconds: number): string {
     .join(" ")
 }
 
-/** Parses a filter input: empty or invalid input turns the filter off. */
 export function parseFilterNumber(raw: string): number | null {
   const trimmed = raw.trim()
   if (trimmed === "") return null
@@ -283,7 +248,6 @@ export function parseFilterNumber(raw: string): number | null {
   return Number.isFinite(value) && value >= 0 ? value : null
 }
 
-/** Raw filter inputs, kept as text so partial input ("0.") stays editable. */
 export interface SpaceFilterInputs {
   search: string
   ratioBelow: string
@@ -321,12 +285,10 @@ const QUICK_FILTER_PRESETS: Record<QuickFilter, Partial<SpaceFilterInputs>> = {
   notSeeded: { notSeeded: true },
 }
 
-/** Replaces the stat filters with a preset; the search text stays. */
 export function applyQuickFilter(inputs: SpaceFilterInputs, quick: QuickFilter): SpaceFilterInputs {
   return { ...EMPTY_FILTER_INPUTS, search: inputs.search, ...QUICK_FILTER_PRESETS[quick] }
 }
 
-/** The preset the stat filters match exactly, or null for a custom combination. */
 export function activeQuickFilter(inputs: SpaceFilterInputs): QuickFilter | null {
   return QUICK_FILTERS.find(quick => {
     const preset = applyQuickFilter(inputs, quick)
@@ -338,9 +300,6 @@ export function activeQuickFilter(inputs: SpaceFilterInputs): QuickFilter | null
 }
 
 export function quickFilterCounts(nodes: SpaceNode[], inputs: SpaceFilterInputs, nowMs: number): Record<QuickFilter, number> {
-  const counts = {} as Record<QuickFilter, number>
-  for (const quick of QUICK_FILTERS) {
-    counts[quick] = filterTree(nodes, parseFilterInputs(applyQuickFilter(inputs, quick)), nowMs).length
-  }
-  return counts
+  const count = (quick: QuickFilter) => filterTree(nodes, parseFilterInputs(applyQuickFilter(inputs, quick)), nowMs).length
+  return { all: count("all"), lowRatio: count("lowRatio"), inactive: count("inactive"), notSeeded: count("notSeeded") }
 }
